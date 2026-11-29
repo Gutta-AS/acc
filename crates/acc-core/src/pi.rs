@@ -1478,6 +1478,36 @@ mod tests {
     }
 
     #[test]
+    fn stderr_lines_lose_lone_escapes_and_a_trailing_escape() {
+        assert_eq!(strip_ansi("\x1bcReset\x1b[1;31m!\x1b[0m"), "Reset!");
+        assert_eq!(strip_ansi("cut off\x1b"), "cut off");
+        assert_eq!(strip_ansi("cut off\x1b[31"), "cut off");
+        let mut d = PiDriver::new();
+        // A line of nothing but colour codes is blank.
+        let events = d.on_output(b"\x1b[33m\x1b[39m\nnot json {\n");
+        assert_eq!(notices(&events), ["not json {"]);
+        assert_eq!(events.len(), 1, "{events:?}");
+    }
+
+    #[test]
+    fn extension_error_names_whichever_of_path_and_event_it_has() {
+        let mut d = PiDriver::new();
+        let events = d.on_output(
+            b"{\"type\":\"extension_error\",\"extensionPath\":\"/x/a.ts\",\"error\":\"boom\"}\n\
+              {\"type\":\"extension_error\",\"event\":\"session_start\",\"error\":\"\"}\n\
+              {\"type\":\"extension_error\",\"extensionPath\":\"\",\"event\":\"\"}\n",
+        );
+        assert_eq!(
+            notices(&events),
+            [
+                "Extension /x/a.ts failed: boom",
+                "Extension failed on session_start: unknown error",
+                "Extension failed: unknown error",
+            ]
+        );
+    }
+
+    #[test]
     fn extension_error_without_details_still_says_what_failed() {
         let mut d = PiDriver::new();
         let events = d.on_output(b"{\"type\":\"extension_error\",\"error\":\"boom\"}\n");
