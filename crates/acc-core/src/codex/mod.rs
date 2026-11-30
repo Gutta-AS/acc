@@ -1690,8 +1690,13 @@ fn turn_error(err: &Value) -> Option<String> {
         Some("policyCapacityUnavailable") => "No capacity for this model",
         // The API's `budget_reached` (0.168): terminal, retrying cannot help.
         Some("sessionBudgetExceeded") => "Session budget reached",
-        // Was the generic `other` before 0.171.
-        Some("bioPolicy") => "Blocked by usage policy",
+        // Was the generic `other` before 0.171; without an HTTP status
+        // both end the turn at once since 0.172.
+        Some("bioPolicy" | "cyberPolicy") => "Blocked by usage policy",
+        // By scope (0.172): terminal even with `Retry-After`.
+        Some("apiKeySpendLimitExceeded") => "API spend limit reached (API key)",
+        Some("projectSpendLimitExceeded") => "API spend limit reached (project)",
+        Some("organizationSpendLimitExceeded") => "API spend limit reached (organization)",
         _ => return msg.map(|m| wire::one_line(m, 200)),
     };
     Some(wire::one_line(
