@@ -910,7 +910,9 @@ impl Driver for PiDriver {
 
     fn command(&mut self, cmd: Command) -> Result<Vec<u8>, DriverError> {
         Ok(match cmd {
-            Command::Prompt { text, attachments } => {
+            Command::Prompt {
+                text, attachments, ..
+            } => {
                 validate_attachments(&attachments)?;
                 self.prompt(text, &attachments)
             }
@@ -1721,6 +1723,7 @@ mod tests {
             &d.command(Command::Prompt {
                 text: "what is this".into(),
                 attachments: vec![png.clone()],
+                synthetic: false,
             })
             .unwrap(),
         )
@@ -1736,6 +1739,7 @@ mod tests {
             &d.command(Command::Prompt {
                 text: "/compact".into(),
                 attachments: vec![png],
+                synthetic: false,
             })
             .unwrap(),
         )

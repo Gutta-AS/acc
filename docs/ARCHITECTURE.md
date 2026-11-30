@@ -112,6 +112,13 @@ were inline, the host path for Codex's `localImage`; Codex keeps its own item JS
 transcript's `Item` keeps them as `images` too (left out of the JSON when empty), so a restored
 session still has them. Messages without images are unchanged.
 
+**Relayed prompts.** `Command::Prompt { synthetic: true, .. }` (`Command::relayed`) marks text
+the user didn't type: another session's output, a script, a fan-in. Claude gets the stream-json
+user line with `isSynthetic: true`; from Claude Code 2.1.332 an unmarked mid-turn message counts
+as the user's own instruction, permission decisions included. The other harnesses have no such
+mark and get a plain prompt. The CLI's own synthetic messages stay out of the transcript, but
+the echo of a relayed prompt shows as a user message (matched by text).
+
 ### ACP driver (Cursor, Copilot, opencode, Antigravity)
 
 `acc_core::acp::AcpDriver` speaks ACP protocol version 1 (schema 1.29, `@agentclientprotocol/sdk` 2.2.0). It

@@ -756,6 +756,7 @@ mod tests {
             .command(AccCommand::Prompt {
                 text: "look".into(),
                 attachments: vec![png],
+                synthetic: false,
             })
             .unwrap()
         else {
@@ -772,6 +773,7 @@ mod tests {
             s.command(AccCommand::Prompt {
                 text: String::new(),
                 attachments: vec![huge],
+                synthetic: false,
             }),
             Err(AccError::AttachmentRejected { .. })
         ));

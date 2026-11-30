@@ -922,6 +922,10 @@ pub enum AccCommand {
         text: String,
         /// Images sent with the text (see [`AccAttachment`]).
         attachments: Vec<AccAttachment>,
+        /// Relayed rather than typed by the user (another session, a script,
+        /// a fan-in). Claude gets it as `isSynthetic`; other harnesses ignore it.
+        #[uniffi(default = false)]
+        synthetic: bool,
     },
     Interrupt,
     Compact {
@@ -962,7 +966,12 @@ pub enum AccCommand {
 impl From<AccCommand> for Command {
     fn from(c: AccCommand) -> Self {
         match c {
-            AccCommand::Prompt { text, attachments } => Command::Prompt {
+            AccCommand::Prompt {
+                text,
+                attachments,
+                synthetic,
+            } => Command::Prompt {
+                synthetic,
                 text,
                 attachments: attachments.into_iter().map(Into::into).collect(),
             },

@@ -310,6 +310,7 @@ fn attach_replays_another_clients_log() {
             .command(Command::Prompt {
                 text: "and this?".into(),
                 attachments: vec![Attachment::from_bytes("image/png", b"PNG")],
+                synthetic: false,
             })
             .unwrap();
         let with_image: Value = serde_json::from_slice(&with_image).unwrap();

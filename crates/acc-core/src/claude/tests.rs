@@ -1101,6 +1101,7 @@ fn prompts_with_images_are_content_blocks() {
         &d.command(Command::Prompt {
             text: "what is this".into(),
             attachments: vec![png.clone()],
+            synthetic: false,
         })
         .unwrap(),
     );
@@ -1116,6 +1117,7 @@ fn prompts_with_images_are_content_blocks() {
         &d.command(Command::Prompt {
             text: String::new(),
             attachments: vec![png],
+            synthetic: false,
         })
         .unwrap(),
     );
@@ -1127,6 +1129,7 @@ fn prompts_with_images_are_content_blocks() {
                 "image/png",
                 &vec![0; Attachment::MAX_BYTES + 1]
             )],
+            synthetic: false,
         }),
         Err(DriverError::AttachmentRejected(_))
     ));
@@ -1154,6 +1157,57 @@ fn prompts_with_images_are_content_blocks() {
         t.get("img-1").unwrap().images,
         [crate::image::ImageRef::of_bytes(Some("image/png"), b"PNG")]
     );
+}
+
+#[test]
+fn relayed_prompts_are_sent_as_synthetic() {
+    let mut d = ClaudeDriver::default();
+    replay(&mut d, HI);
+    let plain = sent(&d.command(Command::prompt("typed")).unwrap());
+    assert!(plain[0].get("isSynthetic").is_none());
+
+    let relayed = sent(&d.command(Command::relayed("from session B")).unwrap());
+    assert_eq!(
+        relayed[0],
+        json!({
+            "type": "user",
+            "message": {"role": "user", "content": "from session B"},
+            "parent_tool_use_id": null,
+            "session_id": "",
+            "isSynthetic": true,
+        })
+    );
+    let png = Attachment::from_bytes("image/png", b"PNG");
+    let with_image = sent(
+        &d.command(Command::Prompt {
+            text: "look".into(),
+            attachments: vec![png],
+            synthetic: true,
+        })
+        .unwrap(),
+    );
+    assert_eq!(with_image[0]["isSynthetic"], true);
+    assert_eq!(with_image[0]["message"]["content"][0]["text"], "look");
+
+    // Its echo still shows as a user message, unlike the CLI's own
+    // synthetic messages.
+    let echo = |uuid: &str, text: &str| {
+        let line = json!({"type": "user", "uuid": uuid, "session_id": "s", "isSynthetic": true,
+            "message": {"role": "user", "content": text}});
+        format!("{line}\n")
+    };
+    let shown = |events: &[Event], id: &str| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::ItemStarted { id: i, .. } if i == id))
+    };
+    let events = d.on_output(echo("r-1", "from session B").as_bytes());
+    assert!(shown(&events, "r-1"));
+    let events = d.on_output(echo("r-2", "Please retry the tool call now.").as_bytes());
+    assert!(!shown(&events, "r-2"));
+    // Once: a second echo of the same text is the CLI's.
+    let events = d.on_output(echo("r-3", "from session B").as_bytes());
+    assert!(!shown(&events, "r-3"));
 }
 
 /// The `native` of item `id`'s start.

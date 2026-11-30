@@ -460,6 +460,7 @@ mod tests {
             .send(Command::Prompt {
                 text: "hi".into(),
                 attachments: vec![],
+                synthetic: false,
             })
             .unwrap();
         assert!(String::from_utf8(bytes).unwrap().contains("\"hi\""));

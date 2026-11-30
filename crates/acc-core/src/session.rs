@@ -637,6 +637,7 @@ impl Session {
         let mut pending_prompt = (has_text || !req.attachments.is_empty()).then(|| Command::Prompt {
             text: req.prompt.unwrap_or_default(),
             attachments: req.attachments,
+            synthetic: false,
         });
         if harness == Harness::Pi
             && let Some(model) = &spec.model
