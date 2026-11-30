@@ -810,6 +810,7 @@ impl AcpDriver {
                 self.echoed_turns = self.echoed_turns.saturating_sub(1);
                 self.turn_open = false;
                 self.close_turn_items(out);
+                let message = with_provider_detail(message, err.get("data"));
                 self.set_state(RunState::Error, Some(message), out);
                 out.push(Event::TurnCompleted);
             }
@@ -2829,6 +2830,26 @@ fn parse_commands(list: Option<&Value>) -> Vec<CommandEntry> {
             })
         })
         .collect()
+}
+
+/// Appends the provider's HTTP status and retry delay, when a failed prompt's
+/// error `data` carries them (opencode: `status`, `retryAfterMs`), so a
+/// rate-limited turn reads "Rate limit reached (429), retry in 60 s".
+fn with_provider_detail(mut message: String, data: Option<&Value>) -> String {
+    let Some(data) = data else { return message };
+    if let Some(status) = data.get("status").and_then(Value::as_u64) {
+        message.push_str(&format!(" ({status})"));
+    }
+    if let Some(ms) = data
+        .get("retryAfterMs")
+        .and_then(Value::as_f64)
+        .filter(|ms| *ms > 0.0)
+    {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let secs = (ms / 1000.0).ceil() as u64;
+        message.push_str(&format!(", retry in {secs} s"));
+    }
+    message
 }
 
 #[cfg(test)]
