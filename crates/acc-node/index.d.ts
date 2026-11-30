@@ -232,7 +232,9 @@ export type Event =
 export type OptionId = "model" | "effort" | "mode" | "permission";
 
 export type Command =
-  | { type: "prompt"; text: string }
+  /** `synthetic`: relayed, not typed by the user (another session, a script,
+   * a fan-in); Claude gets it as `isSynthetic`, other harnesses ignore it. */
+  | { type: "prompt"; text: string; synthetic?: boolean }
   | { type: "interrupt" }
   | { type: "compact"; hint?: string | null }
   | { type: "new" }

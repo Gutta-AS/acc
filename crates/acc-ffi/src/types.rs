@@ -650,6 +650,10 @@ pub enum Command {
     Prompt {
         text: String,
         attachments: Vec<Attachment>,
+        /// Relayed rather than typed by the user (another session, a script,
+        /// a fan-in). Claude gets it as `isSynthetic`; other harnesses ignore it.
+        #[uniffi(default = false)]
+        synthetic: bool,
     },
     Interrupt,
     Compact {
@@ -689,7 +693,12 @@ pub enum Command {
 impl From<Command> for core_cmd::Command {
     fn from(c: Command) -> Self {
         match c {
-            Command::Prompt { text, attachments } => Self::Prompt {
+            Command::Prompt {
+                text,
+                attachments,
+                synthetic,
+            } => Self::Prompt {
+                synthetic,
                 text,
                 attachments: attachments
                     .iter()

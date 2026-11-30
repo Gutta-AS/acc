@@ -183,6 +183,7 @@ async fn attaches_to_a_detached_session() {
     s.send(Command::Prompt {
         text: "from the phone".into(),
         attachments: vec![],
+        synthetic: false,
     })
     .await
     .unwrap();
@@ -201,6 +202,7 @@ async fn attaches_to_a_detached_session() {
         s.send(Command::Prompt {
             text: "late".into(),
             attachments: vec![],
+            synthetic: false,
         })
         .await,
         Err(AccError::NotRunning { .. })

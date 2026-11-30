@@ -1018,6 +1018,7 @@ fn prompts_with_images_are_data_url_inputs() {
         &d.command(Command::Prompt {
             text: "what is this".into(),
             attachments: vec![png.clone()],
+            synthetic: false,
         })
         .unwrap(),
     );
@@ -1038,6 +1039,7 @@ fn prompts_with_images_are_data_url_inputs() {
         &d.command(Command::Prompt {
             text: String::new(),
             attachments: vec![png],
+            synthetic: false,
         })
         .unwrap(),
     );

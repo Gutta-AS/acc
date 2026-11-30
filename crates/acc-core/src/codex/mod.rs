@@ -1393,7 +1393,9 @@ impl Driver for CodexDriver {
             what,
         };
         match cmd {
-            Command::Prompt { text, attachments } => {
+            Command::Prompt {
+                text, attachments, ..
+            } => {
                 validate_attachments(&attachments)?;
                 // `thread/start` or `thread/resume` hasn't answered yet: hold
                 // the prompt instead of `turn()` dropping it with

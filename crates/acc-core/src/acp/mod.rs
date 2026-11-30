@@ -2589,7 +2589,9 @@ impl AcpDriver {
     /// [`Driver::command`], before it notes that the agent has the next move.
     fn dispatch(&mut self, cmd: Command) -> Result<Vec<u8>, DriverError> {
         match cmd {
-            Command::Prompt { text, attachments } => {
+            Command::Prompt {
+                text, attachments, ..
+            } => {
                 validate_attachments(&attachments)?;
                 // No session yet (still handshaking, opening, or waiting on
                 // auth): hold the prompt instead of dropping it, and send it

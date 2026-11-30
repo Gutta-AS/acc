@@ -86,6 +86,8 @@ const PLAN_DESCRIPTION: &str = "Enable plan mode or view the current session pla
 
 /// Shown for a user message that is only images.
 const IMAGE_PLACEHOLDER: &str = "[image]";
+/// Relayed prompts remembered until their echo (see `ClaudeDriver::relayed`).
+const RELAYED_MAX: usize = 32;
 
 /// Launch-time settings. Everything else changes at runtime.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -209,6 +211,11 @@ pub struct ClaudeDriver {
     /// rather than denied.
     #[serde(default)]
     unanswered_annotations: bool,
+    /// Text of relayed prompts we sent as `isSynthetic` (see
+    /// `Command::Prompt::synthetic`), until their echo comes back: unlike the
+    /// CLI's own synthetic messages, they show as user messages.
+    #[serde(default)]
+    relayed: VecDeque<String>,
 }
 
 impl Default for ClaudeDriver {
@@ -247,6 +254,7 @@ impl ClaudeDriver {
             transmit: Vec::new(),
             title_requested: false,
             unanswered_annotations: false,
+            relayed: VecDeque::new(),
         };
         d.rebuild_options(None, None);
         d.set_commands(&[]);
@@ -267,12 +275,12 @@ impl ClaudeDriver {
     }
 
     fn user_text(text: &str) -> Vec<u8> {
-        Self::user_content(Value::String(text.to_owned()))
+        Self::user_content(Value::String(text.to_owned()), false)
     }
 
     /// A user message with images: Anthropic content blocks. The API refuses
     /// an empty text block, so an image-only prompt carries none.
-    fn user_blocks(text: &str, attachments: &[Attachment]) -> Vec<u8> {
+    fn user_blocks(text: &str, attachments: &[Attachment], synthetic: bool) -> Vec<u8> {
         let mut content = Vec::new();
         if !text.is_empty() {
             content.push(json!({"type": "text", "text": text}));
@@ -283,16 +291,23 @@ impl ClaudeDriver {
                 "source": {"type": "base64", "media_type": a.media_type, "data": a.data},
             }));
         }
-        Self::user_content(Value::Array(content))
+        Self::user_content(Value::Array(content), synthetic)
     }
 
-    fn user_content(content: Value) -> Vec<u8> {
-        wire::line(&json!({
+    /// `synthetic` marks text relayed rather than typed by the user
+    /// (`isSynthetic`): from 2.1.332 the CLI otherwise takes a mid-turn
+    /// message as the user's own instruction.
+    fn user_content(content: Value, synthetic: bool) -> Vec<u8> {
+        let mut line = json!({
             "type": "user",
             "message": {"role": "user", "content": content},
             "parent_tool_use_id": null,
             "session_id": "",
-        }))
+        });
+        if synthetic {
+            line["isSynthetic"] = Value::Bool(true);
+        }
+        wire::line(&line)
     }
 
     fn set_state(&mut self, state: RunState, message: Option<String>, out: &mut Vec<Event>) {
@@ -756,7 +771,13 @@ impl ClaudeDriver {
 
     /// `native` holds the message's image refs ([`image::native`]).
     fn user_message(&mut self, v: &Value, text: &str, native: Value, out: &mut Vec<Event>) {
-        if v.get("isSynthetic").and_then(Value::as_bool) == Some(true) {
+        // The echo of a relayed prompt shows; the CLI's own synthetic
+        // messages (retry nudges and the like) don't.
+        let ours = self.relayed.iter().position(|t| t == text);
+        if let Some(i) = ours {
+            self.relayed.remove(i);
+        }
+        if ours.is_none() && v.get("isSynthetic").and_then(Value::as_bool) == Some(true) {
             return;
         }
         let id = owned(v, "uuid").unwrap_or_else(|| {
@@ -1635,13 +1656,26 @@ impl Driver for ClaudeDriver {
             what,
         };
         Ok(match cmd {
-            Command::Prompt { text, attachments } => {
+            Command::Prompt {
+                text,
+                attachments,
+                synthetic,
+            } => {
                 validate_attachments(&attachments)?;
                 let mut bytes = if attachments.is_empty() {
-                    Self::user_text(&text)
+                    Self::user_content(Value::String(text.clone()), synthetic)
                 } else {
-                    Self::user_blocks(&text, &attachments)
+                    Self::user_blocks(&text, &attachments, synthetic)
                 };
+                if synthetic {
+                    // Echoed as the text, or a placeholder for images alone.
+                    let shown = if text.is_empty() { IMAGE_PLACEHOLDER } else { &text };
+                    // Bounded, in case an echo never comes.
+                    if self.relayed.len() == RELAYED_MAX {
+                        self.relayed.pop_front();
+                    }
+                    self.relayed.push_back(shown.to_owned());
+                }
                 // Like the TUI: the first prompt that isn't a slash command.
                 // Sent after it, so the transcript it's saved to exists.
                 let text = text.trim();

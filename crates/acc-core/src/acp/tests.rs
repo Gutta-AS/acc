@@ -1401,6 +1401,7 @@ fn images_need_the_agents_prompt_capability() {
     let with_image = || Command::Prompt {
         text: String::new(),
         attachments: vec![png.clone()],
+        synthetic: false,
     };
     // `ready_copilot` advertises no promptCapabilities.
     let mut d = ready_copilot();
@@ -1440,6 +1441,7 @@ fn images_need_the_agents_prompt_capability() {
         .command(Command::Prompt {
             text: "and this".into(),
             attachments: vec![png.clone()],
+            synthetic: false,
         })
         .expect("prompt"));
     assert_eq!(

@@ -21,6 +21,13 @@ pub enum Command {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Attachment>,
+        /// Relayed rather than typed by the user: text from another session,
+        /// a script or a fan-in. Claude gets it as `isSynthetic: true`, so the
+        /// model doesn't take it as the user's own instruction (permission
+        /// decisions included; Claude Code 2.1.332+). The other harnesses have
+        /// no such mark and get a plain prompt.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        synthetic: bool,
     },
     /// Stop the running turn with the harness's own cancel. Whether background
     /// work the turn started (shells, dev servers, background subagents) stops
@@ -79,6 +86,16 @@ impl Command {
         Self::Prompt {
             text: text.into(),
             attachments: Vec::new(),
+            synthetic: false,
+        }
+    }
+
+    /// A text-only prompt relayed from elsewhere (see `Prompt::synthetic`).
+    pub fn relayed(text: impl Into<String>) -> Self {
+        Self::Prompt {
+            text: text.into(),
+            attachments: Vec::new(),
+            synthetic: true,
         }
     }
 }
@@ -380,10 +397,19 @@ mod tests {
         let with_image = Command::Prompt {
             text: "what is this".into(),
             attachments: vec![Attachment::from_bytes("image/png", b"PNG")],
+            synthetic: false,
         };
         let json = serde_json::to_string(&with_image).unwrap();
         assert!(json.contains(r#""attachments":[{"media_type":"image/png","data":"UE5H"}]"#));
         assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), with_image);
+
+        let relayed = Command::relayed("from another session");
+        let json = serde_json::to_string(&relayed).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"prompt","text":"from another session","synthetic":true}"#
+        );
+        assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), relayed);
     }
 
     #[test]
