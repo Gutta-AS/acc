@@ -1795,6 +1795,48 @@ fn credits_are_not_dollars() {
 }
 
 #[test]
+fn failed_prompt_shows_provider_status_and_retry_delay() {
+    let mut d = ready_opencode(json!({}));
+    let error_message = |d: &mut AcpDriver, data: Value| {
+        let prompt = one(&d.command(Command::prompt("go")).expect("prompt"));
+        let events = feed(
+            d,
+            &[json!({ "jsonrpc": "2.0", "id": prompt["id"], "error": {
+                "code": -32603, "message": "Internal error: Rate limit reached", "data": data } })],
+        );
+        assert_eq!(events.last(), Some(&Event::TurnCompleted));
+        events
+            .iter()
+            .find_map(|e| match e {
+                Event::StateChanged(s) if s.state == RunState::Error => s.message.clone(),
+                _ => None,
+            })
+            .expect("error state")
+    };
+    // The frame opencode 2.4.3 sends for a rate-limited turn (#66631).
+    assert_eq!(
+        error_message(
+            &mut d,
+            json!({ "service": "session", "errorName": "provider.rate-limit",
+                    "status": 429, "retryAfterMs": 60_000 })
+        ),
+        "Internal error: Rate limit reached (429), retry in 60 s"
+    );
+    assert_eq!(
+        error_message(&mut d, json!({ "status": 503 })),
+        "Internal error: Rate limit reached (503)"
+    );
+    assert_eq!(
+        error_message(&mut d, json!({ "retryAfterMs": 1_500 })),
+        "Internal error: Rate limit reached, retry in 2 s"
+    );
+    assert_eq!(
+        error_message(&mut d, json!({ "service": "session" })),
+        "Internal error: Rate limit reached"
+    );
+}
+
+#[test]
 fn opencode_tool_names_classify_its_calls() {
     let mut d = ready_opencode(json!({}));
     let events = feed(
