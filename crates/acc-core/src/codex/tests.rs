@@ -401,6 +401,17 @@ fn model_not_found_is_final_and_named() {
     assert_eq!(turn_error(&err).as_deref(), Some("Session budget reached"));
     let err = json!({"message": "", "codexErrorInfo": "bioPolicy"});
     assert_eq!(turn_error(&err).as_deref(), Some("Blocked by usage policy"));
+    let err = json!({"message": "", "codexErrorInfo": "cyberPolicy"});
+    assert_eq!(turn_error(&err).as_deref(), Some("Blocked by usage policy"));
+    for (kind, scope) in [
+        ("apiKeySpendLimitExceeded", "API key"),
+        ("projectSpendLimitExceeded", "project"),
+        ("organizationSpendLimitExceeded", "organization"),
+    ] {
+        let err = json!({"message": "", "codexErrorInfo": kind});
+        let want = format!("API spend limit reached ({scope})");
+        assert_eq!(turn_error(&err).as_deref(), Some(want.as_str()));
+    }
 }
 
 #[test]
@@ -414,6 +425,42 @@ fn bio_policy_failure_is_final_and_named() {
     assert!(events.iter().any(|e| matches!(e,
         Event::StateChanged(s) if s.state == RunState::Error
             && s.message.as_deref() == Some("Blocked by usage policy: This request was flagged"))));
+    assert_eq!(events.last(), Some(&Event::TurnCompleted));
+}
+
+#[test]
+fn cyber_policy_failure_is_final_and_named() {
+    let mut d = started();
+    let events = feed(
+        &mut d,
+        json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": "t1", "status": "failed",
+        "error": {"message": "This request was flagged", "codexErrorInfo": "cyberPolicy"}}}}),
+    );
+    assert!(events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.state == RunState::Error
+            && s.message.as_deref() == Some("Blocked by usage policy: This request was flagged"))));
+    assert_eq!(events.last(), Some(&Event::TurnCompleted));
+}
+
+#[test]
+fn spend_limit_error_is_final_and_names_its_scope() {
+    let mut d = started();
+    let events = feed(
+        &mut d,
+        json!({"method": "error", "params": {"threadId": THREAD, "turnId": "t1", "willRetry": false,
+        "error": {"message": "Spend limit exceeded", "codexErrorInfo": "projectSpendLimitExceeded"}}}),
+    );
+    assert!(events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.state == RunState::Error
+            && s.message.as_deref() == Some("API spend limit reached (project): Spend limit exceeded"))));
+    // The failed completion that follows keeps the error and its label.
+    let events = feed(
+        &mut d,
+        json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": "t1", "status": "failed",
+        "error": {"message": "Spend limit exceeded", "codexErrorInfo": "projectSpendLimitExceeded"}}}}),
+    );
+    assert!(!events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.state != RunState::Error)));
     assert_eq!(events.last(), Some(&Event::TurnCompleted));
 }
 
