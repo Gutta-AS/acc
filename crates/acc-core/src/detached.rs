@@ -1423,6 +1423,59 @@ mod sh_tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// Only the session's own pipe vouches for a harness. A live process
+    /// reading another session's `in` (here one whose id ends like this
+    /// one's) is not this session's harness, and its marker stays as is.
+    #[test]
+    fn another_sessions_harness_does_not_vouch_for_a_moved_marker() {
+        let home = std::env::temp_dir().join(format!("acc-test-xmark-{}", std::process::id()));
+        std::fs::create_dir_all(&home).expect("mkdir");
+        let spec = LaunchSpec {
+            program: "cat".into(),
+            args: vec![],
+            env: vec![],
+            protocol: Protocol::Acp,
+            sandbox: None,
+        };
+        let other = SessionDir::new("xk").expect("valid id");
+        sh(&home, &other.launch_script(&spec, "~"), b"");
+        let other_pid = std::fs::read_to_string(home.join(ROOT).join("xk/pid")).expect("pid");
+
+        let dir = SessionDir::new("k").expect("valid id");
+        let d = home.join(ROOT).join("k");
+        sh(&home, &dir.launch_script(&spec, "~"), b"");
+        sh(&home, &dir.kill_script(1_000), b"");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !d.join("exit").exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Its harness gone without a recorded exit, and its PID now names
+        // the other session's harness.
+        std::fs::remove_file(d.join("exit")).expect("exit");
+        std::fs::write(d.join("pid"), &other_pid).expect("pid");
+        let moved = "{ sec = 1789839719, usec = 365018 } Sat Sep 19 19:41:59 2026\n";
+        std::fs::write(d.join("boot"), moved).expect("boot");
+
+        assert!(matches!(
+            parse_status(&sh(&home, &dir.status_script(), b"")),
+            Some(Status::Interrupted { .. })
+        ));
+        assert_eq!(
+            std::fs::read_to_string(d.join("boot")).expect("boot"),
+            moved,
+            "an unproven marker is not rewritten"
+        );
+        let (_, code) = sh_code(&home, &dir.stop_script(), b"");
+        assert_eq!(code, Some(EXIT_NOT_RUNNING as i32));
+        assert!(matches!(
+            parse_status(&sh(&home, &other.status_script(), b"")),
+            Some(Status::Alive { .. })
+        ));
+
+        sh(&home, &other.kill_script(1_000), b"");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// The marker is the host's boot id, not a reading of its clock.
     #[cfg(target_os = "macos")]
     #[test]
