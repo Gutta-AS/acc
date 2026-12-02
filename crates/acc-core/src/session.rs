@@ -24,6 +24,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -135,6 +136,11 @@ pub struct LaunchRequest {
     /// same unit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend_cap: Option<SpendCap>,
+    /// Snapshot the working tree at the edges of each turn (see
+    /// [`crate::checkpoint`]). Kept in `spec.json` and carried over to
+    /// relaunches and handoffs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkpoints: bool,
 }
 
 /// A session's spend cap (see [`LaunchRequest::spend_cap`]).
@@ -276,6 +282,9 @@ pub struct SessionSpec {
     /// See [`LaunchRequest::spend_cap`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend_cap: Option<SpendCap>,
+    /// See [`LaunchRequest::checkpoints`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkpoints: bool,
 }
 
 impl SessionSpec {
@@ -305,6 +314,7 @@ impl SessionSpec {
             system_prompt: None,
             mcp_servers: Vec::new(),
             spend_cap: None,
+            checkpoints: false,
         }
     }
 
@@ -366,6 +376,8 @@ pub enum SessionError {
     InvalidWorktree(String),
     #[error("the session has no worktree")]
     NoWorktree,
+    #[error("the session takes no checkpoints")]
+    NoCheckpoints,
     #[error("invalid spend cap: the amount must be a number above zero")]
     InvalidSpendCap,
     #[error("invalid MCP server {0:?}: a name of 1-64 of A-Z a-z 0-9 _ - and a command")]
@@ -418,6 +430,9 @@ pub struct Session {
     /// When the log last grew, for [`Session::tick`]. Not kept in a
     /// snapshot: a restored session waits for new output first.
     last_output_ms: Option<u64>,
+    /// The next write carries a prompt: [`Session::input_exec`] takes a
+    /// checkpoint before it.
+    prompt_due: AtomicBool,
 }
 
 /// What [`Session::snapshot`] writes; borrowed on the way out.
@@ -596,6 +611,7 @@ impl Session {
             system_prompt: req.system_prompt.clone().filter(|p| !p.trim().is_empty()),
             mcp_servers: req.mcp_servers.clone(),
             spend_cap: req.spend_cap,
+            checkpoints: req.checkpoints,
         };
         let mut driver = driver_for(&spec, false, client_tag);
         spec.launch = match harness {
@@ -631,7 +647,11 @@ impl Session {
         }
         // Outermost, so a launcher's prefix (`nice`, `env`) runs inside it.
         spec.launch.sandbox = spec.sandbox.as_ref().map(|s| crate::sandbox::rules(harness, s));
-        let exec = Exec::new(dir.launch_script_with_spec(&spec.launch, &spec.cwd, Some(&spec.to_json())));
+        let mut script = dir.launch_script_with_spec(&spec.launch, &spec.cwd, Some(&spec.to_json()));
+        if spec.checkpoints {
+            script.push_str(&crate::checkpoint::follower_script(&dir, &spec.cwd, harness));
+        }
+        let exec = Exec::new(script);
         let mut transmit = driver.handshake();
         let has_text = req.prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
         let mut pending_prompt = (has_text || !req.attachments.is_empty()).then(|| Command::Prompt {
@@ -647,9 +667,11 @@ impl Session {
                 value: model.clone(),
             })?);
         }
+        let mut prompt_due = false;
         if prompt_before_session(harness)
             && let Some(prompt) = pending_prompt.take()
         {
+            prompt_due = true;
             transmit.extend(driver.command(prompt)?);
         }
         let session = Self {
@@ -675,6 +697,7 @@ impl Session {
             handshaken: true,
             sandbox: None,
             last_output_ms: None,
+            prompt_due: AtomicBool::new(prompt_due),
             spec,
         };
         Ok((session, exec))
@@ -719,6 +742,7 @@ impl Session {
             system_prompt: spec.system_prompt.clone(),
             mcp_servers: spec.mcp_servers.clone(),
             spend_cap: spec.spend_cap,
+            checkpoints: spec.checkpoints,
         };
         // The same session: snapshots taken before still match it.
         Self::launch(req, &spec.id, client_tag, spec.created_ms)
@@ -753,6 +777,7 @@ impl Session {
             handshaken: false,
             sandbox: None,
             last_output_ms: None,
+            prompt_due: AtomicBool::new(false),
             spec,
         })
     }
@@ -836,6 +861,7 @@ impl Session {
             handshaken: snap.handshaken,
             sandbox: None,
             last_output_ms: None,
+            prompt_due: AtomicBool::new(false),
             spec,
         })
     }
@@ -864,8 +890,81 @@ impl Session {
     }
 
     /// Writes `bytes` to the harness (typically [`Session::take_transmit`]).
+    /// With checkpoints on, the first write after a prompt command snapshots
+    /// the working tree before it writes.
     pub fn input_exec(&self, bytes: Vec<u8>) -> Exec {
-        Exec::with_stdin(self.dir.input_script(), bytes)
+        let script = self.dir.input_script();
+        if self.spec.checkpoints && !bytes.is_empty() && self.prompt_due.swap(false, Ordering::Relaxed) {
+            let start = crate::checkpoint::create_script(
+                &self.dir,
+                &self.spec.cwd,
+                crate::checkpoint::CheckpointKind::Start,
+            );
+            return Exec::with_stdin(format!("{start}{script}"), bytes);
+        }
+        Exec::with_stdin(script, bytes)
+    }
+
+    /// Prints the session's checkpoints; parse them with
+    /// [`crate::checkpoint::parse_checkpoints`].
+    pub fn checkpoint_list_exec(&self) -> Result<Exec, SessionError> {
+        self.checkpoints()?;
+        Ok(Exec::new(crate::checkpoint::list_script(&self.dir)))
+    }
+
+    /// Prints what changed from checkpoint `from` to `to` (to the files as
+    /// they are now when `None`) as a `git diff`.
+    pub fn checkpoint_diff_exec(&self, from: u32, to: Option<u32>) -> Result<Exec, SessionError> {
+        self.checkpoints()?;
+        Ok(Exec::new(crate::checkpoint::diff_script(
+            &self.dir,
+            &self.spec.cwd,
+            from,
+            to,
+        )))
+    }
+
+    /// Puts the files back to checkpoint `seq`; parse the output with
+    /// [`crate::checkpoint::parse_restore`]. Only while no turn runs.
+    pub fn checkpoint_restore_exec(&self, seq: u32) -> Result<Exec, SessionError> {
+        self.checkpoints()?;
+        Ok(Exec::new(crate::checkpoint::restore_script(
+            &self.dir,
+            &self.spec.cwd,
+            seq,
+        )))
+    }
+
+    /// Keeps the last `keep` checkpoints (0 removes them all).
+    pub fn checkpoint_prune_exec(&self, keep: u32) -> Result<Exec, SessionError> {
+        self.checkpoints()?;
+        Ok(Exec::new(crate::checkpoint::prune_script(
+            &self.dir,
+            &self.spec.cwd,
+            keep,
+        )))
+    }
+
+    fn checkpoints(&self) -> Result<(), SessionError> {
+        if self.spec.checkpoints {
+            Ok(())
+        } else {
+            Err(SessionError::NoCheckpoints)
+        }
+    }
+
+    /// [`Session::kill_exec`]'s script, with the checkpoints removed too
+    /// (while the working tree is still there to find them from).
+    fn kill_and_prune(&self) -> String {
+        let kill = self.dir.kill_script(2_000);
+        if !self.spec.checkpoints {
+            return kill;
+        }
+        format!(
+            "{}{kill}{}",
+            crate::checkpoint::unfollow_script(&self.dir),
+            crate::checkpoint::prune_script(&self.dir, &self.spec.cwd, 0)
+        )
     }
 
     /// Starts a follower on the host that records approvals, finished turns,
@@ -888,11 +987,7 @@ impl Session {
 
     /// Stops the harness if it still runs, then deletes the session.
     pub fn remove_exec(&self) -> Exec {
-        Exec::new(format!(
-            "{}{}",
-            self.dir.kill_script(2_000),
-            self.dir.remove_script()
-        ))
+        Exec::new(format!("{}{}", self.kill_and_prune(), self.dir.remove_script()))
     }
 
     /// Prints what the session changed in its worktree as a `git diff`;
@@ -916,7 +1011,7 @@ impl Session {
     pub fn worktree_discard_exec(&self) -> Result<Exec, SessionError> {
         Ok(Exec::new(format!(
             "{}{}",
-            self.dir.kill_script(2_000),
+            self.kill_and_prune(),
             crate::worktree::discard_script(self.worktree()?)
         )))
     }
@@ -1040,9 +1135,7 @@ impl Session {
         };
         let (old, new) = bytes.split_at(split);
         if !old.is_empty() {
-            self.offset += old.len() as u64;
-            let events = self.driver.on_output(old);
-            self.apply(events, true, now_ms, &mut out);
+            self.read_log(old, true, now_ms, &mut out);
             // Replies to requests that were answered long ago must not be sent again.
             let _ = self.driver.poll_transmit();
             if self.offset >= until && self.replay_until.is_some() {
@@ -1050,15 +1143,25 @@ impl Session {
             }
         }
         if !new.is_empty() {
-            self.offset += new.len() as u64;
-            let events = self.driver.on_output(new);
-            self.apply(events, false, now_ms, &mut out);
+            self.read_log(new, false, now_ms, &mut out);
             let t = self.driver.poll_transmit();
             self.transmit.extend(t);
         }
         out.extend(self.take_updates(now_ms));
         self.police(&mut out);
         out
+    }
+
+    /// Hands the driver log bytes line by line, so every item knows where in
+    /// the log it began.
+    fn read_log(&mut self, bytes: &[u8], replay: bool, now_ms: u64, out: &mut Vec<Update>) {
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            self.offset += line.len() as u64;
+            let events = self.driver.on_output(line);
+            self.transcript.set_log_offset(Some(self.offset));
+            self.apply(events, replay, now_ms, out);
+        }
+        self.transcript.set_log_offset(None);
     }
 
     /// When to call [`Session::tick`] next (milliseconds since the Unix
@@ -1096,7 +1199,11 @@ impl Session {
     pub fn take_updates(&mut self, now_ms: u64) -> Vec<Update> {
         let mut out = Vec::new();
         let events = self.driver.take_events();
+        // A prompt just sent shows before the log echoes it.
+        self.transcript
+            .set_log_offset((!self.is_replaying()).then_some(self.offset));
         self.apply(events, false, now_ms, &mut out);
+        self.transcript.set_log_offset(None);
         out
     }
 
@@ -1127,7 +1234,12 @@ impl Session {
             }
             _ => {}
         }
-        Ok(Outbound::Send(self.driver.command(cmd)?))
+        let prompt = matches!(cmd, Command::Prompt { .. });
+        let bytes = self.driver.command(cmd)?;
+        if prompt {
+            self.prompt_due.store(true, Ordering::Relaxed);
+        }
+        Ok(Outbound::Send(bytes))
     }
 
     fn relaunch(&self, fork: bool, model: Option<String>) -> LaunchRequest {
@@ -1152,6 +1264,7 @@ impl Session {
             system_prompt: self.spec.system_prompt.clone(),
             mcp_servers: self.spec.mcp_servers.clone(),
             spend_cap: self.spec.spend_cap,
+            checkpoints: self.spec.checkpoints,
         }
     }
 
@@ -1187,6 +1300,7 @@ impl Session {
             mcp_servers: self.spec.mcp_servers.clone(),
             // Unless the new harness doesn't count in that unit.
             spend_cap: self.spec.spend_cap.filter(|c| c.flag(to).is_some()),
+            checkpoints: self.spec.checkpoints,
             ..LaunchRequest::default()
         })
     }
@@ -1420,7 +1534,10 @@ impl Session {
                     }
                     if !replay && let Some(prompt) = self.pending_prompt.take() {
                         match self.driver.command(prompt) {
-                            Ok(bytes) => self.transmit.extend(bytes),
+                            Ok(bytes) => {
+                                self.prompt_due.store(true, Ordering::Relaxed);
+                                self.transmit.extend(bytes);
+                            }
                             Err(e) => out.push(Update {
                                 event: Event::Notice {
                                     message: format!("Couldn't send the first prompt: {e}"),
@@ -1792,6 +1909,59 @@ mod tests {
                 .all(|(k, _)| k != crate::detached::PI_MCP_ENV)
         );
         assert!(!exec.script.contains("session-mcp.ts"));
+    }
+
+    #[test]
+    fn checkpoints_follow_the_session_and_precede_prompts() {
+        let mut r = req(Harness::Claude);
+        r.prompt = None;
+        let (plain, exec) = Session::launch(r.clone(), "cp1", "t", 0).unwrap();
+        assert!(!exec.script.contains("acc-checkpoints"));
+        assert!(!plain.spec().to_json().contains("checkpoints"));
+        assert!(!plain.remove_exec().script.contains("refs/acc/cp"));
+
+        r.checkpoints = true;
+        let (mut s, exec) = Session::launch(r, "cp1", "t", 0).unwrap();
+        assert!(exec.script.contains("acc-checkpoints"));
+        let spec = SessionSpec::from_json(&s.spec().to_json()).unwrap();
+        assert!(spec.checkpoints);
+        assert!(s.relaunch(true, None).checkpoints);
+        assert!(s.handoff(Harness::Codex, None).unwrap().checkpoints);
+        assert!(s.remove_exec().script.contains("refs/acc/cp"));
+
+        // Only the write that carries the prompt takes one.
+        let takes = |s: &Session| {
+            s.input_exec(b"x".to_vec())
+                .script
+                .contains("acc_mark start input")
+        };
+        assert!(!takes(&s), "the handshake");
+        s.command(Command::Prompt {
+            text: "go".into(),
+            attachments: Vec::new(),
+            synthetic: false,
+        })
+        .unwrap();
+        assert!(takes(&s));
+        assert!(!takes(&s));
+        s.command(Command::Interrupt).unwrap();
+        assert!(!takes(&s));
+    }
+
+    #[test]
+    fn items_know_where_in_the_log_they_began() {
+        // One big chunk, as a replay is fed: every item still has its line.
+        let (a, _) = attached(Harness::Claude, CLAUDE_HI, false);
+        let items = a.transcript().items();
+        assert!(!items.is_empty());
+        for i in items {
+            let end = i.log_offset.expect("from the log") as usize;
+            assert_eq!(CLAUDE_HI.as_bytes()[end - 1], b'\n', "{}", i.id);
+        }
+        assert!(items.windows(2).all(|w| w[0].log_offset <= w[1].log_offset));
+        let snap = a.snapshot().unwrap();
+        let b = Session::restore(&snap, a.spec().clone()).unwrap();
+        assert_eq!(b.transcript().items(), items);
     }
 
     #[test]
@@ -2304,6 +2474,7 @@ mod tests {
         ));
         let (plain, _) = Session::launch(req(Harness::Claude), "s0", "t", 1).unwrap();
         assert_eq!(plain.worktree_diff_exec(), Err(SessionError::NoWorktree));
+        assert_eq!(plain.checkpoint_list_exec(), Err(SessionError::NoCheckpoints));
 
         r.worktree = Some("s1".into());
         let (mut s, _) = Session::launch(r, "s1", "t", 1).unwrap();

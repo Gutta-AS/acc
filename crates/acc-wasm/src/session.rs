@@ -341,6 +341,45 @@ impl AccSession {
         Ok(self.inner.worktree_discard_exec().map_err(session_error)?.into())
     }
 
+    /// Prints the session's checkpoints (parse them with `parseCheckpoints`).
+    #[wasm_bindgen(js_name = checkpointListExec)]
+    pub fn checkpoint_list_exec(&self) -> Result<AccExec, JsValue> {
+        Ok(self.inner.checkpoint_list_exec().map_err(session_error)?.into())
+    }
+
+    /// Prints what changed between two checkpoints (to the files as they
+    /// are now without `to`) as a `git diff`; exits 10 when one is gone.
+    #[wasm_bindgen(js_name = checkpointDiffExec)]
+    pub fn checkpoint_diff_exec(&self, from: u32, to: Option<u32>) -> Result<AccExec, JsValue> {
+        Ok(self
+            .inner
+            .checkpoint_diff_exec(from, to)
+            .map_err(session_error)?
+            .into())
+    }
+
+    /// Puts the files back to a checkpoint (parse the output with
+    /// `parseRestore`). Exits 10 when it is gone, 11 while a turn runs,
+    /// 12 when git refused to update the files.
+    #[wasm_bindgen(js_name = checkpointRestoreExec)]
+    pub fn checkpoint_restore_exec(&self, seq: u32) -> Result<AccExec, JsValue> {
+        Ok(self
+            .inner
+            .checkpoint_restore_exec(seq)
+            .map_err(session_error)?
+            .into())
+    }
+
+    /// Keeps the last `keep` checkpoints; 0 removes them all.
+    #[wasm_bindgen(js_name = checkpointPruneExec)]
+    pub fn checkpoint_prune_exec(&self, keep: u32) -> Result<AccExec, JsValue> {
+        Ok(self
+            .inner
+            .checkpoint_prune_exec(keep)
+            .map_err(session_error)?
+            .into())
+    }
+
     /// What the session spent over time (`UsageRecord`), for `rollUpUsage`.
     #[wasm_bindgen(js_name = usageRecord)]
     pub fn usage_record(&self) -> JsValue {
@@ -441,6 +480,20 @@ pub fn parse_session_status(stdout: &str) -> JsValue {
 #[wasm_bindgen(js_name = parseSessionEvents)]
 pub fn parse_session_events(stdout: &str) -> JsValue {
     js(&acc_core::watch::parse_events(stdout))
+}
+
+/// Parses a session's checkpoints (from `checkpointListExec`): JSON array
+/// of `Checkpoint`s.
+#[wasm_bindgen(js_name = parseCheckpoints)]
+pub fn parse_checkpoints(stdout: &str) -> JsValue {
+    js(&acc_core::checkpoint::parse_checkpoints(stdout))
+}
+
+/// Parses the output of `checkpointRestoreExec`: `RestoreSummary` JSON, or
+/// `null`.
+#[wasm_bindgen(js_name = parseRestore)]
+pub fn parse_restore(stdout: &str) -> JsValue {
+    js(&acc_core::checkpoint::parse_restore(stdout))
 }
 
 /// Finds the installed harnesses (login `PATH`, with versions).

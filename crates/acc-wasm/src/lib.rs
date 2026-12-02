@@ -184,6 +184,8 @@ export interface Item {
   started_at_ms?: number;
   /** When the harness says the item finished, ms since the Unix epoch. */
   completed_at_ms?: number;
+  /** The session log's length once the line that began the item was read. */
+  log_offset?: number;
   /** ACC's refs to the images a user message carried (absent without images). */
   images?: ImageRef[];
 }

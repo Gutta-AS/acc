@@ -314,6 +314,29 @@ impl AccSession {
         Ok(lock(&self.inner).worktree_discard_exec()?.into())
     }
 
+    /// Prints the session's checkpoints (parse them with `parse_checkpoints`).
+    pub fn checkpoint_list_exec(&self) -> Result<AccExec, AccError> {
+        Ok(lock(&self.inner).checkpoint_list_exec()?.into())
+    }
+
+    /// Prints what changed between two checkpoints (to the files as they
+    /// are now without `to`) as a `git diff`; exits 10 when one is gone.
+    pub fn checkpoint_diff_exec(&self, from: u32, to: Option<u32>) -> Result<AccExec, AccError> {
+        Ok(lock(&self.inner).checkpoint_diff_exec(from, to)?.into())
+    }
+
+    /// Puts the files back to a checkpoint (parse the output with
+    /// `parse_restore`). Exits 10 when it is gone, 11 while a turn runs,
+    /// 12 when git refused to update the files.
+    pub fn checkpoint_restore_exec(&self, seq: u32) -> Result<AccExec, AccError> {
+        Ok(lock(&self.inner).checkpoint_restore_exec(seq)?.into())
+    }
+
+    /// Keeps the last `keep` checkpoints; 0 removes them all.
+    pub fn checkpoint_prune_exec(&self, keep: u32) -> Result<AccExec, AccError> {
+        Ok(lock(&self.inner).checkpoint_prune_exec(keep)?.into())
+    }
+
     /// What the session spent over time, for `roll_up_usage`.
     pub fn usage_record(&self) -> AccUsageRecord {
         lock(&self.inner).usage_record().into()
@@ -420,6 +443,21 @@ pub fn parse_session_events(stdout: String) -> Vec<AccHostEvent> {
         .into_iter()
         .map(Into::into)
         .collect()
+}
+
+/// Parses a session's checkpoints (from `checkpoint_list_exec`).
+#[uniffi::export]
+pub fn parse_checkpoints(stdout: String) -> Vec<AccCheckpoint> {
+    acc_core::checkpoint::parse_checkpoints(&stdout)
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
+/// Parses the output of `checkpoint_restore_exec`.
+#[uniffi::export]
+pub fn parse_restore(stdout: String) -> Option<AccRestoreSummary> {
+    acc_core::checkpoint::parse_restore(&stdout).map(Into::into)
 }
 
 /// Finds the installed harnesses (login `PATH`, with versions).
@@ -560,6 +598,7 @@ mod tests {
             system_prompt: None,
             mcp_servers: vec![],
             spend_cap: None,
+            checkpoints: false,
             harness: AccHarness::Claude,
             cwd: "/w".into(),
             model: None,
@@ -606,6 +645,7 @@ mod tests {
             system_prompt: None,
             mcp_servers: vec![],
             spend_cap: None,
+            checkpoints: false,
             harness: AccHarness::Claude,
             cwd: "/w".into(),
             model: None,
@@ -659,6 +699,7 @@ mod tests {
             system_prompt: None,
             mcp_servers,
             spend_cap,
+            checkpoints: false,
             harness: AccHarness::Claude,
             cwd: "/w".into(),
             model: None,
@@ -729,6 +770,7 @@ mod tests {
             system_prompt: None,
             mcp_servers: vec![],
             spend_cap: None,
+            checkpoints: false,
             harness: AccHarness::Claude,
             cwd: "/w".into(),
             model: None,
@@ -788,6 +830,7 @@ mod tests {
             system_prompt: None,
             mcp_servers: vec![],
             spend_cap: None,
+            checkpoints: false,
             harness: AccHarness::Claude,
             cwd: "/w".into(),
             model: None,
@@ -839,6 +882,7 @@ mod tests {
                 system_prompt: None,
                 mcp_servers: vec![],
                 spend_cap: None,
+                checkpoints: false,
                 harness: AccHarness::Claude,
                 cwd: "/w".into(),
                 model: None,
@@ -884,6 +928,7 @@ mod tests {
                 system_prompt: None,
                 mcp_servers: vec![],
                 spend_cap: None,
+                checkpoints: false,
                 harness: AccHarness::Claude,
                 cwd: "/w".into(),
                 model: None,
@@ -930,6 +975,7 @@ mod tests {
                 system_prompt: None,
                 mcp_servers: vec![],
                 spend_cap: None,
+                checkpoints: false,
                 harness: AccHarness::Claude,
                 cwd: "/w".into(),
                 model: None,
