@@ -460,6 +460,23 @@ the merge) and `worktree_discard_exec` (stops the harness, removes the worktree 
 `~/.acc/w/<name>.meta` records the base, the repository and the branch. Only `git` is needed on
 the host.
 
+**Checkpoints.** With `LaunchRequest::checkpoints` (off by default; kept by revive, fork, restart and
+handoff) the working tree is snapshotted at the edges of each turn, by `checkpoint`'s scripts. A
+snapshot is a commit made with a temporary index, so the user's index, stash, branch and files are
+untouched; it holds everything git doesn't ignore, except untracked files over 5 MB. It lives under
+`refs/acc/cp/<session>/<seq>`, with one line of `checkpoints.ndjson` (`checkpoint::Checkpoint`) per
+mark; an unchanged tree reuses the last commit, and the last 200 marks are kept. The launch starts a
+follower on the host that takes a baseline and marks turns by the log's own markers, whoever started
+them; a turn the harness's exit cut short is closed too. `input_exec` also takes a start, before
+writing a prompt: that one is exact, and the only start ACP turns have, since prompts never appear in
+the log. `checkpoint_list_exec`, `checkpoint_diff_exec(from, to)` and `checkpoint_restore_exec(seq)`
+read and rewind them. A rewind changes files only (the branch and its commits stay, and the output
+says whether it moved), keeps what it replaced as a `pre-rewind` checkpoint, and refuses while the
+follower sees a turn running. Snapshots cover the whole repository: other sessions' and the user's
+edits in the same checkout are in them too, which a worktree per session avoids. To match marks to
+conversation items, compare `Checkpoint::log_offset` with `Item::log_offset`. Removing the session or
+discarding its worktree removes its refs.
+
 **Sandboxing.** `LaunchRequest::sandbox` confines the harness at launch, off unless asked
 for. `sandbox::rules` resolves a `Sandbox` for one harness into `Rules`, kept in the launch
 spec (`spec.json`), and the launch script renders them with `sandbox::argv_script`: the script

@@ -106,6 +106,8 @@ export interface Item {
   started_at_ms?: number;
   /** When the harness says the item finished, ms since the Unix epoch. */
   completed_at_ms?: number;
+  /** The session log's length once the line that began the item was read. */
+  log_offset?: number;
 }
 
 export interface Usage {
@@ -306,6 +308,8 @@ export interface SessionSpec {
   deny_instead_of_prompting?: boolean;
   /** Spend cap passed as the harness's launch flag: Claude in `usd`, Copilot in `credits`. */
   spend_cap?: { amount: number; unit: "usd" | "credits" };
+  /** The working tree is snapshotted at the edges of each turn. */
+  checkpoints?: boolean;
 }
 
 /** A detached session on a host. */
