@@ -670,6 +670,10 @@ pub struct AccItem {
     pub started_at_ms: Option<u64>,
     /// When the harness says the item finished, ms since the Unix epoch.
     pub completed_at_ms: Option<u64>,
+    /// The session log's length once the line that began the item was read,
+    /// to place it among `AccCheckpoint`s.
+    #[uniffi(default = None)]
+    pub log_offset: Option<u64>,
 }
 
 pub fn item(i: &Item) -> AccItem {
@@ -684,6 +688,7 @@ pub fn item(i: &Item) -> AccItem {
         seq: i.seq,
         started_at_ms: i.started_at_ms,
         completed_at_ms: i.completed_at_ms,
+        log_offset: i.log_offset,
     }
 }
 
@@ -1234,6 +1239,9 @@ pub struct AccLaunchRequest {
     /// in USD, Copilot in credits); other harnesses can't take one.
     #[uniffi(default = None)]
     pub spend_cap: Option<AccSpendCap>,
+    /// Snapshot the working tree at the edges of each turn.
+    #[uniffi(default = false)]
+    pub checkpoints: bool,
 }
 
 /// A session's spend cap: `amount` above zero, in `unit`.
@@ -1332,6 +1340,7 @@ impl From<AccLaunchRequest> for LaunchRequest {
             system_prompt: r.system_prompt,
             mcp_servers: r.mcp_servers.into_iter().map(Into::into).collect(),
             spend_cap: r.spend_cap.map(Into::into),
+            checkpoints: r.checkpoints,
         }
     }
 }
@@ -1359,6 +1368,7 @@ impl From<LaunchRequest> for AccLaunchRequest {
             system_prompt: r.system_prompt,
             mcp_servers: r.mcp_servers.into_iter().map(Into::into).collect(),
             spend_cap: r.spend_cap.map(Into::into),
+            checkpoints: r.checkpoints,
         }
     }
 }
@@ -1387,6 +1397,9 @@ pub struct AccSessionSpec {
     pub sandbox: Option<AccSandbox>,
     /// See `AccLaunchRequest::deny_instead_of_prompting`.
     pub deny_instead_of_prompting: bool,
+    /// See `AccLaunchRequest::checkpoints`.
+    #[uniffi(default = false)]
+    pub checkpoints: bool,
     /// The full spec, to persist and pass back to `AccSession.attach`.
     pub json: String,
 }
@@ -1409,6 +1422,7 @@ impl From<&SessionSpec> for AccSessionSpec {
             worktree: s.worktree.clone(),
             sandbox: s.sandbox.clone().map(Into::into),
             deny_instead_of_prompting: s.deny_instead_of_prompting,
+            checkpoints: s.checkpoints,
             json: s.to_json(),
         }
     }
@@ -1812,6 +1826,101 @@ impl From<HostEvent> for AccHostEvent {
             detail: e.detail,
             code: e.code,
             offset: e.offset,
+        }
+    }
+}
+
+/// Why a checkpoint was taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum AccCheckpointKind {
+    /// Before the first prompt.
+    Baseline,
+    /// A turn starts.
+    Start,
+    /// A turn ended.
+    End,
+    /// What a rewind replaced; restoring it undoes the rewind.
+    PreRewind,
+    /// The files as a rewind left them.
+    Rewind,
+}
+
+/// Who took a checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum AccCheckpointSource {
+    /// Before a client's prompt was written: exact.
+    Input,
+    /// The host's follower, just after a marker in the log.
+    Log,
+    Rewind,
+}
+
+/// A snapshot of the session's working tree.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AccCheckpoint {
+    pub seq: u32,
+    pub kind: AccCheckpointKind,
+    pub source: AccCheckpointSource,
+    pub at_ms: u64,
+    /// Compare with `AccItem::log_offset`.
+    pub log_offset: u64,
+    pub commit: String,
+    pub tree: String,
+    /// The branch's commit then; empty before the first one.
+    pub head: String,
+    /// Untracked files left out for their size.
+    pub skipped: u32,
+}
+
+impl From<acc_core::checkpoint::Checkpoint> for AccCheckpoint {
+    fn from(c: acc_core::checkpoint::Checkpoint) -> Self {
+        use acc_core::checkpoint::{CheckpointKind as K, CheckpointSource as S};
+        Self {
+            seq: c.seq,
+            kind: match c.kind {
+                K::Baseline => AccCheckpointKind::Baseline,
+                K::Start => AccCheckpointKind::Start,
+                K::End => AccCheckpointKind::End,
+                K::PreRewind => AccCheckpointKind::PreRewind,
+                K::Rewind => AccCheckpointKind::Rewind,
+            },
+            source: match c.source {
+                S::Input => AccCheckpointSource::Input,
+                S::Log => AccCheckpointSource::Log,
+                S::Rewind => AccCheckpointSource::Rewind,
+            },
+            at_ms: c.at_ms,
+            log_offset: c.log_offset,
+            commit: c.commit,
+            tree: c.tree,
+            head: c.head,
+            skipped: c.skipped,
+        }
+    }
+}
+
+/// What a rewind did.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AccRestoreSummary {
+    pub changed: u32,
+    pub created: u32,
+    pub deleted: u32,
+    /// Restore this checkpoint to undo it.
+    pub pre_rewind: u32,
+    /// The branch moved since the checkpoint; only files were rewound.
+    pub head_moved: bool,
+    pub commits_since: u32,
+}
+
+impl From<acc_core::checkpoint::RestoreSummary> for AccRestoreSummary {
+    fn from(s: acc_core::checkpoint::RestoreSummary) -> Self {
+        Self {
+            changed: s.changed,
+            created: s.created,
+            deleted: s.deleted,
+            pre_rewind: s.pre_rewind,
+            head_moved: s.head_moved,
+            commits_since: s.commits_since,
         }
     }
 }
