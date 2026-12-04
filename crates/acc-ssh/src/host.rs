@@ -69,6 +69,17 @@ pub enum HostKeyCheck {
     AcceptAny,
 }
 
+/// A proxy the SSH connection goes through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Proxy {
+    /// A SOCKS5 proxy at `addr` (`host:port`, such as tailscaled's
+    /// `--socks5-server=127.0.0.1:1055`), without authentication. With
+    /// `remote_dns` the proxy resolves the host's name (needed for names
+    /// only it knows, like Tailscale's MagicDNS ones); otherwise it is
+    /// resolved here and the proxy gets the address.
+    Socks5 { addr: String, remote_dns: bool },
+}
+
 /// Where and how to connect.
 #[derive(Debug, Clone)]
 pub struct SshConfig {
@@ -83,6 +94,8 @@ pub struct SshConfig {
     /// connection counts as lost.
     pub keepalive_interval: Duration,
     pub keepalive_max: usize,
+    /// Dial through this proxy rather than directly.
+    pub proxy: Option<Proxy>,
 }
 
 impl SshConfig {
@@ -96,6 +109,7 @@ impl SshConfig {
             connect_timeout: Duration::from_secs(10),
             keepalive_interval: Duration::from_secs(10),
             keepalive_max: 3,
+            proxy: None,
         }
     }
 }
@@ -126,6 +140,27 @@ impl client::Handler for Client {
 }
 
 type Conn = Arc<Handle<Client>>;
+
+/// A TCP connection to `host:port` through a SOCKS5 proxy.
+async fn socks5(proxy: &Proxy, host: &str, port: u16) -> Result<tokio::net::TcpStream, russh::Error> {
+    use tokio_socks::tcp::Socks5Stream;
+    let Proxy::Socks5 { addr, remote_dns } = proxy;
+    let failed =
+        |e: tokio_socks::Error| russh::Error::IO(std::io::Error::other(format!("SOCKS5 proxy {addr}: {e}")));
+    let stream = if *remote_dns {
+        Socks5Stream::connect(addr.as_str(), (host, port)).await
+    } else {
+        let target = tokio::net::lookup_host((host, port))
+            .await?
+            .next()
+            .ok_or_else(|| russh::Error::IO(std::io::Error::other(format!("{host} has no address"))))?;
+        Socks5Stream::connect(addr.as_str(), target).await
+    }
+    .map_err(failed)?;
+    let stream = stream.into_inner();
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
 
 /// A host reachable over SSH.
 ///
@@ -319,12 +354,16 @@ impl Host {
             check: c.host_key.clone(),
             seen: self.fingerprint.clone(),
         };
-        let mut handle = match timeout(
-            c.connect_timeout,
-            client::connect(Arc::new(config), (c.host.as_str(), c.port), handler),
-        )
-        .await
-        {
+        let connect = async {
+            match &c.proxy {
+                None => client::connect(Arc::new(config), (c.host.as_str(), c.port), handler).await,
+                Some(proxy) => {
+                    let stream = socks5(proxy, &c.host, c.port).await?;
+                    client::connect_stream(Arc::new(config), stream, handler).await
+                }
+            }
+        };
+        let mut handle = match timeout(c.connect_timeout, connect).await {
             Err(_) => return Err(Error::Timeout),
             Ok(Err(russh::Error::UnknownKey)) => {
                 return Err(Error::HostKey {
@@ -351,6 +390,19 @@ impl Host {
             return Err(Error::Auth { user: c.user.clone() });
         }
         Ok(handle)
+    }
+
+    /// What the host can sandbox now (see [`acc_core::sandbox::probe_script`]),
+    /// without starting a harness.
+    pub async fn probe_sandbox(&self) -> Result<acc_core::sandbox::Support> {
+        let out = self.exec(&acc_core::sandbox::probe_script(), b"").await?;
+        acc_core::sandbox::parse_probe(&out.stdout_str()).ok_or_else(|| Error::Remote {
+            code: out.code,
+            stderr: format!(
+                "unreadable sandbox probe: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        })
     }
 
     /// Opens a channel running `script`. A connection that died unnoticed

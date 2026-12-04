@@ -17,6 +17,8 @@ russh = { version = "0.65", default-features = false, features = ["ring", "rsa",
 rand = "0.10"
 thiserror.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+# `SshConfig::proxy`: the SSH connection through a SOCKS5 proxy (tailscaled's userspace one).
+tokio-socks = "0.5"
 
 [features]
 default = ["drivers"]

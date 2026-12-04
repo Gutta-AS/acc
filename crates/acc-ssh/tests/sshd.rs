@@ -435,3 +435,96 @@ async fn session_drives_a_harness_across_reconnects() {
     assert_eq!(input.matches(request_id.as_str()).count(), 1, "{input}");
     s.pipe().remove().await.expect("remove");
 }
+
+/// A SOCKS5 proxy (no authentication, CONNECT only) that records the
+/// targets it was asked for: `name:port` for a domain, `ip:port` for an
+/// address. It connects to every target itself.
+async fn socks5_proxy() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut head = [0u8; 2];
+                c.read_exact(&mut head).await?;
+                let mut methods = vec![0u8; head[1] as usize];
+                c.read_exact(&mut methods).await?;
+                c.write_all(&[5, 0]).await?;
+                let mut req = [0u8; 4];
+                c.read_exact(&mut req).await?;
+                let host = match req[3] {
+                    1 => {
+                        let mut ip = [0u8; 4];
+                        c.read_exact(&mut ip).await?;
+                        std::net::Ipv4Addr::from(ip).to_string()
+                    }
+                    3 => {
+                        let mut len = [0u8; 1];
+                        c.read_exact(&mut len).await?;
+                        let mut name = vec![0u8; len[0] as usize];
+                        c.read_exact(&mut name).await?;
+                        String::from_utf8_lossy(&name).into_owned()
+                    }
+                    _ => return Ok::<_, std::io::Error>(()),
+                };
+                let mut p = [0u8; 2];
+                c.read_exact(&mut p).await?;
+                let port = u16::from_be_bytes(p);
+                seen.lock().unwrap().push(format!("{host}:{port}"));
+                let mut up = TcpStream::connect((host.as_str(), port)).await?;
+                c.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
+                copy_bidirectional(&mut c, &mut up).await?;
+                Ok(())
+            });
+        }
+    });
+    (port, asked)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dials_through_a_socks5_proxy() {
+    let Some(sshd) = start_sshd("socks") else { return };
+    let (proxy, asked) = socks5_proxy().await;
+    for (name, remote_dns, want) in [
+        ("localhost", true, format!("localhost:{}", sshd.port)),
+        ("127.0.0.1", false, format!("127.0.0.1:{}", sshd.port)),
+    ] {
+        let mut config = SshConfig::new(
+            name,
+            support::user(),
+            Auth::key(&sshd.key, None).expect("key"),
+            HostKeyCheck::Fingerprints(vec![sshd.fingerprint.clone()]),
+        );
+        config.port = sshd.port;
+        config.connect_timeout = Duration::from_secs(5);
+        config.proxy = Some(acc_ssh::Proxy::Socks5 {
+            addr: format!("127.0.0.1:{proxy}"),
+            remote_dns,
+        });
+        let h = Host::new(config);
+        let out = h.exec("echo via-socks", b"").await.expect("exec");
+        assert_eq!(out.stdout_str(), "via-socks\n");
+        assert_eq!(
+            asked.lock().unwrap().last(),
+            Some(&want),
+            "remote_dns {remote_dns}"
+        );
+    }
+    // A proxy that isn't there fails the dial.
+    let mut config = SshConfig::new(
+        "localhost",
+        support::user(),
+        Auth::key(&sshd.key, None).expect("key"),
+        HostKeyCheck::AcceptAny,
+    );
+    config.port = sshd.port;
+    config.proxy = Some(acc_ssh::Proxy::Socks5 {
+        addr: "127.0.0.1:1".into(),
+        remote_dns: true,
+    });
+    assert!(Host::new(config).exec("true", b"").await.is_err());
+}

@@ -46,8 +46,9 @@ fn ssh_err(e: ssh::Error) -> Error {
         E::NotRunning(_) => "NotRunning",
         E::NotResumable(_) => "NotResumable",
         E::Remote { .. } => "Remote",
+        E::SandboxUnavailable(_) => "SandboxUnavailable",
         E::Driver(_) => "Driver",
-        E::Key(_) | E::InvalidId(_) | E::Invalid(_) => "InvalidArgument",
+        E::Key(_) | E::InvalidId(_) | E::Invalid(_) | E::Request(_) => "InvalidArgument",
         E::Ssh(_) => "Ssh",
         E::Local(_) => "Local",
     };
