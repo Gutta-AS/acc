@@ -287,7 +287,14 @@ through the generated bindings.
 `acc-node` carries the same `SshHost` and `RemoteSession` for Node servers (its calls return
 promises), plus `SshHost.local()` (see `Host::local` below) and `generateKey`, an ed25519 key for
 the server to log in with. It is released per platform as `acc-node-<version>-<platform>.tar.gz`;
-CI runs its tests against a real sshd.
+CI runs its tests against a real sshd. On top of `launchSession` (a `SessionConfig`), Node has
+`launch(id, request, clientTag)`, which takes a whole `LaunchRequest` in its serde shape and runs
+it through `acc-ssh`'s `Session::launch_request` (the core's launch: permission, launcher, worktree,
+sandbox and `require_sandbox`, system prompt, MCP servers, spend cap; a refused sandbox is
+`SandboxUnavailable`), `addWorktree` (`worktree::add_script_with`), `probeSandbox`
+(`Host::probe_sandbox`), and `SshConfig.proxy` for dialing through a SOCKS5 proxy
+(`acc_ssh::Proxy::Socks5`; `remoteDns`, default true, has the proxy resolve the name, as
+tailscaled's userspace proxy needs for MagicDNS names).
 
 ## Daemonless sessions
 
