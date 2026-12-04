@@ -2514,6 +2514,7 @@ fn session_mcp_servers_ride_along_when_a_session_opens() {
         command: "sh".into(),
         args: vec!["/s.sh".into()],
         env: [("ACC_UI_SESSION".to_owned(), "s1".to_owned())].into(),
+        ..Default::default()
     }];
     let mut d = AcpDriver::new(Harness::Copilot, cfg);
     let init = one(&d.handshake());

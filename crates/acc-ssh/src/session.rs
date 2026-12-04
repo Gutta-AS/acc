@@ -10,7 +10,7 @@ use acc_core::Event;
 use acc_core::command::{Command, CommandEntry, OptionDef};
 use acc_core::harness::Harness;
 use acc_core::live::{Opening, Session as Core, SessionConfig};
-use acc_core::session::SessionSpec;
+use acc_core::session::{LaunchRequest, SessionSpec};
 use acc_core::state::SessionState;
 
 use crate::detached::{Detached, Read};
@@ -67,6 +67,51 @@ impl Session {
         Ok(me)
     }
 
+    /// Starts session `id` detached on the host from a full
+    /// [`LaunchRequest`], as [`acc_core::session::Session::launch`] builds
+    /// it: permission mode, launcher, worktree, sandbox (and
+    /// `require_sandbox`), system prompt, MCP servers (Claude's from a
+    /// private file), spend cap, checkpoints, labels and title are all
+    /// honoured, recorded in `spec.json`, and kept by
+    /// [`Session::revive`]. The first `prompt` is sent as soon as the
+    /// harness can take it. `client_tag` is this client's tag for request
+    /// ids (`[A-Za-z0-9_-]`).
+    ///
+    /// A request the core refuses is [`Error::Request`] (or
+    /// [`Error::Driver`] for what the harness can't do); a required sandbox
+    /// the host can't apply is [`Error::SandboxUnavailable`].
+    pub async fn launch_request(
+        host: Arc<Host>,
+        id: &str,
+        request: LaunchRequest,
+        client_tag: &str,
+    ) -> Result<Self> {
+        if client_tag.is_empty()
+            || !client_tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(Error::Invalid("client_tag must be [A-Za-z0-9_-]+"));
+        }
+        let has_prompt = request.prompt.as_deref().is_some_and(|p| !p.trim().is_empty())
+            || !request.attachments.is_empty();
+        let prompt = has_prompt.then(|| Command::Prompt {
+            text: request.prompt.clone().unwrap_or_default(),
+            attachments: request.attachments.clone(),
+            synthetic: false,
+        });
+        let (launched, exec) =
+            acc_core::session::Session::launch(request, id, client_tag, now_ms()).map_err(request_err)?;
+        let mut core = Core::launched(launched.spec(), client_tag, prompt);
+        let pipe = Detached::launch_exec(host, id, &exec).await?;
+        pipe.write(&core.start()).await?;
+        let me = Self::from_parts(pipe, core);
+        if let Some(message) = me.pipe.sandbox().and_then(|a| a.notice()) {
+            me.lock_queued().push(Event::Notice { message });
+        }
+        Ok(me)
+    }
+
     /// Starts the harness of session `id` again after it stopped running
     /// (the host rebooted, or it exited), resuming the harness's own session
     /// with what `spec.json` recorded: model, permission, launcher,
@@ -88,22 +133,15 @@ impl Session {
             .as_deref()
             .and_then(SessionSpec::from_json)
             .ok_or_else(|| Error::NotResumable(id.to_owned()))?;
-        let (launched, _) = acc_core::session::Session::revive(&spec, client_tag).map_err(|e| match e {
-            acc_core::session::SessionError::NotResumable(id) => Error::NotResumable(id),
-            _ => Error::Invalid("the session's spec.json can't be relaunched"),
-        })?;
-        let spec = launched.spec();
-        let mut config = SessionConfig::new(spec.harness, spec.cwd.clone());
-        config.opening = Opening::Resume {
-            native_id: spec.native_id.clone().unwrap_or_default(),
-        };
-        config.model = spec.model.clone();
-        config.client_tag = client_tag.to_owned();
-        config.sandbox = spec.sandbox.clone();
-        let mut core = Core::new(config);
-        // The launch the core session built keeps the permission mode and
-        // launcher, which the live session doesn't know about.
-        let pipe = Detached::launch(host, id, &spec.launch, &spec.cwd, Some(&spec.to_json())).await?;
+        let (launched, exec) =
+            acc_core::session::Session::revive(&spec, client_tag).map_err(|e| match e {
+                acc_core::session::SessionError::NotResumable(id) => Error::NotResumable(id),
+                _ => Error::Invalid("the session's spec.json can't be relaunched"),
+            })?;
+        // The core session's launch and driver keep everything the session
+        // started with (permission mode, launcher, system prompt, MCP servers...).
+        let mut core = Core::launched(launched.spec(), client_tag, None);
+        let pipe = Detached::launch_exec(host, id, &exec).await?;
         pipe.write(&core.start()).await?;
         let me = Self::from_parts(pipe, core);
         if let Some(message) = me.pipe.sandbox().and_then(|a| a.notice()) {
@@ -270,6 +308,14 @@ impl Session {
             }
             Err(e) => Err(e),
         }
+    }
+}
+
+fn request_err(e: acc_core::session::SessionError) -> Error {
+    match e {
+        acc_core::session::SessionError::Driver(e) => Error::Driver(e),
+        acc_core::session::SessionError::InvalidId(id) => Error::InvalidId(id),
+        e => Error::Request(e.to_string()),
     }
 }
 

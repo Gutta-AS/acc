@@ -267,7 +267,7 @@ impl CodexDriver {
             Value::Object(
                 servers
                     .iter()
-                    .map(|s| (format!("mcp_servers.{}", s.name), s.config()))
+                    .map(|s| (format!("mcp_servers.{}", s.name), s.codex_config()))
                     .collect(),
             )
         })

@@ -46,8 +46,9 @@ fn ssh_err(e: ssh::Error) -> Error {
         E::NotRunning(_) => "NotRunning",
         E::NotResumable(_) => "NotResumable",
         E::Remote { .. } => "Remote",
+        E::SandboxUnavailable(_) => "SandboxUnavailable",
         E::Driver(_) => "Driver",
-        E::Key(_) | E::InvalidId(_) | E::Invalid(_) => "InvalidArgument",
+        E::Key(_) | E::InvalidId(_) | E::Invalid(_) | E::Request(_) => "InvalidArgument",
         E::Ssh(_) => "Ssh",
         E::Local(_) => "Local",
     };
@@ -87,6 +88,16 @@ pub struct HostKeyCheck {
     pub accept_any: Option<bool>,
 }
 
+/// A proxy the SSH connection goes through.
+#[napi(object)]
+pub struct SshProxy {
+    /// A SOCKS5 proxy's `host:port` (tailscaled's `--socks5-server`, say).
+    pub socks5: String,
+    /// Let the proxy resolve the host's name (default true), as Tailscale's
+    /// MagicDNS names need; false resolves it here.
+    pub remote_dns: Option<bool>,
+}
+
 #[napi(object)]
 pub struct SshConfig {
     pub host: String,
@@ -101,6 +112,8 @@ pub struct SshConfig {
     pub keepalive_interval_ms: Option<u32>,
     /// Unanswered keepalives before the connection counts as lost. Default 3.
     pub keepalive_max: Option<u32>,
+    /// Dial through a proxy rather than directly.
+    pub proxy: Option<SshProxy>,
 }
 
 #[napi(object)]
@@ -241,6 +254,15 @@ impl SshHost {
         if let Some(n) = config.keepalive_max {
             c.keepalive_max = n as usize;
         }
+        if let Some(p) = config.proxy {
+            if p.socks5.trim().is_empty() {
+                return Err(invalid("proxy.socks5 needs a host:port"));
+            }
+            c.proxy = Some(ssh::Proxy::Socks5 {
+                addr: p.socks5,
+                remote_dns: p.remote_dns.unwrap_or(true),
+            });
+        }
         Ok(Self {
             host: Arc::new(ssh::Host::new(c)),
         })
@@ -337,6 +359,75 @@ impl SshHost {
         })
     }
 
+    /// Starts session `id` detached on the host from a full launch request
+    /// (acc-core's `LaunchRequest`, snake_case): permission, launcher,
+    /// worktree, sandbox and `require_sandbox`, system prompt, MCP servers
+    /// (stdio or HTTP), spend cap, labels, title and the first prompt are
+    /// all honoured and kept in `spec.json`. `clientTag` defaults to "acc".
+    /// A required sandbox the host can't apply fails `[SandboxUnavailable]`.
+    #[napi(ts_args_type = "id: string, request: LaunchRequest, clientTag?: string | null")]
+    pub async fn launch(
+        &self,
+        id: String,
+        request: Value,
+        client_tag: Option<Value>,
+    ) -> Result<RemoteSession> {
+        let request: acc_core::session::LaunchRequest = from_js(request, "launch request")?;
+        let tag = from_js::<Option<String>>(client_tag.unwrap_or(Value::Null), "clientTag")?
+            .unwrap_or_else(|| "acc".to_owned());
+        let session = ssh::Session::launch_request(self.host.clone(), &id, request, &tag)
+            .await
+            .map_err(ssh_err)?;
+        Ok(RemoteSession {
+            inner: Arc::new(session),
+        })
+    }
+
+    /// Makes git worktree `name` (`[A-Za-z0-9_-]{1,64}`, under
+    /// `~/.acc/w/`) for the repository `cwd` is in, from `base` (default:
+    /// the remote's default branch, fetched first with `fetch`) on `branch`
+    /// (default `acc/<name>`). An existing worktree is reused. Launch in
+    /// `path` with `worktree: name`.
+    #[napi(
+        ts_args_type = "cwd: string, name: string, options?: { base?: string | null; branch?: string | null; fetch?: boolean }"
+    )]
+    pub async fn add_worktree(
+        &self,
+        cwd: String,
+        name: String,
+        options: Option<Value>,
+    ) -> Result<WorktreeAdded> {
+        use acc_core::worktree;
+        if !worktree::valid_name(&name) {
+            return Err(invalid(format!(
+                "worktree name {name:?} must be [A-Za-z0-9_-]{{1,64}}"
+            )));
+        }
+        let o = from_js::<Option<WorktreeOptions>>(options.unwrap_or(Value::Null), "worktree options")?
+            .unwrap_or_default();
+        let script = worktree::add_script_with(
+            &cwd,
+            &name,
+            o.base.as_deref(),
+            o.branch.as_deref(),
+            o.fetch.unwrap_or(false),
+        );
+        let out = self.host.exec(&script, &[]).await.map_err(ssh_err)?;
+        let out = out.ok().map_err(ssh_err)?;
+        let (path, branch) = worktree::parse_add(&out.stdout_str())
+            .ok_or_else(|| fail("Remote", "the worktree script printed no directory and branch"))?;
+        Ok(WorktreeAdded { path, branch })
+    }
+
+    /// What a sandboxed session would get on the host now, without
+    /// starting a harness: `bwrap` (Linux), `seatbelt` (macOS), or `none`
+    /// with the reason.
+    #[napi(ts_return_type = "Promise<SandboxApplied>")]
+    pub async fn probe_sandbox(&self) -> Result<Value> {
+        let support = self.host.probe_sandbox().await.map_err(ssh_err)?;
+        to_js(&support.applied)
+    }
+
     /// Starts session `id` again after it stopped running (the host
     /// rebooted, or it exited), resuming the harness's own session with what
     /// the session recorded. `[NotResumable]` when the harness never
@@ -368,6 +459,22 @@ impl SshHost {
         let pipe = ssh::Detached::attach(self.host.clone(), &id, 0).map_err(ssh_err)?;
         pipe.remove().await.map_err(ssh_err)
     }
+}
+
+/// `addWorktree`'s options; `null` and missing are the same.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WorktreeOptions {
+    base: Option<String>,
+    branch: Option<String>,
+    fetch: Option<bool>,
+}
+
+#[napi(object)]
+pub struct WorktreeAdded {
+    /// The directory matching `cwd` inside the worktree, absolute.
+    pub path: String,
+    pub branch: String,
 }
 
 // ---------------------------------------------------------------------------

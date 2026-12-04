@@ -105,6 +105,12 @@ pub struct LaunchRequest {
     /// is the opinionated preset; `None` runs it unconfined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<Sandbox>,
+    /// With `sandbox`: a host that can't apply it (no `bwrap`, user
+    /// namespaces blocked, no `sandbox-exec`) fails the launch with
+    /// [`crate::detached::EXIT_NO_SANDBOX`] instead of starting the harness
+    /// unconfined. Kept in `spec.json` and carried over to relaunches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_sandbox: bool,
     /// Claude only: a tool call that would wait on a permission prompt is
     /// denied and the turn continues (`permissions.denyInsteadOfPrompting`),
     /// for sessions nobody is watching.
@@ -173,50 +179,107 @@ impl SpendCap {
     }
 }
 
-/// A stdio MCP server for one session (see [`LaunchRequest::mcp_servers`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// An MCP server for one session (see [`LaunchRequest::mcp_servers`]):
+/// stdio (`command`, `args`, `env`) or streamable HTTP (`url`, `headers`),
+/// exactly one of `command` and `url`. In JSON the unused form's fields are
+/// left out: `{"name", "command", "args"?, "env"?}` or
+/// `{"name", "url", "headers"?}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMcpServer {
     /// 1-64 of `A-Z a-z 0-9 _ -`; the harness prefixes its tools with it.
     pub name: String,
+    /// The stdio server's program; empty for an HTTP server.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// The HTTP server's endpoint (`http://` or `https://`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Headers sent with every request to `url` (an `Authorization` token,
+    /// say). Claude reads them from a file only the user can read, never
+    /// from its command line.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
 }
 
 impl SessionMcpServer {
+    /// Whether this is an HTTP server (`url`) rather than a stdio one.
+    pub fn is_http(&self) -> bool {
+        self.url.is_some()
+    }
+
     fn valid(&self) -> bool {
-        (1..=64).contains(&self.name.len())
+        let name_ok = (1..=64).contains(&self.name.len())
             && self
                 .name
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            && !self.command.trim().is_empty()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let form_ok = match &self.url {
+            None => !self.command.trim().is_empty() && self.headers.is_empty(),
+            Some(url) => {
+                self.command.is_empty()
+                    && self.args.is_empty()
+                    && self.env.is_empty()
+                    && (url.starts_with("http://") || url.starts_with("https://"))
+                    && !url.contains(char::is_whitespace)
+            }
+        };
+        name_ok && form_ok
     }
 
-    /// The `{command, args, env}` object Claude and Codex configs take.
+    /// The `mcpServers` entry Claude's config takes: `{command, args, env}`,
+    /// or `{type: "http", url, headers}`.
     pub fn config(&self) -> serde_json::Value {
-        serde_json::json!({ "command": self.command, "args": self.args, "env": self.env })
+        match &self.url {
+            Some(url) => serde_json::json!({ "type": "http", "url": url, "headers": self.headers }),
+            None => serde_json::json!({ "command": self.command, "args": self.args, "env": self.env }),
+        }
     }
 
-    /// The ACP `McpServer` (stdio): env as `{name, value}` pairs.
+    /// The `mcp_servers.<name>` table Codex's config takes: `{command, args,
+    /// env}`, or `{url, http_headers}`.
+    pub fn codex_config(&self) -> serde_json::Value {
+        match &self.url {
+            Some(url) => serde_json::json!({ "url": url, "http_headers": self.headers }),
+            None => self.config(),
+        }
+    }
+
+    /// The ACP `McpServer`: stdio with env as `{name, value}` pairs, or
+    /// `http` with headers the same way.
     pub fn acp(&self) -> serde_json::Value {
-        let env: Vec<_> = self
-            .env
-            .iter()
-            .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
-            .collect();
-        serde_json::json!({ "name": self.name, "command": self.command, "args": self.args, "env": env })
+        let pairs = |m: &BTreeMap<String, String>| -> Vec<serde_json::Value> {
+            m.iter()
+                .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+                .collect()
+        };
+        match &self.url {
+            Some(url) => serde_json::json!({
+                "type": "http", "name": self.name, "url": url, "headers": pairs(&self.headers),
+            }),
+            None => serde_json::json!({
+                "name": self.name, "command": self.command, "args": self.args, "env": pairs(&self.env),
+            }),
+        }
     }
 }
 
-/// Claude's `--mcp-config=<json>` for these servers. One argument, since
-/// the flag takes several values and would swallow the next one.
-fn claude_mcp_config(servers: &[SessionMcpServer]) -> String {
+/// Whether `harness` takes session MCP servers over HTTP. ACP agents only
+/// might (`mcpCapabilities.http`) and pi's extension takes stdio ones only,
+/// so for those an HTTP server fails the launch rather than being dropped.
+fn takes_http_mcp(harness: Harness) -> bool {
+    matches!(harness, Harness::Claude | Harness::Codex)
+}
+
+/// Claude's config for these servers (`{"mcpServers": {...}}`), which the
+/// launch writes to the session's `mcp.json`, readable by the user only.
+fn claude_mcp_json(servers: &[SessionMcpServer]) -> String {
     let map: serde_json::Map<String, serde_json::Value> =
         servers.iter().map(|s| (s.name.clone(), s.config())).collect();
-    format!("--mcp-config={}", serde_json::json!({ "mcpServers": map }))
+    serde_json::json!({ "mcpServers": map }).to_string()
 }
 
 /// pi's arguments and environment for these servers: the extension that
@@ -270,6 +333,9 @@ pub struct SessionSpec {
     /// for this harness are in `launch.sandbox`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<Sandbox>,
+    /// See [`LaunchRequest::require_sandbox`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_sandbox: bool,
     /// See [`LaunchRequest::deny_instead_of_prompting`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deny_instead_of_prompting: bool,
@@ -310,6 +376,7 @@ impl SessionSpec {
             launcher: None,
             worktree: None,
             sandbox: None,
+            require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
             mcp_servers: Vec::new(),
@@ -380,8 +447,14 @@ pub enum SessionError {
     NoCheckpoints,
     #[error("invalid spend cap: the amount must be a number above zero")]
     InvalidSpendCap,
-    #[error("invalid MCP server {0:?}: a name of 1-64 of A-Z a-z 0-9 _ - and a command")]
+    #[error(
+        "invalid MCP server {0:?}: a name of 1-64 of A-Z a-z 0-9 _ - and either a command \
+         (with args and env) or an http(s) url (with headers)"
+    )]
     InvalidMcpServer(String),
+    /// [`LaunchRequest::require_sandbox`] without a [`LaunchRequest::sandbox`].
+    #[error("require_sandbox needs a sandbox to require")]
+    NoSandbox,
     /// [`Session::revive`] needs the harness's own session id, and this
     /// session stopped before the harness reported one.
     #[error("session {0} can't be recovered: its harness never reported a session id")]
@@ -473,7 +546,7 @@ impl std::fmt::Debug for Session {
 /// Separates the status line from the history in [`Session::status_exec`].
 const HISTORY_MARK: &str = "--acc-history--";
 
-fn driver_for(spec: &SessionSpec, attach: bool, tag: &str) -> Box<dyn Driver> {
+pub(crate) fn driver_for(spec: &SessionSpec, attach: bool, tag: &str) -> Box<dyn Driver> {
     let resume = if attach { None } else { spec.resume.clone() };
     match spec.harness {
         Harness::Claude => Box::new(ClaudeDriver::new(ClaudeConfig {
@@ -542,7 +615,7 @@ fn restore_driver(harness: Harness, state: Value) -> Result<Box<dyn Driver>, ser
 }
 
 /// Whether the harness takes a prompt before it reports its session.
-fn prompt_before_session(h: Harness) -> bool {
+pub(crate) fn prompt_before_session(h: Harness) -> bool {
     matches!(h, Harness::Claude | Harness::Pi)
 }
 
@@ -570,6 +643,15 @@ impl Session {
         }
         if let Some(bad) = req.mcp_servers.iter().find(|s| !s.valid()) {
             return Err(SessionError::InvalidMcpServer(bad.name.clone()));
+        }
+        if req.mcp_servers.iter().any(SessionMcpServer::is_http) && !takes_http_mcp(harness) {
+            return Err(SessionError::Driver(DriverError::Unsupported {
+                harness,
+                what: "session MCP servers over HTTP (Claude and Codex take them; give it a stdio server)",
+            }));
+        }
+        if req.require_sandbox && req.sandbox.is_none() {
+            return Err(SessionError::NoSandbox);
         }
         if let Some(cap) = &req.spend_cap {
             if !(cap.amount.is_finite() && cap.amount > 0.0) {
@@ -607,6 +689,7 @@ impl Session {
             launcher: req.launcher.clone(),
             worktree: req.worktree.clone(),
             sandbox: req.sandbox.clone(),
+            require_sandbox: req.require_sandbox,
             deny_instead_of_prompting: req.deny_instead_of_prompting,
             system_prompt: req.system_prompt.clone().filter(|p| !p.trim().is_empty()),
             mcp_servers: req.mcp_servers.clone(),
@@ -631,9 +714,14 @@ impl Session {
                 .args
                 .extend(["--append-system-prompt".to_owned(), prompt.clone()]);
         }
-        if harness == Harness::Claude && !spec.mcp_servers.is_empty() {
-            spec.launch.args.push(claude_mcp_config(&spec.mcp_servers));
-        }
+        // A file in the session directory, written from the launch's stdin,
+        // so neither headers nor env values show on a command line.
+        let mcp_json = (harness == Harness::Claude && !spec.mcp_servers.is_empty()).then(|| {
+            spec.launch
+                .args
+                .push(format!("--mcp-config={}", dir.mcp_config_path()));
+            claude_mcp_json(&spec.mcp_servers)
+        });
         if harness == Harness::Pi && !spec.mcp_servers.is_empty() {
             let (args, env) = pi_mcp_launch(&spec.mcp_servers);
             spec.launch.args.extend(args);
@@ -646,12 +734,20 @@ impl Session {
             spec.launch = launcher.wrap(spec.launch);
         }
         // Outermost, so a launcher's prefix (`nice`, `env`) runs inside it.
-        spec.launch.sandbox = spec.sandbox.as_ref().map(|s| crate::sandbox::rules(harness, s));
-        let mut script = dir.launch_script_with_spec(&spec.launch, &spec.cwd, Some(&spec.to_json()));
+        spec.launch.sandbox = spec.sandbox.as_ref().map(|s| crate::sandbox::Rules {
+            required: spec.require_sandbox,
+            ..crate::sandbox::rules(harness, s)
+        });
+        let mut exec = dir.launch_exec(
+            &spec.launch,
+            &spec.cwd,
+            Some(&spec.to_json()),
+            mcp_json.as_deref(),
+        );
         if spec.checkpoints {
-            script.push_str(&crate::checkpoint::follower_script(&dir, &spec.cwd, harness));
+            exec.script
+                .push_str(&crate::checkpoint::follower_script(&dir, &spec.cwd, harness));
         }
-        let exec = Exec::new(script);
         let mut transmit = driver.handshake();
         let has_text = req.prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
         let mut pending_prompt = (has_text || !req.attachments.is_empty()).then(|| Command::Prompt {
@@ -738,6 +834,7 @@ impl Session {
             launcher: spec.launcher.clone(),
             worktree: spec.worktree.clone(),
             sandbox: spec.sandbox.clone(),
+            require_sandbox: spec.require_sandbox,
             deny_instead_of_prompting: spec.deny_instead_of_prompting,
             system_prompt: spec.system_prompt.clone(),
             mcp_servers: spec.mcp_servers.clone(),
@@ -1260,6 +1357,7 @@ impl Session {
             launcher: self.spec.launcher.clone(),
             worktree: self.spec.worktree.clone(),
             sandbox: self.spec.sandbox.clone(),
+            require_sandbox: self.spec.require_sandbox,
             deny_instead_of_prompting: self.spec.deny_instead_of_prompting,
             system_prompt: self.spec.system_prompt.clone(),
             mcp_servers: self.spec.mcp_servers.clone(),
@@ -1296,6 +1394,7 @@ impl Session {
             // rules for the new harness.
             launcher: self.spec.launcher.clone(),
             sandbox: self.spec.sandbox.clone(),
+            require_sandbox: self.spec.require_sandbox,
             system_prompt: self.spec.system_prompt.clone(),
             mcp_servers: self.spec.mcp_servers.clone(),
             // Unless the new harness doesn't count in that unit.
@@ -1822,6 +1921,7 @@ mod tests {
             command: "sh".into(),
             args: vec!["/h/.acc-ui/server-1.sh".into()],
             env: BTreeMap::from([("ACC_UI_SESSION".into(), "s1".into())]),
+            ..SessionMcpServer::default()
         }
     }
 
@@ -1832,7 +1932,7 @@ mod tests {
             r.mcp_servers = vec![mcp_server()];
             Session::launch(r, "mcp1", "t", 0)
         };
-        let (s, _) = with(Harness::Claude).unwrap();
+        let (s, exec) = with(Harness::Claude).unwrap();
         let arg = s
             .spec()
             .launch
@@ -1840,7 +1940,9 @@ mod tests {
             .iter()
             .find_map(|a| a.strip_prefix("--mcp-config="))
             .unwrap();
-        let config: serde_json::Value = serde_json::from_str(arg).unwrap();
+        assert_eq!(arg, "~/.acc/s/mcp1/mcp.json");
+        let stdin = String::from_utf8(exec.stdin).unwrap();
+        let config: serde_json::Value = serde_json::from_str(stdin.split_once('\n').unwrap().1).unwrap();
         assert_eq!(
             config,
             serde_json::json!({"mcpServers": {"acc_ui": {"command": "sh",
@@ -1909,6 +2011,142 @@ mod tests {
                 .all(|(k, _)| k != crate::detached::PI_MCP_ENV)
         );
         assert!(!exec.script.contains("session-mcp.ts"));
+    }
+
+    fn http_server() -> SessionMcpServer {
+        SessionMcpServer {
+            name: "planui".into(),
+            url: Some("https://planui.example/mcp".into()),
+            headers: BTreeMap::from([("Authorization".into(), "Bearer s3cret-token".into())]),
+            ..SessionMcpServer::default()
+        }
+    }
+
+    #[test]
+    fn http_mcp_servers_take_either_shape_and_one_form_only() {
+        let http: SessionMcpServer = serde_json::from_str(
+            r#"{"name":"planui","url":"https://planui.example/mcp","headers":{"Authorization":"Bearer s3cret-token"}}"#,
+        )
+        .unwrap();
+        assert_eq!(http, http_server());
+        assert_eq!(
+            serde_json::to_value(&http).unwrap(),
+            serde_json::json!({"name": "planui", "url": "https://planui.example/mcp",
+                "headers": {"Authorization": "Bearer s3cret-token"}})
+        );
+        let stdio: SessionMcpServer = serde_json::from_str(r#"{"name":"acc_ui","command":"sh"}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(&stdio).unwrap(),
+            serde_json::json!({"name": "acc_ui", "command": "sh"})
+        );
+        assert_eq!(
+            http.config(),
+            serde_json::json!({"type": "http", "url": "https://planui.example/mcp",
+                "headers": {"Authorization": "Bearer s3cret-token"}})
+        );
+        assert_eq!(
+            http.codex_config(),
+            serde_json::json!({"url": "https://planui.example/mcp",
+                "http_headers": {"Authorization": "Bearer s3cret-token"}})
+        );
+        let launch = |server: SessionMcpServer| {
+            let mut r = req(Harness::Claude);
+            r.mcp_servers = vec![server];
+            Session::launch(r, "mcp5", "t", 0).map(drop)
+        };
+        for bad in [
+            // Both forms, neither, a URL that isn't HTTP, headers on stdio.
+            SessionMcpServer {
+                command: "sh".into(),
+                ..http_server()
+            },
+            SessionMcpServer {
+                name: "x".into(),
+                ..SessionMcpServer::default()
+            },
+            SessionMcpServer {
+                url: Some("file:///etc/passwd".into()),
+                ..http_server()
+            },
+            SessionMcpServer {
+                url: None,
+                command: "sh".into(),
+                ..http_server()
+            },
+        ] {
+            assert!(
+                matches!(launch(bad.clone()), Err(SessionError::InvalidMcpServer(_))),
+                "{bad:?}"
+            );
+        }
+        // Harnesses that can't take HTTP fail the launch instead of dropping it.
+        for h in [Harness::Pi, Harness::Copilot, Harness::Cursor, Harness::Opencode] {
+            let mut r = req(h);
+            r.mcp_servers = vec![http_server()];
+            assert!(
+                matches!(
+                    Session::launch(r, "mcp6", "t", 0),
+                    Err(SessionError::Driver(DriverError::Unsupported { .. }))
+                ),
+                "{h:?}"
+            );
+        }
+        let mut r = req(Harness::Codex);
+        r.mcp_servers = vec![http_server()];
+        let (mut s, _) = Session::launch(r, "mcp7", "t", 0).unwrap();
+        let t = String::from_utf8(s.take_transmit()).unwrap();
+        assert!(t.contains(r#""mcp_servers.planui":{"http_headers""#), "{t}");
+    }
+
+    #[test]
+    fn claude_reads_mcp_servers_from_a_private_file_not_its_command_line() {
+        let mut r = req(Harness::Claude);
+        r.mcp_servers = vec![http_server(), mcp_server()];
+        let (s, exec) = Session::launch(r, "mcpf", "t", 0).unwrap();
+        let args = &s.spec().launch.args;
+        assert!(
+            args.contains(&"--mcp-config=~/.acc/s/mcpf/mcp.json".to_owned()),
+            "{args:?}"
+        );
+        // No header or env value on the command line, in the script, or
+        // anywhere but the launch's stdin.
+        for secret in ["s3cret-token", "ACC_UI_SESSION"] {
+            assert!(!args.iter().any(|a| a.contains(secret)), "{args:?}");
+            assert!(!exec.script.contains(secret), "{}", exec.script);
+        }
+        let stdin = String::from_utf8(exec.stdin.clone()).unwrap();
+        let (spec_line, config) = stdin.split_once('\n').unwrap();
+        assert_eq!(SessionSpec::from_json(spec_line).as_ref(), Some(s.spec()));
+        let config: serde_json::Value = serde_json::from_str(config).unwrap();
+        assert_eq!(config["mcpServers"]["planui"]["type"], "http");
+        assert_eq!(
+            config["mcpServers"]["planui"]["headers"]["Authorization"],
+            "Bearer s3cret-token"
+        );
+        assert!(
+            exec.script
+                .contains("--mcp-config=\"$HOME\"/.acc/s/mcpf/mcp.json")
+        );
+    }
+
+    #[test]
+    fn require_sandbox_needs_a_sandbox_and_is_kept() {
+        let mut r = req(Harness::Claude);
+        r.require_sandbox = true;
+        assert!(matches!(
+            Session::launch(r.clone(), "rs1", "t", 0),
+            Err(SessionError::NoSandbox)
+        ));
+        r.sandbox = Some(Sandbox::default());
+        let (s, exec) = Session::launch(r, "rs1", "t", 0).unwrap();
+        assert!(s.spec().launch.sandbox.as_ref().unwrap().required);
+        assert!(exec.script.contains("echo 7 >"), "{}", exec.script);
+        let spec = SessionSpec::from_json(&s.spec().to_json()).unwrap();
+        assert!(spec.require_sandbox);
+        assert!(s.relaunch(false, None).require_sandbox);
+        assert!(s.handoff(Harness::Codex, None).unwrap().require_sandbox);
+        let (plain, _) = Session::launch(req(Harness::Claude), "rs2", "t", 0).unwrap();
+        assert!(!plain.spec().to_json().contains("require_sandbox"));
     }
 
     #[test]

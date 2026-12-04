@@ -16,7 +16,7 @@ export interface LaunchSpec {
   env: [string, string][];
   protocol: "claude_stream_json" | "codex_app_server" | "acp" | "pi_rpc" | "opencode_http";
   /** Set for a sandboxed session: the paths it may write and may not read. */
-  sandbox?: { workspace: boolean; write: string[]; hide: string[]; show?: string[]; seatbelt_args?: string[]; seatbelt_before?: string } | null;
+  sandbox?: { workspace: boolean; write: string[]; hide: string[]; show?: string[]; seatbelt_args?: string[]; seatbelt_before?: string; required?: boolean } | null;
 }
 
 export type RunState =
@@ -305,7 +305,13 @@ export interface SessionSpec {
   parent: string | null;
   labels?: Record<string, string>;
   worktree?: string;
+  /** The sandbox asked for. */
+  sandbox?: Sandbox;
+  /** A host that couldn't apply `sandbox` refused to start the harness. */
+  require_sandbox?: boolean;
   deny_instead_of_prompting?: boolean;
+  system_prompt?: string;
+  mcp_servers?: SessionMcpServer[];
   /** Spend cap passed as the harness's launch flag: Claude in `usd`, Copilot in `credits`. */
   spend_cap?: { amount: number; unit: "usd" | "credits" };
   /** The working tree is snapshotted at the edges of each turn. */
@@ -335,6 +341,44 @@ export interface SessionConfig {
   client_tag?: string | null;
   /** Confine the harness (Seatbelt on macOS, bubblewrap on Linux). `{}` is the opinionated preset. */
   sandbox?: Sandbox | null;
+}
+
+/**
+ * An MCP server for one session: stdio, or streamable HTTP (Claude and Codex only; other harnesses
+ * fail the launch). Claude reads them from `~/.acc/s/<id>/mcp.json` (mode 0600), never from its
+ * command line, so headers stay out of the process list.
+ */
+export type SessionMcpServer =
+  | { name: string; command: string; args?: string[]; env?: Record<string, string> }
+  | { name: string; url: string; headers?: Record<string, string> };
+
+/** acc-core's LaunchRequest, serde shape (snake_case). */
+export interface LaunchRequest {
+  harness?: HarnessId;
+  /** Working directory on the host; absolute for ACP harnesses. */
+  cwd: string;
+  model?: string | null;
+  /** Claude permission mode, Codex profile or approval policy, Cursor `yolo`, opencode `auto`, Copilot `allow_all`. */
+  permission?: string | null;
+  title?: string | null;
+  /** First prompt, sent as soon as the harness can take it. */
+  prompt?: string | null;
+  /** The embedder's notes, kept in `spec.json`. */
+  labels?: Record<string, string>;
+  /** Start inside a wrapper, from another executable, or with extra flags. */
+  launcher?: { prefix?: string[]; program?: string | null; args?: string[] } | null;
+  /** The worktree `cwd` is in (`addWorktree`'s `name`). */
+  worktree?: string | null;
+  sandbox?: Sandbox | null;
+  /** With `sandbox`: a host that can't apply it fails the launch `[SandboxUnavailable]` instead of running unconfined. */
+  require_sandbox?: boolean;
+  /** Claude: deny tool calls that would wait on a permission prompt. */
+  deny_instead_of_prompting?: boolean;
+  /** Appended to the harness's own system prompt. */
+  system_prompt?: string | null;
+  mcp_servers?: SessionMcpServer[];
+  /** Claude in `usd`, Copilot in `credits`; other harnesses can't take one. */
+  spend_cap?: { amount: number; unit: "usd" | "credits" } | null;
 }
 
 /** What a sandboxed session may do. */
@@ -385,6 +429,11 @@ export interface SshConfig {
   connectTimeoutMs?: number;
   keepaliveIntervalMs?: number;
   keepaliveMax?: number;
+  /**
+   * Dial through a SOCKS5 proxy (`host:port`, such as tailscaled's `--socks5-server`). `remoteDns`
+   * (default true) lets the proxy resolve `host`, as MagicDNS names need.
+   */
+  proxy?: { socks5: string; remoteDns?: boolean };
 }
 
 export interface ExecOutput {
@@ -397,7 +446,9 @@ export interface ExecOutput {
 /** Thrown errors carry acc-ffi's `AccError` variant name as `code`. */
 export type AccErrorCode =
   | "Timeout" | "Disconnected" | "AuthRejected" | "HostKeyRejected" | "Agent" | "NotRunning"
-  | "Remote" | "Driver" | "InvalidArgument" | "Ssh" | "Local" | "Internal";
+  | "Remote" | "Driver" | "InvalidArgument" | "Ssh" | "Local" | "Internal" | "NotResumable"
+  /** `launch` with `require_sandbox`, on a host that can't sandbox: the harness never started. */
+  | "SandboxUnavailable";
 
 /** A host reachable over SSH. Connects on first use and redials whenever the connection dropped. */
 export declare class SshHost {
@@ -422,6 +473,27 @@ export declare class SshHost {
   listSessions(): Promise<DetachedInfo[]>;
   /** Starts a harness detached as session `id` (`[A-Za-z0-9_-]{1,64}`). */
   launchSession(id: string, config: SessionConfig): Promise<RemoteSession>;
+  /**
+   * Starts session `id` from a full launch request: permission, launcher, worktree, sandbox and
+   * `require_sandbox`, system prompt, MCP servers, spend cap, labels and the first prompt are all
+   * honoured and kept in `spec.json`. `clientTag` defaults to "acc". Fails `[SandboxUnavailable]`
+   * when `require_sandbox` is set and the host can't sandbox, `[InvalidArgument]` for a request the
+   * core refuses and `[Driver]` for what the harness can't take (an HTTP MCP server on pi, say).
+   */
+  launch(id: string, request: LaunchRequest, clientTag?: string | null): Promise<RemoteSession>;
+  /**
+   * Makes (or reuses) git worktree `name` (`[A-Za-z0-9_-]{1,64}`, under `~/.acc/w/`) for the
+   * repository `cwd` is in: from `base` (default: the remote's default branch, fetched first with
+   * `fetch`; `HEAD` without a remote) on `branch` (default `acc/<name>`). `path` is the directory
+   * matching `cwd` in it; launch there with `worktree: name`.
+   */
+  addWorktree(
+    cwd: string,
+    name: string,
+    options?: { base?: string | null; branch?: string | null; fetch?: boolean },
+  ): Promise<{ path: string; branch: string }>;
+  /** What a sandboxed session would get on the host now, without starting a harness. */
+  probeSandbox(): Promise<SandboxApplied>;
   /** Joins a running session, replaying its log, then follows it live. */
   attachSession(id: string, config: SessionConfig): RemoteSession;
   /**

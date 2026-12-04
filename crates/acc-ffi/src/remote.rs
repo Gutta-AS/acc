@@ -29,8 +29,12 @@ impl From<ssh::Error> for AccError {
                 exit_code: code,
                 stderr,
             },
+            E::SandboxUnavailable(reason) => Self::Remote {
+                exit_code: Some(acc_core::detached::EXIT_NO_SANDBOX),
+                stderr: format!("sandbox required but not applied: {reason}"),
+            },
             E::Driver(e) => e.into(),
-            e @ (E::Key(_) | E::InvalidId(_) | E::Invalid(_)) => Self::InvalidArgument {
+            e @ (E::Key(_) | E::InvalidId(_) | E::Invalid(_) | E::Request(_)) => Self::InvalidArgument {
                 reason: e.to_string(),
             },
             e @ (E::Ssh(_) | E::Local(_)) => Self::Ssh {

@@ -314,3 +314,147 @@ async fn a_named_variable_reaches_the_script_and_an_unnamed_one_does_not() {
     }
     assert_eq!(String::from_utf8_lossy(&seen), env!("CARGO_MANIFEST_DIR"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launches_a_full_request_with_a_private_mcp_config() {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    use acc_core::harness::{Harness, Launcher};
+    use acc_core::session::SessionMcpServer;
+    use acc_ssh::{LaunchRequest, Session, SessionSpec};
+
+    let host = Arc::new(Host::local());
+    let id = unique("request");
+    let out = std::env::temp_dir().join(format!("acc-request-{}", std::process::id()));
+    std::fs::create_dir_all(&out).expect("mkdir");
+    // Stands in for Claude: records its arguments and the MCP config it was
+    // pointed at, then echoes what the session writes.
+    let script = format!(
+        "printf '%s\\n' \"$@\" >{o}/args; for a; do case $a in --mcp-config=*) cat \"${{a#--mcp-config=}}\" >{o}/seen ;; esac; done; exec cat",
+        o = out.display()
+    );
+    let request = LaunchRequest {
+        harness: Some(Harness::Claude),
+        cwd: "/tmp".into(),
+        permission: Some("plan".into()),
+        title: Some("From planui".into()),
+        prompt: Some("hello there".into()),
+        labels: BTreeMap::from([("ticket".into(), "PLA-1".into())]),
+        launcher: Some(Launcher {
+            prefix: vec!["sh".into(), "-c".into(), script, "x".into()],
+            program: None,
+            args: vec![],
+        }),
+        system_prompt: Some("Be brief.".into()),
+        mcp_servers: vec![SessionMcpServer {
+            name: "planui".into(),
+            url: Some("https://planui.example/mcp".into()),
+            headers: BTreeMap::from([("Authorization".into(), "Bearer s3cret".into())]),
+            ..SessionMcpServer::default()
+        }],
+        ..LaunchRequest::default()
+    };
+    let s = Session::launch_request(host.clone(), &id, request, "planui")
+        .await
+        .expect("launch");
+    assert_eq!(s.harness(), Harness::Claude);
+    assert_eq!(s.sandbox(), None);
+
+    // The prompt went out right after the handshake.
+    let log = acc_core::detached::SessionDir::new(&id).expect("id").log_path();
+    let mut echoed = String::new();
+    for _ in 0..250 {
+        echoed = host
+            .exec(&format!("cat {log}"), b"")
+            .await
+            .expect("cat")
+            .stdout_str();
+        if echoed.contains("hello there") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        echoed.contains("planui-1") && echoed.contains("hello there"),
+        "{echoed}"
+    );
+
+    let args = std::fs::read_to_string(out.join("args")).expect("args");
+    let home = std::env::var("HOME").expect("HOME");
+    let config = format!("{home}/.acc/s/{id}/mcp.json");
+    assert!(
+        args.lines().any(|a| a == format!("--mcp-config={config}")),
+        "{args}"
+    );
+    assert!(
+        args.contains("--permission-mode") && args.contains("Be brief."),
+        "{args}"
+    );
+    assert!(!args.contains("s3cret"), "{args}");
+    let seen = std::fs::read_to_string(out.join("seen")).expect("seen");
+    assert!(seen.contains(r#""type":"http""#), "{seen}");
+    assert!(seen.contains(r#""Authorization":"Bearer s3cret""#), "{seen}");
+    let mode = std::fs::metadata(&config).expect("mcp.json").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let spec = list(&host)
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|l| l.id == id)
+        .and_then(|l| l.spec_json)
+        .and_then(|j| SessionSpec::from_json(&j))
+        .expect("spec");
+    assert_eq!(spec.title.as_deref(), Some("From planui"));
+    assert_eq!(spec.labels.get("ticket").map(String::as_str), Some("PLA-1"));
+    assert_eq!(spec.mcp_servers.len(), 1);
+
+    s.pipe().stop().await.expect("stop");
+    while !matches!(s.pipe().status().await.expect("status"), Status::Exited { .. }) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    s.pipe().remove().await.expect("remove");
+    let _ = std::fs::remove_dir_all(&out);
+
+    // What the core refuses never runs.
+    let bad = LaunchRequest {
+        harness: Some(Harness::Pi),
+        cwd: "/tmp".into(),
+        mcp_servers: vec![SessionMcpServer {
+            name: "planui".into(),
+            url: Some("https://planui.example/mcp".into()),
+            ..SessionMcpServer::default()
+        }],
+        ..LaunchRequest::default()
+    };
+    assert!(matches!(
+        Session::launch_request(host.clone(), &unique("bad"), bad, "t").await,
+        Err(Error::Driver(_))
+    ));
+    let no_sandbox = LaunchRequest {
+        harness: Some(Harness::Claude),
+        cwd: "/tmp".into(),
+        require_sandbox: true,
+        ..LaunchRequest::default()
+    };
+    assert!(matches!(
+        Session::launch_request(host, &unique("bad"), no_sandbox, "t").await,
+        Err(Error::Request(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_refused_sandbox_is_its_own_error() {
+    let host = Arc::new(Host::local());
+    let exec = acc_core::exec::Exec::new(
+        "echo 'B none bwrap not found'; echo 'sandbox required but not applied: bwrap not found' >&2; exit 7"
+            .into(),
+    );
+    match Detached::launch_exec(host.clone(), &unique("nosbx"), &exec).await {
+        Err(Error::SandboxUnavailable(reason)) => assert_eq!(reason, "bwrap not found"),
+        other => panic!("{other:?}"),
+    }
+    let support = host.probe_sandbox().await.expect("probe");
+    assert!(!support.os.is_empty());
+}

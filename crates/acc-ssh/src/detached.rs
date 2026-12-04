@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use acc_core::detached::{self as scripts, EXIT_INCOMPLETE, EXIT_NOT_RUNNING, Listing, SessionDir, Status};
+use acc_core::detached::{
+    self as scripts, EXIT_INCOMPLETE, EXIT_NO_SANDBOX, EXIT_NOT_RUNNING, Listing, SessionDir, Status,
+};
 use acc_core::harness::LaunchSpec;
 use acc_core::sandbox::Applied as Sandboxed;
 use tokio::sync::Mutex;
@@ -109,6 +111,18 @@ impl Detached {
         spec_json: Option<&str>,
     ) -> Result<Self> {
         let dir = SessionDir::new(id).ok_or_else(|| Error::InvalidId(id.to_owned()))?;
+        let exec = acc_core::exec::Exec::new(dir.launch_script_with_spec(spec, cwd, spec_json));
+        Self::launch_exec(host, id, &exec).await
+    }
+
+    /// Runs a launch exec built elsewhere (by
+    /// [`acc_core::session::Session::launch`], or
+    /// [`SessionDir::launch_exec`]) for session `id`, stdin included, and
+    /// follows the session from where this run's output starts. A sandbox
+    /// the launch required and couldn't apply is
+    /// [`Error::SandboxUnavailable`].
+    pub async fn launch_exec(host: Arc<Host>, id: &str, exec: &acc_core::exec::Exec) -> Result<Self> {
+        SessionDir::new(id).ok_or_else(|| Error::InvalidId(id.to_owned()))?;
         // Remember where this run's output starts.
         let before = list(&host).await?;
         let offset = before.iter().find(|l| l.id == id).map_or(0, |l| l.status.size());
@@ -121,10 +135,16 @@ impl Detached {
                 stderr: format!("session {id} is already running"),
             });
         }
-        let out = host
-            .exec(&dir.launch_script_with_spec(spec, cwd, spec_json), b"")
-            .await?
-            .ok()?;
+        let out = host.exec(&exec.script, &exec.stdin).await?;
+        if out.code == Some(EXIT_NO_SANDBOX) {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let reason = match scripts::parse_sandbox(&out.stdout_str()) {
+                Some(Sandboxed::None { reason }) => reason,
+                _ => stderr.trim().to_owned(),
+            };
+            return Err(Error::SandboxUnavailable(reason));
+        }
+        let out = out.ok()?;
         let mut me = Self::attach(host, id, offset)?;
         me.sandbox = scripts::parse_sandbox(&out.stdout_str());
         Ok(me)

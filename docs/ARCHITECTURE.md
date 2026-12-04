@@ -287,7 +287,14 @@ through the generated bindings.
 `acc-node` carries the same `SshHost` and `RemoteSession` for Node servers (its calls return
 promises), plus `SshHost.local()` (see `Host::local` below) and `generateKey`, an ed25519 key for
 the server to log in with. It is released per platform as `acc-node-<version>-<platform>.tar.gz`;
-CI runs its tests against a real sshd.
+CI runs its tests against a real sshd. On top of `launchSession` (a `SessionConfig`), Node has
+`launch(id, request, clientTag)`, which takes a whole `LaunchRequest` in its serde shape and runs
+it through `acc-ssh`'s `Session::launch_request` (the core's launch: permission, launcher, worktree,
+sandbox and `require_sandbox`, system prompt, MCP servers, spend cap; a refused sandbox is
+`SandboxUnavailable`), `addWorktree` (`worktree::add_script_with`), `probeSandbox`
+(`Host::probe_sandbox`), and `SshConfig.proxy` for dialing through a SOCKS5 proxy
+(`acc_ssh::Proxy::Socks5`; `remoteDns`, default true, has the proxy resolve the name, as
+tailscaled's userspace proxy needs for MagicDNS names).
 
 ## Daemonless sessions
 
@@ -429,9 +436,17 @@ only; replacing it is not offered). Claude and pi get `--append-system-prompt`, 
 doesn't makes the session fail to open (state `error`) rather than run without the instructions. The text is kept
 in `spec.json` and carried over by revive, fork, restart and handoff.
 
-**Session MCP servers.** `LaunchRequest::mcp_servers` adds stdio MCP servers for one session, next to the
-ones the harness has configured (which `acc-loadout` manages): Claude gets one `--mcp-config=<json>` argument,
-Codex `config` overrides (one `mcp_servers.<name>` key each, so the user's servers stay) on `thread/start`,
+**Session MCP servers.** `LaunchRequest::mcp_servers` adds MCP servers for one session, next to the
+ones the harness has configured (which `acc-loadout` manages). Each is stdio (`command`, `args`, `env`) or
+streamable HTTP (`url`, `headers`), exactly one of `command` and `url`. Claude gets one
+`--mcp-config=~/.acc/s/<id>/mcp.json` argument (an HTTP server as `{"type": "http", url, headers}`): the launch
+script reads that file's content from its stdin (`detached::SessionDir::launch_exec`, after one line of
+`spec.json`) and writes it readable by the user only, in a session directory that is too, so no header or env
+value is ever on a command line (the harness's `~` in a session-file argument is expanded by the launch, see
+`shell::quote_arg`). Embedders must write the launch exec's `stdin`. HTTP servers also go to Codex (`url`,
+`http_headers`); ACP agents and pi can't be relied on to take them, so a launch with one fails with
+`Unsupported` instead of dropping it. Stdio servers go everywhere:
+Codex as `config` overrides (one `mcp_servers.<name>` key each, so the user's servers stay) on `thread/start`,
 `resume` and `fork`, and ACP agents the list as `mcpServers` on `session/new`, `load`, `resume` and `fork`.
 pi (0.99 and later) reads no per-launch MCP config, so it loads an extension that registers them for the session:
 the launch script writes it to `~/.acc/pi/session-mcp.ts` (one file for every session), pi gets `-e` with that path
@@ -458,7 +473,10 @@ squash)` (commits the worktree and merges or squashes it into the branch checked
 repository; on a conflict nothing is merged and it exits `EXIT_CONFLICT`; later diffs count from
 the merge) and `worktree_discard_exec` (stops the harness, removes the worktree and its branch).
 `~/.acc/w/<name>.meta` records the base, the repository and the branch. Only `git` is needed on
-the host.
+the host. `worktree::add_script_with(cwd, name, base, branch, fetch)` names the branch (default
+`acc/<name>`; one that exists is checked out as it is), starts by default at the remote's default
+branch (`origin`, else the first remote; `HEAD` in a repository without one), fetches the remote
+first with `fetch`, and prints the branch on a second line (`worktree::parse_add`).
 
 **Checkpoints.** With `LaunchRequest::checkpoints` (off by default; kept by revive, fork, restart and
 handoff) the working tree is snapshotted at the edges of each turn, by `checkpoint`'s scripts. A
@@ -509,6 +527,10 @@ script and `status_script` print it as a `B` line (`detached::parse_sandbox`).
 `Session::on_launched` and `Session::on_status` read it into `Session::sandbox`, and when the
 harness runs unconfined they emit an `Event::Notice` once per client, so attaching clients see it
 too. `sandbox::probe_script` tells a client (and `acc doctor`) up front what a host can do.
+With `LaunchRequest::require_sandbox` (kept in `spec.json`, `Rules::required` in the launch spec)
+such a host doesn't start the harness at all: the launch records the refusal as the session's exit
+and fails with `detached::EXIT_NO_SANDBOX` (7), its stderr saying why and its stdout still carrying
+the `B` line. `require_sandbox` without a `sandbox` is refused (`SessionError::NoSandbox`).
 
 **Usage across sessions.** Harnesses count differently: Claude and the ACP agents report each
 turn's tokens, Codex and pi running totals (pi's start over with a new session), and all of them a
