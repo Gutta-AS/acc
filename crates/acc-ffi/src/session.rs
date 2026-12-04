@@ -594,6 +594,7 @@ mod tests {
     fn launch_attach_feed_round_trip_through_ffi_types() {
         let req = AccLaunchRequest {
             sandbox: None,
+            require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
             mcp_servers: vec![],
@@ -641,6 +642,7 @@ mod tests {
     fn event_json_is_opt_in() {
         let req = AccLaunchRequest {
             sandbox: None,
+            require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
             mcp_servers: vec![],
@@ -692,9 +694,12 @@ mod tests {
             command: "sh".into(),
             args: vec!["/h/server.sh".into()],
             env: HashMap::from([("ACC_UI_SESSION".into(), "s1".into())]),
+            url: None,
+            headers: HashMap::new(),
         };
         let req = |spend_cap, mcp_servers| AccLaunchRequest {
             sandbox: None,
+            require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
             mcp_servers,
@@ -766,6 +771,7 @@ mod tests {
     fn images_cross_as_bytes_and_oversized_ones_are_rejected() {
         let req = AccLaunchRequest {
             sandbox: None,
+            require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
             mcp_servers: vec![],
@@ -826,6 +832,7 @@ mod tests {
         const SUB: &[u8] = include_bytes!("../../acc-core/tests/fixtures/claude/subagents.ndjson");
         let req = AccLaunchRequest {
             sandbox: None,
+            require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
             mcp_servers: vec![],
@@ -878,6 +885,7 @@ mod tests {
         let s = AccSession::launch(
             AccLaunchRequest {
                 sandbox: None,
+                require_sandbox: false,
                 deny_instead_of_prompting: false,
                 system_prompt: None,
                 mcp_servers: vec![],
@@ -924,6 +932,7 @@ mod tests {
         let s = AccSession::launch(
             AccLaunchRequest {
                 sandbox: None,
+                require_sandbox: false,
                 deny_instead_of_prompting: false,
                 system_prompt: None,
                 mcp_servers: vec![],
@@ -971,6 +980,7 @@ mod tests {
         let s = AccSession::launch(
             AccLaunchRequest {
                 sandbox: None,
+                require_sandbox: false,
                 deny_instead_of_prompting: false,
                 system_prompt: None,
                 mcp_servers: vec![],

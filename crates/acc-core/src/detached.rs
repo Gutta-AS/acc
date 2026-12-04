@@ -21,8 +21,9 @@
 //! (locally, or over an SSH exec channel with [`crate::shell::ssh_command`])
 //! is up to the transport.
 
+use crate::exec::Exec;
 use crate::harness::LaunchSpec;
-use crate::shell::{LOGIN_PATH, join, quote};
+use crate::shell::{LOGIN_PATH, SESSION_FILES, join_args, quote};
 
 /// Root directory for detached sessions, relative to `$HOME`.
 pub const ROOT: &str = ".acc/s";
@@ -68,6 +69,11 @@ pub const EXIT_INCOMPLETE: u32 = 4;
 pub const EXIT_NO_CWD: u32 = 5;
 /// Launch exit status when the session's harness is already running.
 pub const EXIT_RUNNING: u32 = 6;
+/// Launch exit status when the sandbox is required
+/// ([`crate::sandbox::Rules::required`]) but the host couldn't apply it.
+/// The harness never started; stderr says why, and stdout still has the
+/// `B` line ([`parse_sandbox`]).
+pub const EXIT_NO_SANDBOX: u32 = 7;
 /// How many 20 ms ticks the launch script waits for the harness PID before
 /// giving up, so a wrapper that dies without a trace cannot hang the launch.
 pub const LAUNCH_WAIT_TICKS: u32 = 500;
@@ -90,6 +96,13 @@ impl SessionDir {
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Where the launch writes Claude's MCP config for the session
+    /// ([`SessionDir::launch_exec`]), as a harness argument names it
+    /// (`~/.acc/s/<id>/mcp.json`; see [`crate::shell::quote_arg`]).
+    pub fn mcp_config_path(&self) -> String {
+        format!("{SESSION_FILES}{}/mcp.json", self.id)
     }
 
     /// Shell expression for the directory (expands `$HOME` on the host).
@@ -115,13 +128,51 @@ impl SessionDir {
     /// line, a [`crate::session::SessionSpec`]) as `spec.json`, so other
     /// clients can list and attach.
     pub fn launch_script_with_spec(&self, spec: &LaunchSpec, cwd: &str, spec_json: Option<&str>) -> String {
+        let write_spec = spec_json
+            .map(|j| format!("printf '%s\\n' {} >\"$d/spec.json\"\n", quote(j.trim())))
+            .unwrap_or_default();
+        self.launch_script_writing(spec, cwd, &write_spec)
+    }
+
+    /// [`SessionDir::launch_script_with_spec`] as an [`Exec`], which with
+    /// `mcp_config` also writes it to [`SessionDir::mcp_config_path`] (mode
+    /// 0600). Then `spec_json` and `mcp_config` travel on the script's stdin,
+    /// so the secrets they may hold (MCP headers and env values) never
+    /// appear on a command line on the host.
+    pub fn launch_exec(
+        &self,
+        spec: &LaunchSpec,
+        cwd: &str,
+        spec_json: Option<&str>,
+        mcp_config: Option<&str>,
+    ) -> Exec {
+        let Some(mcp) = mcp_config else {
+            return Exec::new(self.launch_script_with_spec(spec, cwd, spec_json));
+        };
+        // First line the spec (or an empty one), then the config to the end.
+        let mut write = String::from("IFS= read -r acc_spec || acc_spec=\n");
+        if spec_json.is_some() {
+            write.push_str("printf '%s\\n' \"$acc_spec\" >\"$d/spec.json\"\n");
+        }
+        write
+            .push_str("(umask 077 && cat >\"$d/mcp.json.$$\") && mv -f \"$d/mcp.json.$$\" \"$d/mcp.json\"\n");
+        let mut stdin = spec_json.map(|j| j.replace('\n', " ")).unwrap_or_default();
+        stdin.push('\n');
+        stdin.push_str(mcp);
+        Exec::with_stdin(self.launch_script_writing(spec, cwd, &write), stdin)
+    }
+
+    /// The launch script, with `write_spec` (run in the session directory
+    /// `$d` before the harness starts) recording the session's files.
+    fn launch_script_writing(&self, spec: &LaunchSpec, cwd: &str, write_spec: &str) -> String {
         let env = spec
             .env
             .iter()
             .map(|(k, v)| format!("{k}={}", quote(v)))
             .collect::<Vec<_>>()
             .join(" ");
-        let cmd = join(std::iter::once(spec.program.as_str()).chain(spec.args.iter().map(String::as_str)));
+        let cmd =
+            join_args(std::iter::once(spec.program.as_str()).chain(spec.args.iter().map(String::as_str)));
         let env = if env.is_empty() {
             String::new()
         } else {
@@ -133,11 +184,20 @@ impl SessionDir {
         // instead of waiting for a PID that never comes.
         // Sandboxed, the command line is built in `"$@"` on the host, which
         // also records what it applied (see `crate::sandbox`).
+        // A required sandbox that wasn't applied records the refusal as the
+        // exit, which the launcher below reports as `EXIT_NO_SANDBOX`.
         let (setup, run) = match &spec.sandbox {
             Some(rules) => (
                 format!(
-                    "{}printf '%s\\n' \"$acc_sb\" >\"$0/sandbox\"; ",
-                    crate::sandbox::argv_script(rules, spec)
+                    "{}printf '%s\\n' \"$acc_sb\" >\"$0/sandbox\"; {}",
+                    crate::sandbox::argv_script(rules, spec),
+                    if rules.required {
+                        format!(
+                            "case $acc_sb in none*) echo {EXIT_NO_SANDBOX} >\"$0/exit\"; exit 1 ;; esac; "
+                        )
+                    } else {
+                        String::new()
+                    },
                 ),
                 "\"$@\"".to_owned(),
             ),
@@ -161,9 +221,6 @@ impl SessionDir {
             cwd = quote_path(cwd),
         );
         let d = self.dir();
-        let write_spec = spec_json
-            .map(|j| format!("printf '%s\\n' {} >\"$d/spec.json\"\n", quote(j.trim())))
-            .unwrap_or_default();
         // Shared by every session, so written whole and moved into place.
         let write_extension = if spec.args.iter().any(|a| a == PI_MCP_EXTENSION) {
             let path = quote_path(PI_MCP_EXTENSION);
@@ -185,6 +242,7 @@ impl SessionDir {
              {RUNNING}\
              if acc_running; then echo \"session is already running\" >&2; exit {EXIT_RUNNING}; fi\n\
              mkdir -p \"$d\"\n\
+             chmod 700 \"$d\"\n\
              [ -p \"$d/in\" ] || mkfifo \"$d/in\"\n\
              rm -f \"$d/pid\" \"$d/exit\" \"$d/sandbox\"\n\
              rm -rf \"$d/lock\"\n\
@@ -198,6 +256,11 @@ impl SessionDir {
              i=0\n\
              while [ ! -s \"$d/pid\" ]; do\n\
              if [ -s \"$d/exit\" ]; then\n\
+             if [ \"$(cat \"$d/exit\")\" = {EXIT_NO_SANDBOX} ]; then\n\
+             echo \"sandbox required but not applied: $(cut -d' ' -f2- \"$d/sandbox\" 2>/dev/null)\" >&2\n\
+             {SANDBOX_LINE}\
+             exit {EXIT_NO_SANDBOX}\n\
+             fi\n\
              echo \"harness did not start in {cwd_text}: $(cat \"$d/err\" 2>/dev/null | tail -n 1)\" >&2\n\
              exit {EXIT_NO_CWD}\n\
              fi\n\
@@ -1017,6 +1080,118 @@ mod sh_tests {
         assert!(reason.contains("no user namespaces"), "{reason}");
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&fakes);
+    }
+
+    #[test]
+    fn a_required_sandbox_that_fails_refuses_to_start_the_harness() {
+        let fakes = std::env::temp_dir().join(format!("acc-test-fakes-req-{}", std::process::id()));
+        std::fs::create_dir_all(&fakes).expect("mkdir");
+        for tool in ["bwrap", "sandbox-exec"] {
+            let p = fakes.join(tool);
+            std::fs::write(&p, "#!/bin/sh\necho 'no user namespaces' >&2\nexit 1\n").expect("write");
+            let _ = Command::new("chmod").arg("+x").arg(&p).status();
+        }
+        let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("acc-test-sbxreq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("work")).expect("mkdir");
+        let dir = SessionDir::new("sbxreq").expect("valid id");
+        let mut rules =
+            crate::sandbox::rules(crate::harness::Harness::Pi, &crate::sandbox::Sandbox::default());
+        rules.required = true;
+        let spec = LaunchSpec {
+            program: "sh".into(),
+            args: vec!["-c".into(), "touch ~/escaped".into()],
+            env: vec![],
+            protocol: Protocol::Acp,
+            sandbox: Some(rules),
+        };
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(dir.launch_script(&spec, &home.join("work").to_string_lossy()))
+            .env("HOME", &home)
+            .env("SHELL", "/nonexistent")
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    fakes.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .output()
+            .expect("sh");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(EXIT_NO_SANDBOX as i32),
+            "{stdout}{stderr}"
+        );
+        assert!(stderr.contains("sandbox required but not applied"), "{stderr}");
+        assert!(stderr.contains("no user namespaces"), "{stderr}");
+        assert!(
+            matches!(parse_sandbox(&stdout), Some(crate::sandbox::Applied::None { .. })),
+            "{stdout}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!home.join("escaped").exists(), "the harness ran unconfined");
+        let listed = parse_list(&sh(&home, &list_script(), b""));
+        assert!(
+            matches!(listed[0].status, Status::Exited { code: Some(7), .. }),
+            "{:?}",
+            listed[0].status
+        );
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&fakes);
+    }
+
+    #[test]
+    fn launch_exec_writes_the_mcp_config_privately_from_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("acc-test-mcpcfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).expect("mkdir");
+        let dir = SessionDir::new("mcpcfg").expect("valid id");
+        let arg = format!("--mcp-config={}", dir.mcp_config_path());
+        let spec = LaunchSpec {
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf '%s' \"$1\" >\"$HOME/arg\"; cat \"${1#--mcp-config=}\" >\"$HOME/seen\"".into(),
+                "sh".into(),
+                arg,
+            ],
+            env: vec![],
+            protocol: Protocol::Acp,
+            sandbox: None,
+        };
+        let config = r#"{"mcpServers":{"p":{"type":"http","url":"https://x","headers":{"A":"secret"}}}}"#;
+        let exec = dir.launch_exec(&spec, "~", Some("{\"id\":\"mcpcfg\"}"), Some(config));
+        assert!(!exec.script.contains("secret"), "{}", exec.script);
+        let (_, code) = sh_code(&home, &exec.script, &exec.stdin);
+        assert_eq!(code, Some(0));
+        let d = home.join(ROOT).join("mcpcfg");
+        wait_for(&d.join("exit"), 1);
+        let file = d.join("mcp.json");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), config);
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(&d), 0o700);
+        assert_eq!(
+            std::fs::read_to_string(d.join("spec.json")).unwrap(),
+            "{\"id\":\"mcpcfg\"}\n"
+        );
+        // The harness got the path with `~` expanded, and could read it.
+        assert_eq!(
+            std::fs::read_to_string(home.join("arg")).unwrap(),
+            format!("--mcp-config={}", file.display())
+        );
+        assert_eq!(std::fs::read_to_string(home.join("seen")).unwrap(), config);
+        // Without a config nothing travels on stdin.
+        assert!(dir.launch_exec(&spec, "~", Some("{}"), None).stdin.is_empty());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

@@ -30,6 +30,42 @@ pub fn join<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
     parts.into_iter().map(quote).collect::<Vec<_>>().join(" ")
 }
 
+/// Where ACC keeps a session's files, as harness arguments name them
+/// (see [`quote_arg`]).
+pub const SESSION_FILES: &str = "~/.acc/s/";
+
+/// Quotes one argument of a harness's command line. An argument naming a
+/// file in a session directory (`~/.acc/s/...`, alone or after `--flag=`)
+/// gets its `~` expanded on the host, since the harness won't; anything
+/// else is [`quote`]d as is.
+pub fn quote_arg(arg: &str) -> String {
+    let (flag, path) = match arg.split_once('=') {
+        Some((flag, path)) if flag.starts_with("--") && path.starts_with(SESSION_FILES) => {
+            (format!("{flag}="), path)
+        }
+        _ => (String::new(), arg),
+    };
+    match path.strip_prefix("~/") {
+        Some(rest) if path.starts_with(SESSION_FILES) && !rest.contains("..") => {
+            format!(
+                "{}\"$HOME\"/{}",
+                if flag.is_empty() {
+                    String::new()
+                } else {
+                    quote(&flag)
+                },
+                quote(rest)
+            )
+        }
+        _ => quote(arg),
+    }
+}
+
+/// [`join`] for a harness's command line: each part goes through [`quote_arg`].
+pub fn join_args<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    parts.into_iter().map(quote_arg).collect::<Vec<_>>().join(" ")
+}
+
 /// The command line to send over an SSH exec channel to run `script` with `/bin/sh`.
 ///
 /// sshd hands the command to the user's login shell, which may be bash, zsh
@@ -69,6 +105,19 @@ mod tests {
         assert_eq!(ssh_command("echo hi"), "exec /bin/sh -c 'echo hi'");
         assert_eq!(ssh_command("echo 'a'"), r"exec /bin/sh -c 'echo '\''a'\'''");
         assert_eq!(ssh_command(r"a\n"), r"exec /bin/sh -c 'a'\\'n'");
+    }
+
+    #[test]
+    fn session_files_expand_home_and_nothing_else_does() {
+        assert_eq!(quote_arg("~/.acc/s/s1/mcp.json"), "\"$HOME\"/.acc/s/s1/mcp.json");
+        assert_eq!(
+            quote_arg("--mcp-config=~/.acc/s/s1/mcp.json"),
+            "--mcp-config=\"$HOME\"/.acc/s/s1/mcp.json"
+        );
+        assert_eq!(quote_arg("~/notes"), "'~/notes'");
+        assert_eq!(quote_arg("x=~/.acc/s/s1/f"), "'x=~/.acc/s/s1/f'");
+        assert_eq!(quote_arg("~/.acc/s/../x"), "'~/.acc/s/../x'");
+        assert_eq!(join_args(["claude", "-p"]), "claude -p");
     }
 
     #[test]

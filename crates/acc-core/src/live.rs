@@ -91,6 +91,9 @@ pub struct Session {
     transcript: Transcript,
     /// When the harness last sent output, for [`Session::tick`].
     last_output_ms: Option<u64>,
+    /// The first prompt of a [`Session::launched`] session, for a harness
+    /// that takes it only once it has reported its session.
+    pending_prompt: Option<Command>,
 }
 
 impl Session {
@@ -163,6 +166,38 @@ impl Session {
             start_model,
             transcript: Transcript::new(),
             last_output_ms: None,
+            pending_prompt: None,
+        }
+    }
+
+    /// The session for a launch [`crate::session::Session::launch`] built,
+    /// for a transport that runs that launch itself (such as `acc-ssh`'s
+    /// detached sessions): its driver has everything the request set up
+    /// (permission mode, system prompt, MCP servers, denying instead of
+    /// prompting) and the launch spec is `spec.launch`. [`Session::start`]
+    /// writes the handshake, then `prompt` as soon as the harness can take
+    /// it (at once for Claude and pi, after the session opens for the rest,
+    /// in the transmit of that [`Session::receive`]).
+    pub fn launched(spec: &crate::session::SessionSpec, client_tag: &str, prompt: Option<Command>) -> Self {
+        let driver = crate::session::driver_for(spec, false, client_tag);
+        let opening = match &spec.resume {
+            Some(native_id) => Opening::Resume {
+                native_id: native_id.clone(),
+            },
+            None => Opening::New,
+        };
+        Self {
+            driver: AnyDriver::Boxed(BoxedDriver(driver)),
+            native_id: spec.native_id.clone(),
+            opening,
+            tracker: StateTracker::new(DEFAULT_STALE_AFTER_MS),
+            launch: spec.launch.clone(),
+            start_model: (spec.harness == Harness::Pi)
+                .then(|| spec.model.clone())
+                .flatten(),
+            transcript: Transcript::new(),
+            last_output_ms: None,
+            pending_prompt: prompt,
         }
     }
 
@@ -194,6 +229,13 @@ impl Session {
                 out.extend(bytes);
             }
         }
+        if crate::session::prompt_before_session(d.harness())
+            && let Some(prompt) = self.pending_prompt.take()
+            && let Ok(bytes) = d.command(prompt)
+        {
+            out.extend(bytes);
+            out.extend(d.poll_transmit());
+        }
         out
     }
 
@@ -205,11 +247,27 @@ impl Session {
         }
         let d = self.driver.get_mut();
         let got = d.on_output(bytes);
-        let transmit = d.poll_transmit();
+        let mut transmit = d.poll_transmit();
         let mut events = Vec::with_capacity(got.len());
         for mut event in got {
+            let opened = matches!(event, Event::SessionStarted { .. });
             self.note(&mut event, now_ms);
             self.follow(event, &mut events);
+            if opened && let Some(prompt) = self.pending_prompt.take() {
+                let d = self.driver.get_mut();
+                match d.command(prompt) {
+                    Ok(bytes) => {
+                        transmit.extend(bytes);
+                        transmit.extend(d.poll_transmit());
+                    }
+                    Err(e) => self.follow(
+                        Event::Notice {
+                            message: format!("Couldn't send the first prompt: {e}"),
+                        },
+                        &mut events,
+                    ),
+                }
+            }
         }
         Received { events, transmit }
     }
@@ -322,13 +380,23 @@ impl Session {
     }
 }
 
-/// Concrete drivers, so a `Session` is `Debug` and needs no allocation per call.
+/// Concrete drivers, so a `Session` is `Debug` and needs no allocation per
+/// call; [`Session::launched`] takes the detached session's own.
 #[derive(Debug)]
 enum AnyDriver {
     Claude(ClaudeDriver),
     Codex(CodexDriver),
     Pi(PiDriver),
     Acp(AcpDriver),
+    Boxed(BoxedDriver),
+}
+
+struct BoxedDriver(Box<dyn Driver>);
+
+impl std::fmt::Debug for BoxedDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("BoxedDriver").field(&self.0.harness()).finish()
+    }
 }
 
 impl AnyDriver {
@@ -338,6 +406,7 @@ impl AnyDriver {
             AnyDriver::Codex(d) => d,
             AnyDriver::Pi(d) => d,
             AnyDriver::Acp(d) => d,
+            AnyDriver::Boxed(d) => d.0.as_ref(),
         }
     }
 
@@ -347,6 +416,7 @@ impl AnyDriver {
             AnyDriver::Codex(d) => d,
             AnyDriver::Pi(d) => d,
             AnyDriver::Acp(d) => d,
+            AnyDriver::Boxed(d) => d.0.as_mut(),
         }
     }
 }
@@ -484,6 +554,63 @@ mod tests {
         assert!(matches!(events.last(), Some(Event::Exited { code: Some(1) })));
         assert_eq!(s.state().map(|st| &st.state), Some(&RunState::Exited));
         assert_eq!(s.state().map(|st| st.observed_at_ms), Some(7));
+    }
+
+    #[test]
+    fn a_launched_session_drives_what_the_request_set_up() {
+        use crate::session::{LaunchRequest, Session as Detached};
+        let prompt = |text: &str| {
+            Some(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                synthetic: false,
+            })
+        };
+        // Claude: the permission mode and system prompt are in the launch,
+        // and the prompt follows the handshake at once.
+        let req = LaunchRequest {
+            harness: Some(Harness::Claude),
+            cwd: "/w".into(),
+            permission: Some("plan".into()),
+            system_prompt: Some("Be brief.".into()),
+            ..LaunchRequest::default()
+        };
+        let (d, _) = Detached::launch(req, "l1", "tag", 0).expect("launch");
+        let mut s = Session::launched(d.spec(), "tag", prompt("hello"));
+        assert_eq!(s.launch_spec(), &d.spec().launch);
+        assert!(
+            s.launch_spec()
+                .args
+                .contains(&"--append-system-prompt".to_owned())
+        );
+        let start = String::from_utf8(s.start()).expect("utf8");
+        assert!(start.contains(r#""request_id":"tag-1""#), "{start}");
+        assert!(start.contains("hello"), "{start}");
+
+        // Codex: the system prompt rides in thread/start, and the prompt
+        // waits for the thread.
+        const HANDSHAKE: &str = include_str!("../tests/fixtures/codex/handshake.ndjson");
+        let req = LaunchRequest {
+            harness: Some(Harness::Codex),
+            cwd: "/w".into(),
+            system_prompt: Some("Be brief.".into()),
+            ..LaunchRequest::default()
+        };
+        let (d, _) = Detached::launch(req, "l2", "tag", 0).expect("launch");
+        let mut s = Session::launched(d.spec(), "tag", prompt("go"));
+        let start = String::from_utf8(s.start()).expect("utf8");
+        assert!(!start.contains("turn/start"), "{start}");
+        let mut sent = String::new();
+        for line in HANDSHAKE.lines() {
+            sent.push_str(
+                &String::from_utf8(s.receive(format!("{line}\n").as_bytes(), 1).transmit).expect("utf8"),
+            );
+        }
+        assert!(
+            sent.contains("Be brief.") || start.contains("Be brief."),
+            "{start}{sent}"
+        );
+        assert!(sent.contains("turn/start") && sent.contains("\"go\""), "{sent}");
     }
 
     #[test]

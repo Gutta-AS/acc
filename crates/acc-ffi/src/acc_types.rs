@@ -1129,6 +1129,9 @@ pub struct AccSandboxRules {
     pub seatbelt_args: Vec<String>,
     /// The subcommand `seatbelt_args` go before; otherwise they go last.
     pub seatbelt_before: Option<String>,
+    /// A host that can't apply the rules doesn't start the harness.
+    #[uniffi(default = false)]
+    pub required: bool,
 }
 
 impl From<Rules> for AccSandboxRules {
@@ -1140,6 +1143,7 @@ impl From<Rules> for AccSandboxRules {
             show: r.show,
             seatbelt_args: r.seatbelt_args,
             seatbelt_before: r.seatbelt_before,
+            required: r.required,
         }
     }
 }
@@ -1153,6 +1157,7 @@ impl From<AccSandboxRules> for Rules {
             show: r.show,
             seatbelt_args: r.seatbelt_args,
             seatbelt_before: r.seatbelt_before,
+            required: r.required,
         }
     }
 }
@@ -1232,6 +1237,10 @@ pub struct AccLaunchRequest {
     /// Confine the harness; `None` runs it unconfined.
     #[uniffi(default = None)]
     pub sandbox: Option<AccSandbox>,
+    /// With `sandbox`: a host that can't apply it fails the launch
+    /// (`EXIT_NO_SANDBOX`) instead of running the harness unconfined.
+    #[uniffi(default = false)]
+    pub require_sandbox: bool,
     /// Claude: deny tool calls that would wait on a permission prompt
     /// instead of asking, for unattended sessions.
     #[uniffi(default = false)]
@@ -1292,16 +1301,23 @@ impl From<acc_core::session::SpendCap> for AccSpendCap {
     }
 }
 
-/// A stdio MCP server for one session. `name` is 1-64 of
-/// `A-Z a-z 0-9 _ -`.
+/// An MCP server for one session: stdio (`command`, `args`, `env`) or HTTP
+/// (`url`, `headers`; Claude and Codex only), exactly one of `command` and
+/// `url`. `name` is 1-64 of `A-Z a-z 0-9 _ -`.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AccSessionMcpServer {
     pub name: String,
+    /// Empty for an HTTP server.
+    #[uniffi(default = "")]
     pub command: String,
     #[uniffi(default = [])]
     pub args: Vec<String>,
     #[uniffi(default)]
     pub env: HashMap<String, String>,
+    #[uniffi(default = None)]
+    pub url: Option<String>,
+    #[uniffi(default)]
+    pub headers: HashMap<String, String>,
 }
 
 impl From<AccSessionMcpServer> for acc_core::session::SessionMcpServer {
@@ -1311,6 +1327,8 @@ impl From<AccSessionMcpServer> for acc_core::session::SessionMcpServer {
             command: s.command,
             args: s.args,
             env: s.env.into_iter().collect(),
+            url: s.url,
+            headers: s.headers.into_iter().collect(),
         }
     }
 }
@@ -1322,6 +1340,8 @@ impl From<acc_core::session::SessionMcpServer> for AccSessionMcpServer {
             command: s.command,
             args: s.args,
             env: s.env.into_iter().collect(),
+            url: s.url,
+            headers: s.headers.into_iter().collect(),
         }
     }
 }
@@ -1345,6 +1365,7 @@ impl From<AccLaunchRequest> for LaunchRequest {
             launcher: r.launcher.map(Into::into),
             worktree: r.worktree,
             sandbox: r.sandbox.map(Into::into),
+            require_sandbox: r.require_sandbox,
             deny_instead_of_prompting: r.deny_instead_of_prompting,
             system_prompt: r.system_prompt,
             mcp_servers: r.mcp_servers.into_iter().map(Into::into).collect(),
@@ -1373,6 +1394,7 @@ impl From<LaunchRequest> for AccLaunchRequest {
             launcher: r.launcher.map(Into::into),
             worktree: r.worktree,
             sandbox: r.sandbox.map(Into::into),
+            require_sandbox: r.require_sandbox,
             deny_instead_of_prompting: r.deny_instead_of_prompting,
             system_prompt: r.system_prompt,
             mcp_servers: r.mcp_servers.into_iter().map(Into::into).collect(),
