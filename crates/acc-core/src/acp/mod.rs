@@ -68,6 +68,12 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const MAX_EARLY: usize = 1024;
 /// ACP "authentication required".
 const AUTH_REQUIRED: i64 = -32000;
+/// ACP "resource not found": a request for a session the agent doesn't
+/// have. Antigravity sends it for `session/load` and `session/resume` from
+/// 1.5.15 (earlier: -32603), and for `session/prompt`, `session/set_model`,
+/// `session/set_mode` and `session/set_config_option` from 1.5.23
+/// (earlier: -32602).
+const RESOURCE_NOT_FOUND: i64 = -32002;
 /// How opencode titles a session it hasn't named yet (`New session - <ISO time>`).
 const PLACEHOLDER_TITLE: &str = "New session - ";
 /// How long the agent has to stay silent before a turn it started on its
@@ -280,6 +286,9 @@ pub struct AcpDriver {
     titled: bool,
     /// `session/load` is replaying history; don't treat it as live activity.
     replaying: bool,
+    /// The session to resume that the agent said it doesn't have.
+    #[serde(default)]
+    missing_session: Option<String>,
     opts: OptionState,
     harness_commands: Vec<CommandEntry>,
     commands: Vec<CommandEntry>,
@@ -384,6 +393,7 @@ impl AcpDriver {
             session_id: None,
             titled: false,
             replaying: false,
+            missing_session: None,
             opts,
             harness_commands: Vec::new(),
             commands: Vec::new(),
@@ -798,6 +808,29 @@ impl AcpDriver {
                     out,
                 );
             }
+            Pending::Load { session_id } | Pending::Resume { session_id }
+                if code == Some(RESOURCE_NOT_FOUND) =>
+            {
+                self.replaying = false;
+                self.session_gone(session_id, out);
+            }
+            // The open session went away under us (Antigravity 1.5.23
+            // checks the session first and answers -32002; before, it said
+            // -32602 as if the prompt or the option were wrong).
+            Pending::Prompt | Pending::SetConfig | Pending::SetMode { .. } | Pending::SetModel { .. }
+                if code == Some(RESOURCE_NOT_FOUND) && self.session_id.is_some() =>
+            {
+                if matches!(kind, Pending::Prompt) {
+                    self.echoed_turns = self.echoed_turns.saturating_sub(1);
+                    self.turn_open = false;
+                    self.close_turn_items(out);
+                }
+                let sid = self.session_id.clone().unwrap_or_default();
+                self.session_gone(sid, out);
+                if matches!(kind, Pending::Prompt) {
+                    out.push(Event::TurnCompleted);
+                }
+            }
             Pending::Initialize
             | Pending::Authenticate
             | Pending::NewSession
@@ -837,6 +870,15 @@ impl AcpDriver {
             // close is the agent's to keep.
             Pending::ListSessions | Pending::Close => {}
         }
+    }
+
+    /// The agent says it has no session `session_id`: report
+    /// [`DriverError::SessionNotFound`] (through [`Driver::failure`] too),
+    /// since nothing more can happen on it.
+    fn session_gone(&mut self, session_id: String, out: &mut Vec<Event>) {
+        let err = DriverError::SessionNotFound(session_id.clone());
+        self.missing_session = Some(session_id);
+        self.fail(&err.to_string(), out);
     }
 
     fn fail(&mut self, message: &str, out: &mut Vec<Event>) {
@@ -928,7 +970,12 @@ impl AcpDriver {
         });
         out.push(Event::OptionsChanged);
         self.refresh_palette(out);
-        self.set_state(RunState::Idle, None, out);
+        // A prompt the agent asked while `session/load` replayed (Antigravity
+        // 1.5.15 asks a running session's open prompts again) still waits.
+        let blocked = matches!(self.state, Some((RunState::Blocked { .. }, _)));
+        if !blocked || self.permissions.is_empty() {
+            self.set_state(RunState::Idle, None, out);
+        }
         // In order, so a child's announcement precedes its own updates.
         for (sid, msg) in std::mem::take(&mut self.early) {
             if self.session_id.as_deref() == Some(sid.as_str()) || self.subagents.contains_key(&sid) {
@@ -2294,6 +2341,10 @@ impl Driver for AcpDriver {
 
     fn snapshot(&self) -> Option<Value> {
         serde_json::to_value(self).ok()
+    }
+
+    fn failure(&self) -> Option<DriverError> {
+        self.missing_session.clone().map(DriverError::SessionNotFound)
     }
 
     /// The ACP entry point. Resume happens in-protocol ([`Start::Resume`]),
