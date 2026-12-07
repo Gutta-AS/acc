@@ -1,6 +1,7 @@
 //! Replays real ACP sessions recorded from Copilot CLI 1.0.95 and opencode
 //! 1.18.35 (`acc acp` against a local mock model) and Cursor Agent 2026.10.01
-//! (its own default model; 2026.11.05 adds a subagent turn), each one shell tool call that needs approval. `*.out.ndjson` is what the agent wrote, `*.in.ndjson` what
+//! (its own default model; 2026.11.05 adds a subagent turn), each one shell tool call that needs approval,
+//! and Antigravity CLI 1.5.25 (see [`AGY_OUT`]). `*.out.ndjson` is what the agent wrote, `*.in.ndjson` what
 //! ACC wrote back. Paths and request-id tags were normalized after recording.
 #![cfg(feature = "drivers")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -500,4 +501,279 @@ fn opencode_turn_woken_after_end_turn_ends_with_silence() {
         t.top_level()
             .any(|i| i.text == "Background shell finished: acc-bg-done.")
     );
+}
+
+/// Antigravity CLI 1.5.25 (`acc acp antigravity`, recorded 2026-12-07 with
+/// `toolPermission: "strict"` so every tool call asks): a shell call, a
+/// two-hunk `edit_file`, an `ask_question` form, an `invoke_subagent` whose
+/// child asks for a shell permission, a `run_workflow`, a background
+/// `sleep 120` interrupted inside the still-open prompt, then `session/fork`
+/// and a turn in the fork. Paths and request-id tags normalized, the
+/// workflow skill's text cut.
+const AGY_OUT: &str = include_str!("fixtures/acp/antigravity-1.5.25.out.ndjson");
+const AGY_IN: &str = include_str!("fixtures/acp/antigravity-1.5.25.in.ndjson");
+const AGY_PROMPTS: [&str; 6] = [
+    "Run echo acc-live-test",
+    "In notes.txt, replace the line alpha with ALPHA and the line omega with OMEGA. Make both changes in one single edit_file call with two separate edits. Do not run shell commands.",
+    "Use your ask-user question tool to ask me which colour I prefer, with the options red and blue. Then reply with my answer and do nothing else.",
+    "Start a subagent (use your subagent tool, not a shell) and tell it to run the shell command `echo from-subagent`. Wait for it and report what it printed.",
+    "Use your run_workflow tool (not invoke_subagent, not a shell) to run a tiny workflow with one agent that replies with the word done. Report its result. If you have no run_workflow tool, say so.",
+    "Run the shell command `sleep 120` and then tell me it finished.",
+];
+
+/// Replays [`AGY_OUT`] issuing what the recording client did: each prompt
+/// after the turn before it, `allow` (or `blue`) to every request, the
+/// interrupt where it was sent, then a fork and a prompt in it.
+fn replay_agy() -> (Vec<Event>, Vec<u8>) {
+    let mut d = AcpDriver::new(Harness::Antigravity, AcpConfig::new("/home/v/proj", Start::New));
+    let mut written = d.handshake();
+    let mut events = Vec::new();
+    let (mut prompts, mut started, mut turns, mut interrupted) = (AGY_PROMPTS.iter(), 0, 0, false);
+    for line in AGY_OUT.split_inclusive('\n') {
+        if !interrupted && line.contains(r#""status":"failed""#) {
+            interrupted = true;
+            written.extend(d.command(Command::Interrupt).unwrap());
+        }
+        for ev in d.on_output(line.as_bytes()) {
+            written.extend(d.poll_transmit());
+            match &ev {
+                Event::SessionStarted { .. } => {
+                    started += 1;
+                    let text: &str = if started == 1 {
+                        prompts.next().unwrap()
+                    } else {
+                        "Reply with just the word pong"
+                    };
+                    written.extend(d.command(Command::prompt(text)).unwrap());
+                }
+                Event::PermissionRequested { request_id, kind, .. } => {
+                    let option_id = match kind {
+                        BlockKind::Question => acc_core::question::encode(&[vec!["blue".into()]]),
+                        _ => "allow".into(),
+                    };
+                    written.extend(
+                        d.command(Command::AnswerPermission {
+                            request_id: request_id.clone(),
+                            option_id,
+                        })
+                        .unwrap(),
+                    );
+                }
+                Event::TurnCompleted => {
+                    turns += 1;
+                    match prompts.next() {
+                        Some(text) => written.extend(d.command(Command::prompt(*text)).unwrap()),
+                        None if turns == AGY_PROMPTS.len() => {
+                            assert!(
+                                d.command(Command::Rename {
+                                    name: "acc fixture".into()
+                                })
+                                .is_err(),
+                                "agy 1.5.25 advertises no session/set_title and no rename command"
+                            );
+                            written.extend(d.command(Command::Fork).unwrap());
+                        }
+                        None => {}
+                    }
+                }
+                _ => {}
+            }
+            events.push(ev);
+        }
+        written.extend(d.poll_transmit());
+    }
+    (events, written)
+}
+
+#[test]
+fn antigravity_turns_subagents_interrupt_and_fork() {
+    use acc_core::item::ItemDetail;
+    use acc_core::transcript::{ItemStatus, Transcript};
+
+    let (events, written) = replay_agy();
+    assert_eq!(
+        json_lines(std::str::from_utf8(&written).unwrap()),
+        json_lines(AGY_IN),
+        "ACC wrote what the recording client did"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Unrecognized { .. })),
+        "{events:#?}"
+    );
+    let perms: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::PermissionRequested {
+                request_id,
+                kind,
+                item_id,
+                detail,
+                ..
+            } => Some((request_id.as_str(), *kind, item_id.clone(), detail.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(perms.len(), 8);
+    assert_eq!(perms[3].1, BlockKind::Question);
+
+    // agy 1.5.22+ previews one diff per edit hunk: both reach the request.
+    let Some(ItemDetail::FileChange { tool, files }) = &perms[2].3 else {
+        panic!("edit permission detail: {:?}", perms[2].3)
+    };
+    assert_eq!(tool, "edit_file");
+    let hunks: Vec<_> = files
+        .iter()
+        .map(|f| {
+            assert_eq!(f.path, "/home/v/proj/notes.txt");
+            f.hunks
+                .iter()
+                .flat_map(|h| h.lines.iter().map(|l| l.text.as_str()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(hunks, [["alpha", "ALPHA"], ["omega", "OMEGA"]]);
+
+    // `invoke_subagent` and `run_workflow` are Subagent items.
+    let started = |id: &str| {
+        events.iter().find_map(|e| match e {
+            Event::ItemStarted {
+                id: i,
+                kind,
+                parent,
+                detail,
+                ..
+            } if i == id => Some((*kind, parent.clone(), detail.clone())),
+            _ => None,
+        })
+    };
+    let (kind, _, detail) = started("call_5986146469825256178").unwrap();
+    assert_eq!(kind, ItemKind::Subagent);
+    let ItemDetail::Subagent {
+        tool, agent, prompt, ..
+    } = detail
+    else {
+        panic!("{detail:?}")
+    };
+    assert_eq!(tool, "invoke_subagent");
+    assert_eq!(agent.as_deref(), Some("Command Runner"));
+    assert!(
+        prompt
+            .unwrap()
+            .starts_with("Run the shell command `echo from-subagent`")
+    );
+    let (kind, _, detail) = started("call_7160382525844964444").unwrap();
+    assert_eq!(kind, ItemKind::Subagent);
+    let ItemDetail::Subagent {
+        tool, description, ..
+    } = detail
+    else {
+        panic!("{detail:?}")
+    };
+    assert_eq!(tool, "run_workflow");
+    assert_eq!(description, "Run a single agent that replies with the word done");
+
+    // The subagent's own shell call (no `subagent_update`; its id carries the
+    // child conversation) hangs under the subagent, and its permission
+    // request names it and blocks the session.
+    let child_call = "8eba5b91-cd2d-4730-ac82-6f90ba9ca6e2:call_8428059746895881074";
+    let (kind, parent, _) = started(child_call).unwrap();
+    assert_eq!(kind, ItemKind::CommandExecution);
+    assert_eq!(parent.as_deref(), Some("call_5986146469825256178"));
+    assert_eq!(perms[4].2.as_deref(), Some(child_call));
+    let at = events
+        .iter()
+        .position(|e| matches!(e, Event::PermissionRequested { request_id, .. } if request_id == "5"))
+        .unwrap();
+    assert_eq!(
+        states(&events[at..]).first(),
+        Some(&RunState::Blocked {
+            kind: BlockKind::Permission
+        })
+    );
+
+    // The interrupt ends the turn `cancelled`; the cancelled call's late
+    // report with its output doesn't start another one.
+    let fork = events
+        .iter()
+        .position(|e| matches!(e, Event::SessionStarted { native_id, .. } if native_id == "57e9abb5-f36c-4c92-9c6c-716b5e927c91"))
+        .unwrap();
+    assert_eq!(states(&events[..fork]).last(), Some(&RunState::Idle));
+    let late = events[..fork]
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::ItemCompleted {
+                id, status, detail, ..
+            } if id == "call_5838678731821247053" => Some((*status, detail.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(late.0, ItemStatus::Failed);
+    assert!(
+        matches!(late.1, ItemDetail::Command { ref output, .. } if output.starts_with("Command was terminated"))
+    );
+    // The fork's turn runs to the end.
+    assert_eq!(
+        states(&events[fork..]),
+        [RunState::Working { progress: None }, RunState::Done]
+    );
+
+    let mut t = Transcript::new();
+    for e in &events {
+        t.settle(e);
+        t.apply(e);
+    }
+    let subs: Vec<_> = t.subagents().map(|i| i.id.clone()).collect();
+    assert_eq!(subs, ["call_5986146469825256178", "call_7160382525844964444"]);
+    let children: Vec<_> = t.children(&subs[0]).map(|i| i.kind).collect();
+    assert_eq!(children, [ItemKind::CommandExecution]);
+    assert!(t.items().iter().all(|i| i.status != ItemStatus::Running));
+}
+
+const AGY_LOAD_OUT: &str = include_str!("fixtures/acp/antigravity-1.5.25-load.out.ndjson");
+const AGY_LOAD_IN: &str = include_str!("fixtures/acp/antigravity-1.5.25-load.in.ndjson");
+
+/// `acc acp antigravity --resume` on the session above: agy 1.5.15+ replays
+/// the history, then answers `session/load`. The replayed subagent and
+/// workflow calls are Subagent items too; the subagent's own calls aren't
+/// part of the parent's history.
+#[test]
+fn antigravity_load_replays_then_replies() {
+    let sid = "248af899-d429-4bb3-b1f3-c224d9a8ed81";
+    let mut d = AcpDriver::new(
+        Harness::Antigravity,
+        AcpConfig::new(
+            "/home/v/proj",
+            Start::Resume {
+                session_id: sid.into(),
+            },
+        ),
+    );
+    let mut written = d.handshake();
+    let mut events = Vec::new();
+    for line in AGY_LOAD_OUT.split_inclusive('\n') {
+        events.extend(d.on_output(line.as_bytes()));
+        written.extend(d.poll_transmit());
+    }
+    assert_eq!(
+        json_lines(std::str::from_utf8(&written).unwrap()),
+        json_lines(AGY_LOAD_IN)
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Unrecognized { .. })),
+        "{events:#?}"
+    );
+    let started = events
+        .iter()
+        .position(|e| matches!(e, Event::SessionStarted { native_id, .. } if native_id == sid))
+        .unwrap();
+    let kinds = |kind: ItemKind| {
+        events[..started]
+            .iter()
+            .filter(|e| matches!(e, Event::ItemStarted { kind: k, .. } if *k == kind))
+            .count()
+    };
+    assert_eq!(kinds(ItemKind::UserMessage), 6);
+    assert_eq!(kinds(ItemKind::Subagent), 2);
+    assert_eq!(states(&events), [RunState::Idle]);
 }
