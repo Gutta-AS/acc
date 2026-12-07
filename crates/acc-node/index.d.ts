@@ -108,6 +108,8 @@ export interface Item {
   completed_at_ms?: number;
   /** The session log's length once the line that began the item was read. */
   log_offset?: number;
+  /** Who decided whether this tool call runs without asking, when anyone says. */
+  approval?: Approval;
 }
 
 export interface Usage {
@@ -149,6 +151,17 @@ export interface HostEvent {
   code?: number | null;
   /** The session log's length at the time. */
   offset: number;
+}
+
+/** Who decided whether a tool call runs, and why, as far as anyone says. */
+export interface Approval {
+  /** `agent`: the harness approved it on its own; `user`: it escalated to a
+   * person; `policy`: one of ACC's policy rules answered. */
+  approved_by: "agent" | "user" | "policy";
+  /** The harness's own name for what made it decide (Antigravity's trigger type, e.g. `default_fallback`). */
+  trigger?: string;
+  /** The harness's permission mode it decided in (`auto`, `accept-edits`). */
+  mode?: string;
 }
 
 export interface PermissionOption {
@@ -218,7 +231,11 @@ export type Event =
       kind: "permission" | "question" | "auth";
       item_id?: string;
       input?: unknown;
+      /** Who the harness says decides it (`user` when its auto review escalated the call). */
+      approval?: Approval;
     }
+  /** Who decided whether a tool item runs without asking; becomes its `approval`. */
+  | { type: "item_approval"; id: string; approval: Approval }
   | { type: "permission_resolved"; request_id: string }
   | ({ type: "usage" } & Usage)
   | ({ type: "quota" } & Quota)

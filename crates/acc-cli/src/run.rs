@@ -21,7 +21,7 @@ use acc_core::claude::{ClaudeConfig, ClaudeDriver};
 use acc_core::codex::{CodexConfig, CodexDriver};
 use acc_core::command::{Command, OptionId};
 use acc_core::driver::{Driver, DriverError};
-use acc_core::event::{ItemKind, PlanStatus};
+use acc_core::event::{ApprovedBy, ItemKind, PlanStatus};
 use acc_core::harness::LaunchSpec;
 use acc_core::item::ItemDetail;
 use acc_core::pi::PiDriver;
@@ -631,6 +631,19 @@ impl Printer {
                     let _ = std::io::stdout().flush();
                     self.mid_line = !text.ends_with('\n');
                 }
+            }
+            Event::ItemApproval { approval, .. } => {
+                let who = match approval.approved_by {
+                    ApprovedBy::Agent => "auto-approved by the agent",
+                    ApprovedBy::User => "escalated to you by the agent",
+                    ApprovedBy::Policy => "approved by policy",
+                };
+                let why = approval
+                    .trigger
+                    .as_deref()
+                    .map(|t| format!(": {t}"))
+                    .unwrap_or_default();
+                self.line(&format!("  [{who}{why}]"));
             }
             Event::PermissionRequested {
                 request_id,

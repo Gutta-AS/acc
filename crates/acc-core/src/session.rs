@@ -35,7 +35,7 @@ use crate::codex::{CodexConfig, CodexDriver};
 use crate::command::{Apply, Attachment, Command, CommandEntry, OptionDef, OptionId};
 use crate::detached::{SessionDir, Status, parse_log_start, parse_sandbox, parse_status, parse_stderr};
 use crate::driver::{Driver, DriverError};
-use crate::event::{Event, ItemId, ItemKind, PermissionOption, Quota, Usage};
+use crate::event::{Approval, ApprovedBy, Event, ItemId, ItemKind, PermissionOption, Quota, Usage};
 use crate::exec::Exec;
 use crate::harness::{Harness, LaunchSpec, Launcher};
 use crate::item::ItemDetail;
@@ -406,6 +406,9 @@ pub struct Permission {
     pub detail: Option<ItemDetail>,
     /// The harness's own tool input or request parameters.
     pub native: Value,
+    /// Who the harness says decides it (see [`Event::PermissionRequested`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Approval>,
 }
 
 /// One event with what it changed in the transcript.
@@ -1514,10 +1517,17 @@ impl Session {
                 continue;
             };
             if let Some(option) = crate::policy::option_for(decision, &p.options) {
-                answers.push((p.request_id.clone(), option.id.clone(), decision, p.title.clone()));
+                answers.push((
+                    p.request_id.clone(),
+                    option.id.clone(),
+                    decision,
+                    p.title.clone(),
+                    p.item_id.clone(),
+                    p.approval.clone(),
+                ));
             }
         }
-        for (request_id, option_id, decision, title) in answers {
+        for (request_id, option_id, decision, title, item_id, review) in answers {
             self.policed.push(request_id.clone());
             let cmd = Command::AnswerPermission {
                 request_id: request_id.clone(),
@@ -1527,10 +1537,28 @@ impl Session {
                 Ok(bytes) => {
                     self.transmit.extend(bytes);
                     self.permissions.retain(|p| p.request_id != request_id);
-                    match decision {
-                        Decision::Allow => format!("Allowed by policy: {title}"),
-                        Decision::Deny => format!("Denied by policy: {title}"),
+                    // The policy approved what the harness escalated.
+                    if decision == Decision::Allow
+                        && let Some(id) = item_id
+                    {
+                        let approval = Approval {
+                            approved_by: ApprovedBy::Policy,
+                            trigger: None,
+                            mode: review.as_ref().and_then(|r| r.mode.clone()),
+                        };
+                        let event = Event::ItemApproval { id, approval };
+                        let item = self.transcript.apply(&event);
+                        out.push(Update {
+                            event,
+                            item,
+                            replay: false,
+                        });
                     }
+                    let verb = match decision {
+                        Decision::Allow => "Allowed",
+                        Decision::Deny => "Denied",
+                    };
+                    format!("{verb} by policy: {title}{}", escalation(review.as_ref()))
                 }
                 Err(e) => format!("Couldn't answer by policy ({title}): {e}"),
             };
@@ -1664,6 +1692,7 @@ impl Session {
                     item_id,
                     detail,
                     native,
+                    approval,
                 } => {
                     self.permissions.retain(|p| p.request_id != *request_id);
                     self.permissions.push(Permission {
@@ -1674,6 +1703,7 @@ impl Session {
                         item_id: item_id.clone(),
                         detail: detail.clone(),
                         native: native.clone(),
+                        approval: approval.clone(),
                     });
                 }
                 Event::PermissionResolved { request_id } => {
@@ -1699,6 +1729,22 @@ impl Session {
             }
             out.push(Update { event, item, replay });
         }
+    }
+}
+
+/// What the harness's own review said about a request ACC's policy
+/// answered, for the policy's notice: ` (escalated by the agent: <trigger>)`.
+fn escalation(review: Option<&Approval>) -> String {
+    match review {
+        Some(Approval {
+            approved_by: ApprovedBy::User,
+            trigger,
+            ..
+        }) => match trigger {
+            Some(t) => format!(" (escalated by the agent: {t})"),
+            None => " (escalated by the agent)".to_owned(),
+        },
+        _ => String::new(),
     }
 }
 
@@ -2871,6 +2917,67 @@ mod tests {
         };
         c.set_policy(Some(only_git));
         assert_eq!(c.permissions().len(), 1);
+    }
+
+    /// agy 1.5.25 escalating a shell call in `accept-edits`: the item and
+    /// the request say a person decides; once ACC's policy answers, the
+    /// item says the policy did, and the policy's notice says why it asked.
+    #[test]
+    fn agent_escalations_reach_the_item_and_the_policy_log() {
+        use crate::policy::{Decision, Rule};
+        let log = include_str!("../tests/fixtures/acp/antigravity-1.5.25-autoreview.out.ndjson");
+        let tool = "call_5838864953937064373";
+        let escalated = Approval {
+            approved_by: ApprovedBy::User,
+            trigger: Some("default_fallback".into()),
+            mode: Some("accept-edits".into()),
+        };
+        let (a, _) = attached(Harness::Antigravity, log, true);
+        let item = a.transcript().get(tool).unwrap();
+        assert_eq!(item.approval.as_ref(), Some(&escalated));
+
+        // Up to the request, still waiting.
+        let open: String = log
+            .split_inclusive('\n')
+            .scan(false, |asked, l| {
+                let take = !*asked;
+                *asked |= l.contains("session/request_permission");
+                take.then(|| l.to_owned())
+            })
+            .collect();
+        let (mut b, _) = attached(Harness::Antigravity, &open, true);
+        assert_eq!(b.permissions().len(), 1);
+        assert_eq!(b.permissions()[0].approval.as_ref(), Some(&escalated));
+        let allow_all = Policy {
+            rules: vec![Rule {
+                decision: Decision::Allow,
+                tool: None,
+                path: None,
+                command: None,
+            }],
+        };
+        let ups = b.set_policy(Some(allow_all));
+        assert!(b.permissions().is_empty());
+        let notice = ups.iter().find_map(|u| match &u.event {
+            Event::Notice { message } => Some(message.as_str()),
+            _ => None,
+        });
+        assert_eq!(
+            notice,
+            Some("Allowed by policy: touch c.txt (escalated by the agent: default_fallback)")
+        );
+        assert!(
+            ups.iter()
+                .any(|u| matches!(&u.item, Some(ItemChange::Updated { id }) if id == tool))
+        );
+        let by_policy = Approval {
+            approved_by: ApprovedBy::Policy,
+            trigger: None,
+            mode: Some("accept-edits".into()),
+        };
+        assert_eq!(b.transcript().get(tool).unwrap().approval, Some(by_policy));
+        let sent = String::from_utf8(b.take_transmit()).unwrap();
+        assert!(sent.contains("\"optionId\":\"allow\""), "{sent}");
     }
 
     #[test]

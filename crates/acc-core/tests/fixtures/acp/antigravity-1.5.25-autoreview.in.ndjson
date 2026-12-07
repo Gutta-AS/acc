@@ -1,0 +1,5 @@
+{"id":"acc-0","jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"elicitation":{"form":{}},"fs":{"readTextFile":false,"writeTextFile":false},"session":{"compaction":{},"configOptions":{"boolean":{}}},"subagents":{},"terminal":false},"clientInfo":{"name":"acc","title":"Agent Control Core","version":"0.8.0"},"protocolVersion":1}}
+{"id":"acc-1","jsonrpc":"2.0","method":"session/new","params":{"cwd":"/home/v/proj","mcpServers":[]}}
+{"id":"acc-2","jsonrpc":"2.0","method":"session/set_config_option","params":{"configId":"mode","sessionId":"55c76fe1-5c50-47d5-bd54-00d7b5ae1ff2","value":"accept-edits"}}
+{"id":"acc-3","jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"Run the shell command 'touch c.txt' with your command tool. Do nothing else and reply in one word.","type":"text"}],"sessionId":"55c76fe1-5c50-47d5-bd54-00d7b5ae1ff2"}}
+{"id":"1","jsonrpc":"2.0","result":{"outcome":{"optionId":"allow","outcome":"selected"}}}
