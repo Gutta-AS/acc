@@ -11,7 +11,7 @@ use acc_core::harness as core_h;
 use acc_core::state::{self as core_st, BlockKind, RunState};
 use serde_json::Value;
 
-use crate::acc_types::{AccItemDetail, AccItemStatus};
+use crate::acc_types::{AccApproval, AccItemDetail, AccItemStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum Harness {
@@ -438,6 +438,14 @@ pub enum Event {
         /// The harness's own tool input or request parameters as JSON; a
         /// question's questions.
         native_json: Option<String>,
+        /// Who the harness says decides it (`User` when its auto review
+        /// escalated the call), when it says.
+        approval: Option<AccApproval>,
+    },
+    /// Who decided whether a tool item runs without asking.
+    ItemApproval {
+        id: String,
+        approval: AccApproval,
     },
     PermissionResolved {
         request_id: String,
@@ -546,7 +554,9 @@ impl From<core_ev::Event> for Event {
                 item_id,
                 detail,
                 native,
+                approval,
             } => Self::PermissionRequested {
+                approval: approval.map(Into::into),
                 request_id,
                 title,
                 kind: kind.into(),
@@ -561,6 +571,10 @@ impl From<core_ev::Event> for Event {
                         kind: o.kind.map(Into::into),
                     })
                     .collect(),
+            },
+            E::ItemApproval { id, approval } => Self::ItemApproval {
+                id,
+                approval: approval.into(),
             },
             E::PermissionResolved { request_id } => Self::PermissionResolved { request_id },
             E::Usage(u) => Self::UsageUpdated { usage: u.into() },

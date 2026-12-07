@@ -1,6 +1,7 @@
 //! Replays real ACP sessions recorded from Copilot CLI 1.0.95 and opencode
 //! 1.18.35 (`acc acp` against a local mock model) and Cursor Agent 2026.10.01
-//! (its own default model; 2026.11.05 adds a subagent turn), each one shell tool call that needs approval. `*.out.ndjson` is what the agent wrote, `*.in.ndjson` what
+//! (its own default model; 2026.11.05 adds a subagent turn) and Antigravity CLI 1.5.25 (its
+//! auto review escalating the call), each one shell tool call that needs approval. `*.out.ndjson` is what the agent wrote, `*.in.ndjson` what
 //! ACC wrote back. Paths and request-id tags were normalized after recording.
 #![cfg(feature = "drivers")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -9,7 +10,7 @@ use acc_core::Harness;
 use acc_core::acp::{AcpConfig, AcpDriver, Start};
 use acc_core::command::{Attachment, Command, OptionId};
 use acc_core::driver::Driver;
-use acc_core::event::{Event, ItemKind};
+use acc_core::event::{Approval, ApprovedBy, Event, ItemKind};
 use acc_core::state::{BlockKind, RunState};
 use serde_json::Value;
 
@@ -20,6 +21,8 @@ const OPENCODE_IN: &str = include_str!("fixtures/acp/opencode-1.18.35.in.ndjson"
 const CURSOR_OUT: &str = include_str!("fixtures/acp/cursor-2026.10.01.out.ndjson");
 const CURSOR_NEW_OUT: &str = include_str!("fixtures/acp/cursor-2026.11.05.out.ndjson");
 const CURSOR_IN: &str = include_str!("fixtures/acp/cursor-2026.10.01.in.ndjson");
+const AGY_OUT: &str = include_str!("fixtures/acp/antigravity-1.5.25-autoreview.out.ndjson");
+const AGY_IN: &str = include_str!("fixtures/acp/antigravity-1.5.25-autoreview.in.ndjson");
 
 const PROMPT: &str = "Run echo acc-live-test";
 
@@ -245,6 +248,83 @@ fn cursor_2026_11_05_turns_with_approval_and_subagent() {
     // The `Task` call is a subagent item, not a plain tool call.
     assert!(events.iter().any(|e| matches!(e,
         Event::ItemStarted { kind: ItemKind::Subagent, id, .. } if id.starts_with("call-307864fe"))));
+}
+
+/// Antigravity CLI 1.5.25 in `accept-edits` mode: it advertises
+/// `_meta.antigravity.autoReview` in `initialize`, escalates a shell call
+/// (the `tool_call_update` before the request and the request itself say
+/// `decision: "escalated"`), and ACC reports who decides it.
+#[test]
+fn antigravity_auto_review_escalation() {
+    let mut d = AcpDriver::new(Harness::Antigravity, AcpConfig::new("/home/v/proj", Start::New));
+    let mut written = d.handshake();
+    let mut events = Vec::new();
+    for line in AGY_OUT.split_inclusive('\n') {
+        for ev in d.on_output(line.as_bytes()) {
+            match &ev {
+                Event::SessionStarted { .. } => {
+                    written.extend(d.poll_transmit());
+                    let mode = Command::SetOption {
+                        id: OptionId::Mode,
+                        value: "accept-edits".into(),
+                    };
+                    written.extend(d.command(mode).unwrap());
+                    let prompt = "Run the shell command 'touch c.txt' with your command tool. \
+                                  Do nothing else and reply in one word.";
+                    written.extend(d.command(Command::prompt(prompt)).unwrap());
+                }
+                Event::PermissionRequested {
+                    request_id, options, ..
+                } => {
+                    written.extend(d.poll_transmit());
+                    let answer = Command::AnswerPermission {
+                        request_id: request_id.clone(),
+                        option_id: options[0].id.clone(),
+                    };
+                    written.extend(d.command(answer).unwrap());
+                }
+                _ => {}
+            }
+            events.push(ev);
+        }
+        written.extend(d.poll_transmit());
+    }
+    assert_eq!(
+        json_lines(std::str::from_utf8(&written).unwrap()),
+        json_lines(AGY_IN),
+        "ACC must write exactly what the agent accepted"
+    );
+    let escalated = Approval {
+        approved_by: ApprovedBy::User,
+        trigger: Some("default_fallback".into()),
+        mode: Some("accept-edits".into()),
+    };
+    let tool = "call_5838864953937064373";
+    // Reported once for the item, though the request repeats it.
+    let approvals: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ItemApproval { id, approval } => Some((id.as_str(), approval)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(approvals, [(tool, &escalated)]);
+    let request = events.iter().find_map(|e| match e {
+        Event::PermissionRequested {
+            item_id, approval, ..
+        } => Some((item_id.as_deref(), approval.as_ref())),
+        _ => None,
+    });
+    assert_eq!(request, Some((Some(tool), Some(&escalated))));
+    // The item exists before its approval is reported.
+    let started = events
+        .iter()
+        .position(|e| matches!(e, Event::ItemStarted { id, .. } if id == tool));
+    let approved = events
+        .iter()
+        .position(|e| matches!(e, Event::ItemApproval { .. }));
+    assert!(started < approved, "{events:#?}");
+    assert_eq!(states(&events).last(), Some(&RunState::Done));
 }
 
 #[test]

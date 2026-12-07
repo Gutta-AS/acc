@@ -247,8 +247,8 @@ impl Harness {
             Harness::Copilot => ("1.0.94", "1.0.105"),
             Harness::Pi => ("0.82.1", "1.4.0"),
             Harness::Opencode => ("1.18.30", "2.2.4"),
-            // agy gained `agy acp` in 1.5.0; not yet run against a recording.
-            Harness::Antigravity => ("1.5.0", "1.5.0"),
+            // agy gained `agy acp` in 1.5.0; recorded with 1.5.25.
+            Harness::Antigravity => ("1.5.0", "1.5.25"),
         }
     }
 

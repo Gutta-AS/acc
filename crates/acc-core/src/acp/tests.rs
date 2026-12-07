@@ -154,6 +154,102 @@ fn antigravity_starts_in_default_mode_unless_asked() {
     }
 }
 
+/// agy with `caps` advertised, its session open in `auto`.
+fn antigravity_with(caps: Value) -> AcpDriver {
+    let mut cfg = AcpConfig::new("/home/v/proj", Start::New);
+    cfg.permission = Some("auto".into());
+    let mut d = AcpDriver::new(Harness::Antigravity, cfg);
+    let init = one(&d.handshake());
+    feed(&mut d, &[result(init["id"].clone(), init_result(caps))]);
+    let new = one(&d.poll_transmit());
+    feed(
+        &mut d,
+        &[result(new["id"].clone(), antigravity_session("s1", "auto"))],
+    );
+    d.poll_transmit();
+    d
+}
+
+fn reviewed_call(id: &str, review: Value) -> Value {
+    update(
+        "s1",
+        json!({ "sessionUpdate": "tool_call", "toolCallId": id, "name": "run_command",
+                "kind": "execute", "title": "ls", "status": "in_progress",
+                "rawInput": { "CommandLine": "ls" },
+                "_meta": { "antigravity": { "autoReview": review } } }),
+    )
+}
+
+fn approvals(events: &[Event]) -> Vec<(&str, &Approval)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ItemApproval { id, approval } => Some((id.as_str(), approval)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn antigravity_auto_review_says_who_approved() {
+    let caps = json!({ "_meta": { "antigravity": { "autoReview": true } } });
+    let mut d = antigravity_with(caps);
+    // A call its review let through (agy 1.5.25's release notes; `escalated`
+    // is the decision recorded in `tests/fixtures/acp`).
+    let events = feed(
+        &mut d,
+        &[reviewed_call(
+            "c1",
+            json!({ "decision": "approved", "mode": "auto" }),
+        )],
+    );
+    let agent = Approval {
+        approved_by: ApprovedBy::Agent,
+        trigger: None,
+        mode: Some("auto".into()),
+    };
+    assert_eq!(approvals(&events), [("c1", &agent)]);
+    let started = events.iter().position(|e| matches!(e, Event::ItemStarted { .. }));
+    let approved = events
+        .iter()
+        .position(|e| matches!(e, Event::ItemApproval { .. }));
+    assert!(started < approved);
+
+    // The same verdict again isn't news; an escalation is.
+    let same = update(
+        "s1",
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "in_progress",
+                "_meta": { "antigravity": { "autoReview": { "decision": "approved", "mode": "auto" } } } }),
+    );
+    assert!(approvals(&feed(&mut d, &[same])).is_empty());
+    let events = feed(
+        &mut d,
+        &[
+            json!({ "jsonrpc": "2.0", "id": 5, "method": "session/request_permission", "params": {
+            "sessionId": "s1",
+            "toolCall": { "toolCallId": "c2", "title": "rm -rf build", "kind": "execute",
+                          "rawInput": { "CommandLine": "rm -rf build" } },
+            "options": [ { "optionId": "allow", "name": "Allow", "kind": "allow_once" } ],
+            "_meta": { "antigravity": { "autoReview": {
+                "decision": "escalated", "mode": "auto", "trigger": { "type": "destructive" } } } }
+        } }),
+        ],
+    );
+    let user = Approval {
+        approved_by: ApprovedBy::User,
+        trigger: Some("destructive".into()),
+        mode: Some("auto".into()),
+    };
+    assert_eq!(approvals(&events), [("c2", &user)]);
+    assert!(events.iter().any(|e| matches!(e,
+        Event::PermissionRequested { approval: Some(a), .. } if *a == user)));
+
+    // Without the capability, `_meta` is left to `native`.
+    let mut d = antigravity_with(json!({}));
+    let events = feed(&mut d, &[reviewed_call("c1", json!({ "decision": "escalated" }))]);
+    assert!(approvals(&events).is_empty());
+}
+
 fn ready_copilot() -> AcpDriver {
     let mut d = driver(Harness::Copilot, Start::New);
     let init = one(&d.handshake());

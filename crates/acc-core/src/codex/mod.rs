@@ -913,6 +913,7 @@ impl CodexDriver {
             item_id,
             detail,
             native,
+            approval: None,
         });
         self.set_state(RunState::Blocked { kind }, None, out);
     }
