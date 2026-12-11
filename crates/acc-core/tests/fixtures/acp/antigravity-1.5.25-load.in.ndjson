@@ -1,0 +1,2 @@
+{"id":"acc-0","jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"elicitation":{"form":{}},"fs":{"readTextFile":false,"writeTextFile":false},"session":{"compaction":{},"configOptions":{"boolean":{}}},"subagents":{},"terminal":false},"clientInfo":{"name":"acc","title":"Agent Control Core","version":"0.8.0"},"protocolVersion":1}}
+{"id":"acc-1","jsonrpc":"2.0","method":"session/load","params":{"cwd":"/home/v/proj","mcpServers":[],"sessionId":"248af899-d429-4bb3-b1f3-c224d9a8ed81"}}

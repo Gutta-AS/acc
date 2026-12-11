@@ -303,6 +303,12 @@ pub struct AcpDriver {
     /// yet, oldest first, with the child session they run in themselves
     /// (`None` for the main conversation's).
     unclaimed_subagents: Vec<(String, Option<String>)>,
+    /// Subagent tool calls that returned before a child claimed them,
+    /// oldest first. Antigravity's `invoke_subagent` returns as soon as the
+    /// child starts; the child's tool calls follow under the parent's
+    /// session, ids prefixed `<child conversation id>:`, and claim these.
+    #[serde(default)]
+    returned_subagents: Vec<String>,
     /// Subagent tool calls whose kind has been reported.
     subagent_tools: BTreeSet<String>,
     /// Child session id → the subagent tool call it runs for.
@@ -394,6 +400,7 @@ impl AcpDriver {
             open_tools: BTreeSet::new(),
             detached_tools: BTreeSet::new(),
             unclaimed_subagents: Vec::new(),
+            returned_subagents: Vec::new(),
             subagent_tools: BTreeSet::new(),
             child_sessions: BTreeMap::new(),
             child_open: BTreeMap::new(),
@@ -949,6 +956,7 @@ impl AcpDriver {
         self.open_tools.clear();
         self.detached_tools.clear();
         self.unclaimed_subagents.clear();
+        self.returned_subagents.clear();
         self.subagent_tools.clear();
         self.child_sessions.clear();
         self.child_open.clear();
@@ -965,6 +973,8 @@ impl AcpDriver {
     /// leave tool calls without a final status.
     fn close_turn_items(&mut self, out: &mut Vec<Event>) {
         self.close_open_item(out);
+        // agy keeps the prompt open while a subagent works (1.5.15).
+        self.returned_subagents.clear();
         for (_, (id, _)) in std::mem::take(&mut self.child_open) {
             self.items.complete(id, Value::Null, out);
         }
@@ -1489,6 +1499,7 @@ impl AcpDriver {
         parent: Option<(String, String)>,
         out: &mut Vec<Event>,
     ) {
+        let parent = parent.or_else(|| self.prefixed_child(&id));
         match &parent {
             Some((child, _)) => self.close_child_item(child, out),
             None => self.close_open_item(out),
@@ -1502,6 +1513,29 @@ impl AcpDriver {
         self.open_tools.insert(id.clone());
         self.items
             .start(id, kind, parent.map(|(_, item)| item), strip_tag(update), out);
+    }
+
+    /// The child conversation and Subagent item of a tool call Antigravity
+    /// reports for a subagent: its id is `<child conversation id>:<call id>`
+    /// under the parent's session (agy 1.5.25 sends no `subagent_update`).
+    /// The child's first call claims the oldest subagent call that has no
+    /// child yet, running or returned in this turn.
+    fn prefixed_child(&mut self, id: &str) -> Option<(String, ItemId)> {
+        let (child, call) = id.split_once(':')?;
+        let uuid = child.len() == 36 && child.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+        if !uuid || call.is_empty() {
+            return None;
+        }
+        let item = match self.subagent_for(child, None) {
+            Some(item) => item,
+            None if !self.returned_subagents.is_empty() => {
+                let item = self.returned_subagents.remove(0);
+                self.child_sessions.insert(child.to_owned(), item.clone());
+                item
+            }
+            None => return None,
+        };
+        Some((child.to_owned(), item))
     }
 
     /// Records a subagent tool call, so the child session that shows up
@@ -1936,7 +1970,7 @@ impl AcpDriver {
             return;
         };
         self.resolve_permissions_for(id, out);
-        if self.on_detached_tool(id, update, out) {
+        if self.on_detached_tool(id, update, out) || self.on_finished_tool(id, update, out) {
             return;
         }
         self.working(out);
@@ -1983,6 +2017,22 @@ impl AcpDriver {
         true
     }
 
+    /// A final report on a tool call that already finished, after its turn
+    /// ended: Antigravity 1.5.25 closes a cancelled call as `failed`, replies
+    /// `cancelled`, then reports the call again with its output. It
+    /// completes the item again, and leaves the run state alone.
+    fn on_finished_tool(&mut self, id: &str, update: &Value, out: &mut Vec<Event>) -> bool {
+        let finished = !self.turn_open
+            && is_final(update)
+            && !self.open_tools.contains(id)
+            && !self.background_runs.contains_key(id)
+            && self.items.native(id).is_some();
+        if finished {
+            self.items.complete(id.to_owned(), strip_tag(update), out);
+        }
+        finished
+    }
+
     fn finish_tool_if_done(&mut self, id: &str, update: &Value, out: &mut Vec<Event>) {
         if is_final(update) && self.open_tools.remove(id) {
             if self.subagent_tools.contains(id) && runs_in_background(update) {
@@ -1995,8 +2045,19 @@ impl AcpDriver {
                 .filter(|(_, item)| *item == id)
                 .map(|(c, _)| c.clone())
                 .collect();
+            let claimed = !children.is_empty();
             for child in children {
                 self.close_child_item(&child, out);
+            }
+            // `run_workflow` returns when its agents are done; only
+            // `invoke_subagent` returns before its child's work arrives.
+            let returns_early = self
+                .items
+                .native(id)
+                .and_then(|n| str_at(n, "name"))
+                .is_some_and(|n| n == "invoke_subagent");
+            if !claimed && returns_early && self.unclaimed_subagents.iter().any(|(t, _)| t == id) {
+                self.returned_subagents.push(id.to_owned());
             }
             self.unclaimed_subagents.retain(|(t, _)| t != id);
             self.items.complete(id.to_owned(), strip_tag(update), out);

@@ -247,8 +247,8 @@ impl Harness {
             Harness::Copilot => ("1.0.94", "1.0.105"),
             Harness::Pi => ("0.82.1", "1.4.0"),
             Harness::Opencode => ("1.18.30", "2.2.4"),
-            // agy gained `agy acp` in 1.5.0; not yet run against a recording.
-            Harness::Antigravity => ("1.5.0", "1.5.0"),
+            // agy gained `agy acp` in 1.5.0; recorded against 1.5.25.
+            Harness::Antigravity => ("1.5.0", "1.5.25"),
         }
     }
 
@@ -521,6 +521,8 @@ mod tests {
         assert_eq!(Harness::Opencode.compat("opencode v2.0.14"), Compat::Tested);
         assert_eq!(Harness::Opencode.compat("opencode v2.3.0"), Compat::Newer);
         assert_eq!(Harness::Antigravity.compat("agy 1.5.0"), Compat::Tested);
+        assert_eq!(Harness::Antigravity.compat("1.5.25"), Compat::Tested);
+        assert_eq!(Harness::Antigravity.compat("1.5.26"), Compat::Newer);
         assert_eq!(Harness::Pi.compat("1.1.0"), Compat::Tested);
         assert_eq!(
             Harness::Copilot.compat("GitHub Copilot CLI 1.0.95."),

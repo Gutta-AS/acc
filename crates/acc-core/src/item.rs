@@ -958,7 +958,9 @@ fn pi(kind: ItemKind, ext: &Value, text: &str) -> ItemDetail {
 /// Whether an ACP tool call runs another agent: opencode's `task` (input
 /// `subagent_type`/`agent`, `description`, `prompt`; `name` `subagent` or
 /// `task` from 2.2), and agents that name the tool `subagent`, `task` or
-/// `Task` with an agent and a prompt, and Cursor's `_toolName: "task"` input.
+/// `Task` with an agent and a prompt, Cursor's `_toolName: "task"` input, and
+/// Antigravity's `invoke_subagent` (input `Prompt`, `Role`, `TypeName`) and
+/// `run_workflow` (input `Description`, `Script`: agents a script starts).
 pub(crate) fn acp_is_subagent(update: &Value) -> bool {
     let input = update.get("rawInput").unwrap_or(&Value::Null);
     let title = str_at(update, "title").unwrap_or_default();
@@ -967,8 +969,10 @@ pub(crate) fn acp_is_subagent(update: &Value) -> bool {
     // Cursor 2026.11 titles the call "Task: <description>" and names the tool
     // in the input.
     let input_tool = str_at(input, "_toolName").map(str::to_ascii_lowercase);
-    matches!(tool.as_deref(), Some("subagent" | "task"))
-        || matches!(input_tool.as_deref(), Some("subagent" | "task"))
+    matches!(
+        tool.as_deref(),
+        Some("subagent" | "task" | "invoke_subagent" | "run_workflow")
+    ) || matches!(input_tool.as_deref(), Some("subagent" | "task"))
         || (named("subagent_type") && (named("prompt") || named("description")))
         || (named("agent") && (named("task") || named("prompt")))
         || matches!(title, "task" | "Task" | "subagent" | "Subagent" | "Agent")
@@ -1051,13 +1055,17 @@ fn acp_subagent(name: &str, ext: &Value, output: Option<String>, text: &str) -> 
         tool: tool.to_owned(),
         agent: owned(input, "subagent_type")
             .or_else(|| owned(input, "agent"))
+            .or_else(|| owned(input, "Role"))
+            .or_else(|| owned(input, "TypeName"))
             .or_else(|| label.clone()),
         description: owned(input, "description")
+            .or_else(|| owned(input, "Description"))
             .or_else(|| owned(sub, "description").filter(|d| !d.is_empty()))
             .or(title)
             .or(label)
             .unwrap_or_default(),
         prompt: owned(input, "prompt")
+            .or_else(|| owned(input, "Prompt"))
             .or_else(|| owned(input, "task"))
             .or_else(|| owned(sub, "prompt").filter(|p| !p.is_empty())),
         child,
