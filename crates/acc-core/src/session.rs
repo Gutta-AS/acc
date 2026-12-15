@@ -392,6 +392,33 @@ impl SessionSpec {
     pub fn from_json(json: &str) -> Option<Self> {
         serde_json::from_str(json).ok()
     }
+
+    /// Takes what `event` tells about the session: the harness's session id
+    /// and model from [`Event::SessionStarted`] (the model only when none
+    /// was chosen), the title from [`Event::TitleChanged`]. Returns `true`
+    /// if the spec changed and `spec.json` should be written again, so a
+    /// later revive resumes the harness's own session.
+    pub fn record(&mut self, event: &Event) -> bool {
+        match event {
+            Event::SessionStarted { native_id, model, .. } => {
+                let mut changed = false;
+                if self.native_id.as_deref() != Some(native_id.as_str()) {
+                    self.native_id = Some(native_id.clone());
+                    changed = true;
+                }
+                if self.model.is_none() && model.is_some() {
+                    self.model.clone_from(model);
+                    changed = true;
+                }
+                changed
+            }
+            Event::TitleChanged { title } if self.title.as_deref() != Some(title.as_str()) => {
+                self.title = Some(title.clone());
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A request the harness is waiting on the user for.
@@ -2467,6 +2494,37 @@ mod tests {
         let (mut a, _) = attached(Harness::Pi, PI_TURN, false);
         assert!(a.take_transmit().is_empty());
         assert!(!a.transcript().is_empty());
+    }
+
+    #[test]
+    fn a_spec_records_the_session_id_model_and_title_once() {
+        let mut spec = SessionSpec::new("s", Harness::Claude, "/tmp", Harness::Claude.launch(None), 0);
+        let started = Event::SessionStarted {
+            harness: Harness::Claude,
+            native_id: "abc".into(),
+            model: Some("m1".into()),
+        };
+        assert!(spec.record(&started));
+        assert!(!spec.record(&started), "nothing new");
+        assert_eq!(
+            (spec.native_id.as_deref(), spec.model.as_deref()),
+            (Some("abc"), Some("m1"))
+        );
+        // A chosen model is kept.
+        let other = Event::SessionStarted {
+            harness: Harness::Claude,
+            native_id: "abc".into(),
+            model: Some("m2".into()),
+        };
+        assert!(!spec.record(&other));
+        assert_eq!(spec.model.as_deref(), Some("m1"));
+        let titled = Event::TitleChanged {
+            title: "Fix it".into(),
+        };
+        assert!(spec.record(&titled));
+        assert!(!spec.record(&titled));
+        assert_eq!(spec.title.as_deref(), Some("Fix it"));
+        assert!(!spec.record(&Event::TurnCompleted));
     }
 
     #[test]
