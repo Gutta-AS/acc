@@ -15,7 +15,9 @@
 //!   systemError) plus `turn/started` and `turn/completed`.
 //! - Items: `item/started`, the `item/*/delta` notifications and
 //!   `item/completed`.
-//! - Permissions: `item/commandExecution/requestApproval`,
+//! - Permissions: `approvalsReviewer: "user"` on every thread, so approvals
+//!   reach ACC rather than Codex's automatic reviewer;
+//!   `item/commandExecution/requestApproval`,
 //!   `item/fileChange/requestApproval`, `item/permissions/requestApproval`,
 //!   `item/tool/requestUserInput` and `mcpServer/elicitation/request`.
 //! - Usage: `thread/tokenUsage/updated`; quota: `account/rateLimits/read` and
@@ -56,6 +58,13 @@ const OPT_OUT: [&str; 4] = [
     "rawResponse/completed",
     "fs/changed",
 ];
+
+/// `approvalsReviewer` for every thread ACC opens. ACC answers approvals
+/// itself (its clients and permission policy), so they must reach it as
+/// `requestApproval` requests; Codex 0.175 defaults eligible OpenAI sessions
+/// to `auto_review`, which approves calls without asking. The field is in the
+/// app-server schema from 0.128.0 (the oldest tested) through 0.176.0.
+const APPROVALS_REVIEWER: &str = "user";
 
 /// Launch and thread settings. Everything else changes at runtime.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -253,6 +262,7 @@ impl CodexDriver {
                 p.insert(key.into(), Value::String(v.clone()));
             }
         }
+        p.insert("approvalsReviewer".into(), json!(APPROVALS_REVIEWER));
         if let Some(config) = self.mcp_config() {
             p.insert("config".into(), config);
         }
@@ -1425,6 +1435,7 @@ impl Driver for CodexDriver {
                 let thread = self.thread()?;
                 let mut p = Map::new();
                 p.insert("threadId".into(), json!(thread));
+                p.insert("approvalsReviewer".into(), json!(APPROVALS_REVIEWER));
                 if let Some(i) = &self.config.developer_instructions {
                     p.insert("developerInstructions".into(), json!(i));
                 }
