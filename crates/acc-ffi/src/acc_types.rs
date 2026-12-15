@@ -1431,6 +1431,9 @@ pub struct AccSessionSpec {
     /// See `AccLaunchRequest::checkpoints`.
     #[uniffi(default = false)]
     pub checkpoints: bool,
+    /// See `AccLaunchRequest::system_prompt`.
+    #[uniffi(default = None)]
+    pub system_prompt: Option<String>,
     /// The full spec, to persist and pass back to `AccSession.attach`.
     pub json: String,
 }
@@ -1454,6 +1457,7 @@ impl From<&SessionSpec> for AccSessionSpec {
             sandbox: s.sandbox.clone().map(Into::into),
             deny_instead_of_prompting: s.deny_instead_of_prompting,
             checkpoints: s.checkpoints,
+            system_prompt: s.system_prompt.clone(),
             json: s.to_json(),
         }
     }

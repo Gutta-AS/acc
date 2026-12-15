@@ -546,7 +546,12 @@ impl std::fmt::Debug for Session {
 /// Separates the status line from the history in [`Session::status_exec`].
 const HISTORY_MARK: &str = "--acc-history--";
 
-pub(crate) fn driver_for(spec: &SessionSpec, attach: bool, tag: &str) -> Box<dyn Driver> {
+/// The driver for `spec`, configured with everything it was launched with
+/// (model, permission, persona, system prompt, MCP servers, denying instead
+/// of prompting). With `attach` it adopts a process another client already
+/// started from its traffic instead of opening a session. `tag` is this
+/// client's request-id tag (`[A-Za-z0-9_-]`).
+pub fn driver_for(spec: &SessionSpec, attach: bool, tag: &str) -> Box<dyn Driver> {
     let resume = if attach { None } else { spec.resume.clone() };
     match spec.harness {
         Harness::Claude => Box::new(ClaudeDriver::new(ClaudeConfig {

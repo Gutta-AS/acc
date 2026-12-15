@@ -596,7 +596,7 @@ mod tests {
             sandbox: None,
             require_sandbox: false,
             deny_instead_of_prompting: false,
-            system_prompt: None,
+            system_prompt: Some("Be terse.".into()),
             mcp_servers: vec![],
             spend_cap: None,
             checkpoints: false,
@@ -621,8 +621,10 @@ mod tests {
         assert!(s.take_launch_exec().is_some());
         assert!(s.take_launch_exec().is_none());
         assert!(!s.take_transmit().is_empty());
+        assert_eq!(s.spec().system_prompt.as_deref(), Some("Be terse."));
 
         let b = AccSession::attach(s.spec().json, "desk".into()).unwrap();
+        assert_eq!(b.spec().system_prompt.as_deref(), Some("Be terse."));
         b.on_status(format!("alive 3 {}", HI.len()), 2);
         let ups = b.feed(HI.to_vec(), 3);
         assert!(ups.iter().all(|u| u.replay));

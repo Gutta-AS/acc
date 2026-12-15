@@ -101,10 +101,20 @@ the one on `PATH`). `:help` lists the commands: `:answer allow` for a permission
 `:interrupt`, `:compact`, `:new`, `:fork`, `:refresh`, `:set model <m>`, `:invoke <name>`,
 `:commands`, `:options`. Ctrl-D ends the session after the current turn.
 
+The launch takes what an app's launch request does: `--permission` (Claude permission mode, Codex
+profile or approval policy, Cursor `yolo`, opencode `auto`, Copilot `allow_all`), `--agent` (a
+Copilot persona), `--system-prompt TEXT` (appended to the harness's own),
+`--deny-instead-of-prompting` (Claude denies tool calls that would wait on a prompt) and
+`--worktree NAME`, which runs it in git worktree `~/.acc/w/NAME` on branch `acc/NAME`, made from
+the directory's repository (or reused). `acc decode <harness>` reads a harness's output, such as a
+session log, on stdin and prints its events as NDJSON.
+
 ```sh
 acc run claude ~/project
 echo "Reply with: hello from acc" | acc run claude .    # one-shot smoke test
 acc run codex . --model gpt-5.5 --json
+acc run claude . --worktree fix-login --permission acceptEdits --system-prompt "Be terse."
+acc decode agy < out.ndjson
 ```
 
 **On another machine, over SSH.** Add `--ssh [user@]host[:port]` and the harness runs detached
@@ -118,6 +128,7 @@ acc run claude ~/project --ssh me@devbox            # prints the id to rejoin wi
 acc ssh-sessions me@devbox                          # detached sessions on that host
 acc run claude --ssh me@devbox --attach <id>        # rejoin, from the laptop or anywhere
 acc ssh-sessions me@devbox --stop <id> --prune      # stop one, clean up ended ones
+acc ssh-sessions me@devbox --revive <id>            # start an ended one again, resuming it
 ```
 
 **Sandbox it.** `--sandbox` confines the harness with Seatbelt on macOS and bubblewrap on Linux,

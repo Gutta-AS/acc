@@ -92,14 +92,21 @@ impl Remote {
         Ok(out.stdout_str().trim_end().to_owned())
     }
 
-    /// Launches `record` (its id and start time are filled in here), or
-    /// rejoins session `attach`, replaying its log, and
+    /// Runs a script on the host, whatever its exit code.
+    pub fn exec(&self, script: &str) -> Result<acc_ssh::Output, String> {
+        self.rt
+            .block_on(self.host.exec(script, b""))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Launches session `record` (as [`acc_core::session::Session::launch`]
+    /// made it), or rejoins session `attach`, replaying its log, and
     /// starts a thread that forwards the harness's output to `tx`. When
     /// rejoining, `Input::CaughtUp` follows once the replay reaches the
     /// `replay` bytes the log held when the client attached.
     pub fn start(
         self,
-        mut record: acc_ssh::SessionSpec,
+        record: &acc_ssh::SessionSpec,
         attach: Option<&str>,
         replay: u64,
         tx: Sender<Input>,
@@ -107,17 +114,11 @@ impl Remote {
         let pipe = match attach {
             Some(id) => Detached::attach(self.host.clone(), id, 0).map_err(|e| e.to_string())?,
             None => {
-                let id = new_id();
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as u64);
-                record.id.clone_from(&id);
-                record.created_ms = now;
                 let pipe = self
                     .rt
                     .block_on(Detached::launch(
                         self.host.clone(),
-                        &id,
+                        &record.id,
                         &record.launch,
                         &record.cwd,
                         Some(&record.to_json()),
@@ -252,7 +253,7 @@ fn auth(identity: Option<&str>, home: &std::path::Path) -> Result<Auth, String> 
 }
 
 /// A fresh session id, unique enough per host.
-fn new_id() -> String {
+pub fn new_id() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -266,6 +267,7 @@ pub fn sessions(dest: &str, args: &[&str]) -> Result<std::process::ExitCode, Str
         ..Options::default()
     };
     let mut stop = Vec::new();
+    let mut revive = Vec::new();
     let mut prune = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -273,6 +275,7 @@ pub fn sessions(dest: &str, args: &[&str]) -> Result<std::process::ExitCode, Str
             "--identity" => opts.identity = Some((*it.next().ok_or("--identity needs a value")?).to_owned()),
             "--insecure" => opts.insecure = true,
             "--stop" => stop.push(*it.next().ok_or("--stop needs a session id")?),
+            "--revive" => revive.push(*it.next().ok_or("--revive needs a session id")?),
             "--prune" => prune = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -282,6 +285,18 @@ pub fn sessions(dest: &str, args: &[&str]) -> Result<std::process::ExitCode, Str
         let d = Detached::attach(r.host.clone(), id, 0).map_err(|e| e.to_string())?;
         r.rt.block_on(d.stop()).map_err(|e| format!("stop {id}: {e}"))?;
         println!("stopped {id}");
+    }
+    let tag = format!("cli{}", std::process::id());
+    for id in revive {
+        // Starts the harness detached again, resuming its own session;
+        // dropping the client leaves it running.
+        let s =
+            r.rt.block_on(acc_ssh::Session::revive(r.host.clone(), id, &tag))
+                .map_err(|e| format!("revive {id}: {e}"))?;
+        println!(
+            "revived {id}; rejoin with: acc run {} --ssh {dest} --attach {id}",
+            crate::doctor::name(s.harness())
+        );
     }
     let mut listed = r.rt.block_on(acc_ssh::list(&r.host)).map_err(|e| e.to_string())?;
     if prune {

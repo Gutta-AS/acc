@@ -93,7 +93,7 @@ export interface LaunchSpec {
   program: string;
   args: string[];
   env: [string, string][];
-  protocol: "claude_stream_json" | "codex_app_server" | "acp" | "pi_rpc" | "opencode_http";
+  protocol: "claude_stream_json" | "codex_app_server" | "acp" | "pi_rpc";
   sandbox?: SandboxRules | null;
 }
 
@@ -102,6 +102,8 @@ export type RunState =
   | { state: "working"; progress: number | null }
   | { state: "blocked"; kind: "permission" | "question" | "auth" }
   | { state: "done" }
+  /** The turn ended, but background work (a background subagent) will start another on its own. */
+  | { state: "waiting" }
   | { state: "error" }
   | { state: "exited" };
 
@@ -319,6 +321,10 @@ export type Event =
   | { type: "commands_changed" }
   | { type: "options_changed" }
   | { type: "notice"; message: string }
+  | ({ type: "panel" } & Panel)
+  | ({ type: "plan" } & Plan)
+  /** The turn's aggregated unified diff so far; a newer one replaces it. */
+  | { type: "turn_diff"; turn_id?: string; diff: string }
   | { type: "turn_completed" }
   | { type: "exited"; code: number | null }
   | { type: "unrecognized"; raw: string }
@@ -329,7 +335,7 @@ export type OptionId = "model" | "effort" | "mode" | "permission";
 export type Command =
   /** `synthetic`: relayed, not typed by the user (another session, a script,
    * a fan-in); Claude gets it as `isSynthetic`, other harnesses ignore it. */
-  | { type: "prompt"; text: string; synthetic?: boolean }
+  | { type: "prompt"; text: string; attachments?: Attachment[]; synthetic?: boolean }
   | { type: "interrupt" }
   | { type: "compact"; hint?: string | null }
   | { type: "new" }
@@ -343,6 +349,47 @@ export type Command =
   | { type: "refresh" }
   | { type: "handoff"; harness: HarnessId; prompt?: string | null };
 
+/** The agent's to-do list (Codex's turn plan, ACP's plan, Claude's `TodoWrite`). A newer plan replaces the old one. */
+export interface Plan {
+  entries: { content: string; status: "pending" | "in_progress" | "completed"; priority?: "high" | "medium" | "low" }[];
+  /** Why the plan is what it is, when the harness says (Codex). */
+  explanation?: string;
+}
+
+/** A button: runs `{ type: "invoke", name: command, args }`. With `prompt`, ask for text first and append it to `args` after a space. */
+export interface PanelAction {
+  label: string;
+  command: string;
+  args: string;
+  prompt?: string;
+  destructive?: boolean;
+}
+
+/** What a TUI would show in a dialog (MCP servers, status, rules). A newer panel with the same `id` replaces the old one. */
+export interface Panel {
+  /** The palette entry it answers, e.g. `mcp`. */
+  id: string;
+  title: string;
+  sections: {
+    title?: string;
+    rows: { label: string; value?: string; detail?: string; actions?: PanelAction[] }[];
+    actions?: PanelAction[];
+  }[];
+}
+
+/** An image sent with a prompt, inline. */
+export interface Attachment {
+  /** `image/png`, `image/jpeg`, `image/gif` or `image/webp`. */
+  media_type: string;
+  /** Standard base64 with padding. */
+  data: string;
+}
+
+/** What a palette entry needs before it is invoked; the answer is `args`. */
+export type CommandInput =
+  | { kind: "option"; id: OptionId }
+  | { kind: "choice"; choices: { value: string; label: string; description?: string }[]; required: boolean };
+
 export interface CommandEntry {
   name: string;
   description: string;
@@ -352,12 +399,17 @@ export interface CommandEntry {
     | { exec: "text" }
     | { exec: "rpc"; method: string }
     | { exec: "endpoint"; method: string; path: string }
-    | { exec: "skill_item" };
+    | { exec: "skill_item" }
+    /** Only the harness's own TUI can run it; open the TUI instead. */
+    | { exec: "terminal" };
+  input?: CommandInput;
 }
 
 export interface OptionDef {
   id: OptionId;
   values: string[];
+  /** Display names for `values`, in order, where the harness gives them. */
+  labels?: string[];
   current: string | null;
   apply: "live" | "next_turn" | "restart";
 }
