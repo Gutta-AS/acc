@@ -134,8 +134,8 @@ question tool) are `BlockKind::Question` requests whose `native` carries the for
 `questions`; `$/cancel_request` withdraws a waiting permission or question. A cost in a unit other
 than dollars (Copilot's AI Credits) is `Usage::other_cost`, never summed with `cost_usd`. Request ids carry a per-client tag, and `Start::Attach` lets a second
 client (or a reconnect) adopt a running agent from its log, reading other clients' responses by shape.
-Recorded Copilot 1.0.95, opencode 1.18.35, Cursor 2026.10.01 and Antigravity 1.5.25 sessions under
-`crates/acc-core/tests/fixtures/acp` are replayed in CI. `acc run <harness> [cwd]` drives any harness
+Recorded Copilot 1.0.95 and 1.0.127, opencode 1.18.35, Cursor 2026.10.01 and Antigravity 1.5.25 and
+1.5.31 sessions under `crates/acc-core/tests/fixtures/acp` are replayed in CI. `acc run <harness> [cwd]` drives any harness
 through its driver for spikes, locally or detached on a host with `--ssh` (`acc acp` is the same for
 ACP harnesses). A prompt sent before the driver has a session (`AcpDriver` before
 `session/new` answers, `CodexDriver` before `thread/start`/`thread/resume` answers) is queued and
@@ -148,6 +148,15 @@ are closed with it, and their later `tool_call_update`s update the item (and com
 without moving the `RunState` back to `Working`. Antigravity 1.5.25 closes the cancelled call (`failed`)
 before it replies `cancelled`, then reports it once more with its output: a final report on a finished
 tool call after its turn ended completes the item again, and leaves the state alone too.
+
+**Steering.** A prompt sent while a turn runs joins that turn instead of opening another: it shows
+as a user message, and the turn ends once, with one `Done`. Agents that advertise
+`_meta.steering.supported` (opencode 2.2.7+, Copilot 1.0.125+) get it as `_session/steering`; one
+answered `promptRequired` (the turn ended first) is sent as the next prompt. Antigravity advertises
+nothing, but 1.5.31+ (by `agentInfo.version`) takes a second `session/prompt` into the running turn:
+it answers the first one at once with a bare `end_turn`, and the second one's reply ends the turn.
+The driver ignores the earlier reply, apart from any usage it carries. Other agents get a second
+`session/prompt` and a turn of its own.
 
 **Woken turns.** opencode 2.3.1+ and Antigravity 1.5.10+ run a turn on their own when a background
 shell, task or subagent finishes after `session/prompt` has replied (opencode also moves a shell to

@@ -244,11 +244,11 @@ impl Harness {
             Harness::Claude => ("2.1.280", "2.1.316"),
             Harness::Codex => ("0.128.0", "0.166.0"),
             Harness::Cursor => ("2026.10.01", "2026.10.22"),
-            Harness::Copilot => ("1.0.94", "1.0.105"),
+            Harness::Copilot => ("1.0.94", "1.0.127"),
             Harness::Pi => ("0.82.1", "1.4.0"),
             Harness::Opencode => ("1.18.30", "2.2.4"),
-            // agy gained `agy acp` in 1.5.0; recorded against 1.5.25.
-            Harness::Antigravity => ("1.5.0", "1.5.25"),
+            // agy gained `agy acp` in 1.5.0; recorded against 1.5.25 and 1.5.31.
+            Harness::Antigravity => ("1.5.0", "1.5.31"),
         }
     }
 
@@ -293,6 +293,12 @@ fn parse_version(line: &str) -> Option<Vec<u64>> {
         .map(|w| w.trim_matches('.'))
         .find(|w| w.contains('.'))
         .and_then(|w| w.split('.').map(|n| n.parse().ok()).collect())
+}
+
+/// Whether the version in `line` (read as [`parse_version`] does) is `min`
+/// or newer. An unreadable version is not.
+pub(crate) fn version_at_least(line: &str, min: &str) -> bool {
+    matches!((parse_version(line), parse_version(min)), (Some(v), Some(min)) if v >= min)
 }
 
 /// A harness found on a host by [`probe_script`].
@@ -512,6 +518,15 @@ mod tests {
     }
 
     #[test]
+    fn version_at_least_reads_the_version_line() {
+        assert!(version_at_least("1.5.31", "1.5.31"));
+        assert!(version_at_least("agy 1.6.0", "1.5.31"));
+        assert!(version_at_least("1.10.0", "1.5.31"));
+        assert!(!version_at_least("1.5.30", "1.5.31"));
+        assert!(!version_at_least("garbage", "1.5.31"));
+    }
+
+    #[test]
     fn versions_compare_with_the_tested_range() {
         assert_eq!(Harness::Claude.compat("2.1.296 (Claude Code)"), Compat::Tested);
         assert_eq!(Harness::Claude.compat("2.1.320 (Claude Code)"), Compat::Newer);
@@ -522,7 +537,8 @@ mod tests {
         assert_eq!(Harness::Opencode.compat("opencode v2.3.0"), Compat::Newer);
         assert_eq!(Harness::Antigravity.compat("agy 1.5.0"), Compat::Tested);
         assert_eq!(Harness::Antigravity.compat("1.5.25"), Compat::Tested);
-        assert_eq!(Harness::Antigravity.compat("1.5.26"), Compat::Newer);
+        assert_eq!(Harness::Antigravity.compat("1.5.31"), Compat::Tested);
+        assert_eq!(Harness::Antigravity.compat("1.5.32"), Compat::Newer);
         assert_eq!(Harness::Pi.compat("1.1.0"), Compat::Tested);
         assert_eq!(
             Harness::Copilot.compat("GitHub Copilot CLI 1.0.95."),

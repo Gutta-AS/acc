@@ -2425,6 +2425,127 @@ fn no_steering_without_the_capability() {
     }
 }
 
+/// An Antigravity driver with a session open, as agy `version` announces itself.
+fn ready_antigravity(version: &str) -> AcpDriver {
+    let mut d = driver(Harness::Antigravity, Start::New);
+    let init = one(&d.handshake());
+    let mut r = init_result(json!({ "loadSession": true }));
+    r["agentInfo"] = json!({ "name": "Antigravity ACP Server", "version": version });
+    feed(&mut d, &[result(init["id"].clone(), r)]);
+    let new = one(&d.poll_transmit());
+    feed(
+        &mut d,
+        &[result(new["id"].clone(), antigravity_session("s1", "default"))],
+    );
+    d.poll_transmit();
+    d.take_events();
+    d
+}
+
+#[test]
+fn antigravity_takes_a_second_prompt_into_the_running_turn() {
+    let mut d = ready_antigravity("1.5.31");
+    let first = one(&d.command(Command::prompt("go")).expect("prompt"));
+    d.take_events();
+    // agy advertises no steering: a second `session/prompt` steers.
+    let second = one(&d.command(Command::prompt("more")).expect("prompt"));
+    assert_eq!(second["method"], "session/prompt");
+    assert_eq!(
+        prompts(&d.take_events()),
+        [("prompt-2".to_owned(), "more".to_owned())]
+    );
+    // The first prompt's answer doesn't end the turn...
+    let events = feed(
+        &mut d,
+        &[
+            update("s1", text_chunk("agent_message_chunk", "one two")),
+            result(first["id"].clone(), json!({ "stopReason": "end_turn" })),
+            update("s1", text_chunk("agent_message_chunk", " three")),
+        ],
+    );
+    assert!(!events.contains(&Event::TurnCompleted), "{events:?}");
+    assert_eq!(states(&events), [working()]);
+    // ...the second's does, once.
+    let events = feed(
+        &mut d,
+        &[result(
+            second["id"].clone(),
+            json!({ "stopReason": "end_turn", "usage": { "inputTokens": 7 } }),
+        )],
+    );
+    assert_eq!(states(&events), [RunState::Done]);
+    assert_eq!(events.iter().filter(|e| **e == Event::TurnCompleted).count(), 1);
+    // Idle again: a normal prompt opens a new turn.
+    let next = one(&d.command(Command::prompt("thanks")).expect("prompt"));
+    assert_eq!(next["method"], "session/prompt");
+    let events = feed(
+        &mut d,
+        &[result(next["id"].clone(), json!({ "stopReason": "end_turn" }))],
+    );
+    assert!(events.contains(&Event::TurnCompleted));
+}
+
+#[test]
+fn a_superseded_reply_still_counts_its_usage() {
+    // The first turn ended just as the second prompt went out: agy answers
+    // the first with its usage and runs the second as the next turn, which
+    // ACC already shows as part of this one.
+    let mut d = ready_antigravity("1.5.31");
+    let first = one(&d.command(Command::prompt("go")).expect("prompt"));
+    let second = one(&d.command(Command::prompt("more")).expect("prompt"));
+    let events = feed(
+        &mut d,
+        &[result(
+            first["id"].clone(),
+            json!({ "stopReason": "end_turn", "usage": { "inputTokens": 5 } }),
+        )],
+    );
+    assert!(!events.contains(&Event::TurnCompleted));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Usage(u) if u.input_tokens == Some(5))),
+        "{events:?}"
+    );
+    let events = feed(
+        &mut d,
+        &[result(second["id"].clone(), json!({ "stopReason": "end_turn" }))],
+    );
+    assert_eq!(states(&events), [RunState::Done]);
+}
+
+#[test]
+fn antigravity_before_1_5_31_queues_a_second_prompt_as_its_own_turn() {
+    let mut d = ready_antigravity("1.5.30");
+    let first = one(&d.command(Command::prompt("go")).expect("prompt"));
+    let second = one(&d.command(Command::prompt("more")).expect("prompt"));
+    assert_eq!(second["method"], "session/prompt");
+    let events = feed(
+        &mut d,
+        &[result(first["id"].clone(), json!({ "stopReason": "end_turn" }))],
+    );
+    assert!(events.contains(&Event::TurnCompleted));
+}
+
+#[test]
+fn steering_survives_a_snapshot_and_reads_the_old_bool() {
+    let restore = |state: Value| serde_json::from_value::<AcpDriver>(state).expect("restore");
+    let second_method = |mut d: AcpDriver| {
+        d.command(Command::prompt("go")).expect("prompt");
+        one(&d.command(Command::prompt("more")).expect("prompt"))["method"].clone()
+    };
+    let agy = ready_antigravity("1.5.31");
+    let state = agy.snapshot().expect("snapshot");
+    assert_eq!(state["steering"], "prompt");
+    assert_eq!(second_method(restore(state)), "session/prompt");
+    // Before `Steering`, a snapshot kept only whether steering was advertised.
+    let mut old = ready_steerable(Value::Null).snapshot().expect("snapshot");
+    old["steering"] = json!(true);
+    assert_eq!(second_method(restore(old.clone())), "_session/steering");
+    old["steering"] = json!(false);
+    assert_eq!(second_method(restore(old)), "session/prompt");
+}
+
 #[test]
 fn system_prompt_rides_on_session_requests_when_advertised() {
     let mut cfg = AcpConfig::new("/tmp", Start::New);

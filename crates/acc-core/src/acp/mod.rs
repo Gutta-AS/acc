@@ -25,6 +25,11 @@
 //! per-client tag and responses to other clients' requests are read by shape:
 //! a `stopReason` ends the turn, `configOptions` update the options, and so on.
 //!
+//! A prompt during a turn steers it where the agent can take one: as
+//! `_session/steering` when advertised (`_meta.steering.supported`), or for
+//! Antigravity 1.5.31+ as a second `session/prompt`, whose reply ends the
+//! turn.
+//!
 //! Copilot and Cursor push the session's name (`session_info_update`).
 //! opencode names it too but only reports the name in `session/list`, so
 //! after a turn the driver asks there until a name arrives.
@@ -138,6 +143,40 @@ impl AcpConfig {
     }
 }
 
+/// How a prompt sent while a turn runs reaches that turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Steering {
+    /// It doesn't: a second `session/prompt` is a turn of its own.
+    #[default]
+    None,
+    /// As `_session/steering`, which the agent advertises with
+    /// `_meta.steering.supported`.
+    Request,
+    /// As a second `session/prompt` (Antigravity 1.5.31+, which advertises
+    /// nothing for it): the agent answers the earlier prompt at once with
+    /// `end_turn` and no usage, and the later one's reply ends the turn.
+    Prompt,
+}
+
+impl Steering {
+    /// Also reads snapshots from before [`Steering::Prompt`], which kept
+    /// whether steering was advertised as a bool.
+    fn from_snapshot<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Advertised(bool),
+            Steering(Steering),
+        }
+        Ok(match <Stored as serde::Deserialize>::deserialize(d)? {
+            Stored::Advertised(true) => Self::Request,
+            Stored::Advertised(false) => Self::None,
+            Stored::Steering(s) => s,
+        })
+    }
+}
+
 /// What a request this client sent was for.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Pending {
@@ -152,6 +191,9 @@ enum Pending {
     },
     Fork,
     Prompt,
+    /// A `session/prompt` another one steered (see [`Steering::Prompt`]):
+    /// the agent replies to it at once, and the turn goes on under the later one.
+    Superseded,
     /// `_session/steering`, with the prompt to send as a normal one if the
     /// turn had already ended.
     Steer {
@@ -265,9 +307,9 @@ pub struct AcpDriver {
     /// `sessionCapabilities.close`: `session/close` frees a session left behind.
     #[serde(default)]
     close_session: bool,
-    /// `_meta.steering.supported`: `_session/steering` redirects a running turn.
-    #[serde(default)]
-    steering: bool,
+    /// How a prompt sent during a turn reaches it.
+    #[serde(default, deserialize_with = "Steering::from_snapshot")]
+    steering: Steering,
     /// `sessionCapabilities.systemPrompt`: `systemPrompt` (append mode) is
     /// accepted by the session requests.
     #[serde(default)]
@@ -384,7 +426,7 @@ impl AcpDriver {
             list_sessions: false,
             set_title: false,
             close_session: false,
-            steering: false,
+            steering: Steering::None,
             system_prompt: false,
             auth_methods: Vec::new(),
             session_id: None,
@@ -542,22 +584,18 @@ impl AcpDriver {
     /// Checks image support and sends, for a prompt whose session is ready
     /// (either immediately, or flushed from [`Self::queued_prompts`]).
     fn try_prompt(&mut self, text: String, attachments: Vec<Attachment>) -> Result<Vec<u8>, DriverError> {
-        if self.steering
+        if !attachments.is_empty() && !self.prompt_images {
+            return Err(DriverError::Unsupported {
+                harness: self.harness,
+                what: "images (the agent did not advertise promptCapabilities.image)",
+            });
+        }
+        let shown = if text.is_empty() { "[image]" } else { &text }.to_owned();
+        if self.steering == Steering::Request
             && self.turn_running()
             && let Ok(sid) = self.require_session()
         {
-            if !attachments.is_empty() && !self.prompt_images {
-                return Err(DriverError::Unsupported {
-                    harness: self.harness,
-                    what: "images (the agent did not advertise promptCapabilities.image)",
-                });
-            }
             let prompt = prompt_blocks(&text, &attachments);
-            let shown = if text.is_empty() {
-                "[image]".to_owned()
-            } else {
-                text.clone()
-            };
             let refs = attachment_refs(&attachments);
             let bytes = self.request(
                 "_session/steering",
@@ -567,14 +605,20 @@ impl AcpDriver {
             self.echo_steer(&shown, refs);
             return Ok(bytes);
         }
-        if !attachments.is_empty() && !self.prompt_images {
-            return Err(DriverError::Unsupported {
-                harness: self.harness,
-                what: "images (the agent did not advertise promptCapabilities.image)",
-            });
+        if self.steering == Steering::Prompt && self.turn_running() && self.require_session().is_ok() {
+            // The running turn takes this prompt, and the agent answers the
+            // earlier one at once: only this one's reply ends the turn.
+            for p in self.pending.values_mut() {
+                if *p == Pending::Prompt {
+                    *p = Pending::Superseded;
+                }
+            }
+            let bytes = self.prompt(&text, &attachments)?;
+            self.echo_steer(&shown, attachment_refs(&attachments));
+            return Ok(bytes);
         }
         let bytes = self.prompt(&text, &attachments)?;
-        self.echo_prompt(if text.is_empty() { "[image]" } else { &text }, &attachments);
+        self.echo_prompt(&shown, &attachments);
         Ok(bytes)
     }
 
@@ -724,6 +768,9 @@ impl AcpDriver {
                 self.on_turn_end(&r, out);
                 self.ask_title();
             }
+            // The turn goes on under the prompt that steered it. A reply that
+            // ended a turn before the steer arrived still counts its usage.
+            Pending::Superseded => push_usage(&r, out),
             Pending::Steer { text, attachments } => {
                 // The turn ended before the agent could take the steer: it
                 // was shown as part of that turn, so send it as the next
@@ -841,8 +888,9 @@ impl AcpDriver {
                 });
             }
             // The session keeps the name it has; a session that wouldn't
-            // close is the agent's to keep.
-            Pending::ListSessions | Pending::Close => {}
+            // close is the agent's to keep. A steered prompt's turn ends with
+            // the prompt that steered it.
+            Pending::ListSessions | Pending::Close | Pending::Superseded => {}
         }
     }
 
@@ -893,11 +941,23 @@ impl AcpDriver {
         self.list_sessions = has("list");
         self.set_title = has("title");
         self.close_session = has("close");
-        // opencode 2.2.7 advertises it beside `agentCapabilities`.
-        self.steering = [r.get("_meta"), caps.get("_meta")]
+        // opencode 2.2.7 and Copilot 1.0.125 advertise it beside `agentCapabilities`.
+        let advertised = [r.get("_meta"), caps.get("_meta")]
             .into_iter()
             .flatten()
             .any(|m| m.pointer("/steering/supported").and_then(Value::as_bool) == Some(true));
+        // Antigravity 1.5.31 steers with `session/prompt` and says nothing.
+        let agy_steers = self.harness == Harness::Antigravity
+            && r.pointer("/agentInfo/version")
+                .and_then(Value::as_str)
+                .is_some_and(|v| crate::harness::version_at_least(v, "1.5.31"));
+        self.steering = if advertised {
+            Steering::Request
+        } else if agy_steers {
+            Steering::Prompt
+        } else {
+            Steering::None
+        };
         self.system_prompt = has("systemPrompt");
         self.auth_methods = r
             .get("authMethods")
@@ -992,16 +1052,7 @@ impl AcpDriver {
             self.detached_tools.extend(self.open_tools.iter().cloned());
         }
         self.close_turn_items(out);
-        if let Some(u) = r.get("usage").filter(|u| u.is_object()) {
-            let n = |k: &str| u.get(k).and_then(Value::as_u64);
-            out.push(Event::Usage(Usage {
-                input_tokens: n("inputTokens"),
-                output_tokens: n("outputTokens"),
-                cache_read_tokens: n("cachedReadTokens"),
-                cache_write_tokens: n("cachedWriteTokens"),
-                ..Usage::default()
-            }));
-        }
+        push_usage(r, out);
         let stop = r.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn");
         let (state, message) = match stop {
             // A background subagent reports back by waking the agent.
@@ -2779,6 +2830,20 @@ fn push_prompt(items: &mut ItemFeed, id: ItemId, text: &str, native: Value, out:
     items.start(id.clone(), ItemKind::UserMessage, None, native, out);
     items.delta(id.clone(), text.to_owned(), out);
     items.complete(id, Value::Null, out);
+}
+
+/// Reports the `usage` of a `session/prompt` reply, if it has one.
+fn push_usage(r: &Value, out: &mut Vec<Event>) {
+    if let Some(u) = r.get("usage").filter(|u| u.is_object()) {
+        let n = |k: &str| u.get(k).and_then(Value::as_u64);
+        out.push(Event::Usage(Usage {
+            input_tokens: n("inputTokens"),
+            output_tokens: n("outputTokens"),
+            cache_read_tokens: n("cachedReadTokens"),
+            cache_write_tokens: n("cachedWriteTokens"),
+            ..Usage::default()
+        }));
+    }
 }
 
 fn attachment_refs(attachments: &[Attachment]) -> Value {

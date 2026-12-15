@@ -1,7 +1,8 @@
 //! Replays real ACP sessions recorded from Copilot CLI 1.0.95 and opencode
 //! 1.18.35 (`acc acp` against a local mock model) and Cursor Agent 2026.10.01
 //! (its own default model; 2026.11.05 adds a subagent turn), each one shell tool call that needs approval,
-//! and Antigravity CLI 1.5.25 (see [`AGY_OUT`]). `*.out.ndjson` is what the agent wrote, `*.in.ndjson` what
+//! and Antigravity CLI 1.5.25 (see [`AGY_OUT`]), and a steered turn on Copilot CLI 1.0.127 and
+//! Antigravity CLI 1.5.31 (see [`COPILOT_STEER_OUT`]). `*.out.ndjson` is what the agent wrote, `*.in.ndjson` what
 //! ACC wrote back. Paths and request-id tags were normalized after recording.
 #![cfg(feature = "drivers")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -776,4 +777,119 @@ fn antigravity_load_replays_then_replies() {
     assert_eq!(kinds(ItemKind::UserMessage), 6);
     assert_eq!(kinds(ItemKind::Subagent), 2);
     assert_eq!(states(&events), [RunState::Idle]);
+}
+
+/// A prompt sent while a turn runs, recorded 2026-12-15 with `acc run`
+/// against each agent's own model: the first prompt asks for a long list, the
+/// second goes out once three message chunks have arrived. Copilot 1.0.125+
+/// advertises `_meta.steering.supported`, so ACC sends `_session/steering`
+/// (Copilot answers `injected`, recorded with an empty `HOME`). Antigravity
+/// 1.5.31 advertises nothing and takes a second `session/prompt` into the
+/// running turn: it answers the first at once with a bare `end_turn` (no
+/// usage), and the second's reply ends the turn. Paths and request-id tags
+/// normalized; agy's command list cut to its own commands (the recording
+/// host's skills dropped).
+const COPILOT_STEER_OUT: &str = include_str!("fixtures/acp/copilot-1.0.127-steer.out.ndjson");
+const COPILOT_STEER_IN: &str = include_str!("fixtures/acp/copilot-1.0.127-steer.in.ndjson");
+const AGY_STEER_OUT: &str = include_str!("fixtures/acp/antigravity-1.5.31-steer.out.ndjson");
+const AGY_STEER_IN: &str = include_str!("fixtures/acp/antigravity-1.5.31-steer.in.ndjson");
+const STEER_PROMPTS: [&str; 2] = [
+    "Write the numbers from 1 to 200 as English words, one per line, in plain text. Do not use any tools.",
+    "Change of plan: stop where you are and reply with only the word STEERED.",
+];
+
+/// Replays a steering recording: the first prompt once the session opens,
+/// the second after the third `agent_message_chunk`, as the recording client
+/// did. Checks ACC wrote what it did, and returns the events.
+fn replay_steer(harness: Harness, out_log: &str, in_log: &str) -> Vec<Event> {
+    let mut d = AcpDriver::new(harness, AcpConfig::new("/home/v/proj", Start::New));
+    let mut written = d.handshake();
+    let mut events = Vec::new();
+    let mut chunks = 0;
+    for line in out_log.split_inclusive('\n') {
+        for ev in d.on_output(line.as_bytes()) {
+            written.extend(d.poll_transmit());
+            let started = matches!(ev, Event::SessionStarted { .. });
+            events.push(ev);
+            if started {
+                written.extend(d.command(Command::prompt(STEER_PROMPTS[0])).unwrap());
+                events.extend(d.take_events());
+            }
+        }
+        written.extend(d.poll_transmit());
+        if line.contains(r#""sessionUpdate":"agent_message_chunk""#) {
+            chunks += 1;
+            if chunks == 3 {
+                written.extend(d.command(Command::prompt(STEER_PROMPTS[1])).unwrap());
+                events.extend(d.take_events());
+            }
+        }
+    }
+    assert_eq!(
+        json_lines(std::str::from_utf8(&written).unwrap()),
+        json_lines(in_log),
+        "ACC wrote what the recording client did"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Unrecognized { .. })),
+        "{events:#?}"
+    );
+    events
+}
+
+/// A steered turn is one turn: both prompts show, it ends once, `Done`,
+/// with the usage of the reply that ended it, and the answer to the steer.
+fn check_steered_turn(events: &[Event], input_tokens: u64) {
+    use acc_core::transcript::Transcript;
+
+    assert_eq!(
+        states(events),
+        [
+            RunState::Idle,
+            RunState::Working { progress: None },
+            RunState::Done
+        ]
+    );
+    let ended = events
+        .iter()
+        .filter(|e| matches!(e, Event::TurnCompleted))
+        .count();
+    assert_eq!(ended, 1, "the steer belongs to the running turn");
+    let usage: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Usage(u) => u.input_tokens,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usage, [input_tokens]);
+    let mut t = Transcript::new();
+    for e in events {
+        t.apply(e);
+    }
+    let prompts: Vec<_> = t
+        .items()
+        .iter()
+        .filter(|i| i.kind == ItemKind::UserMessage)
+        .map(|i| i.text.as_str())
+        .collect();
+    assert_eq!(prompts, STEER_PROMPTS);
+    let answer = t
+        .items()
+        .iter()
+        .rfind(|i| i.kind == ItemKind::AgentMessage)
+        .unwrap();
+    assert!(answer.text.ends_with("STEERED"), "{:?}", answer.text);
+}
+
+#[test]
+fn copilot_steers_a_running_turn() {
+    let events = replay_steer(Harness::Copilot, COPILOT_STEER_OUT, COPILOT_STEER_IN);
+    check_steered_turn(&events, 38095);
+}
+
+#[test]
+fn antigravity_steers_a_running_turn_with_a_second_prompt() {
+    let events = replay_steer(Harness::Antigravity, AGY_STEER_OUT, AGY_STEER_IN);
+    check_steered_turn(&events, 5556);
 }
