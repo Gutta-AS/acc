@@ -1307,7 +1307,9 @@ impl CodexDriver {
                 "settings": {
                     "model": self.model.clone().unwrap_or_default(),
                     "reasoning_effort": self.effort,
-                    "developer_instructions": null,
+                    // Resend the instructions the thread started with, so a
+                    // mode switch doesn't drop them.
+                    "developer_instructions": self.config.developer_instructions,
                 },
             });
             self.mode = Some(mode.clone());
