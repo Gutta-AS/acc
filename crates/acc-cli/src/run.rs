@@ -33,6 +33,7 @@ pub const HELP: &str = "\
 type a prompt, or one of:
   :interrupt  :compact  :new  :fork  :refresh
   :answer [request-id] <option-id>   answer a permission request (default: the latest)
+  :login <method-id>                 log in with one of the agent's auth methods
   :set <model|effort|mode|permission> <value>
   :invoke <name> [args]              run a slash command from :commands
   :commands  :options                print the palette / options as JSON
@@ -504,6 +505,7 @@ fn parse_line(line: &str, driver: &dyn Driver, out: &Printer) -> Option<Command>
                 return None;
             }
         },
+        ("login", Some(m), None) => Command::Authenticate { method_id: m.into() },
         ("invoke", Some(n), a) => Command::Invoke {
             name: n.into(),
             args: a.unwrap_or("").into(),
@@ -645,6 +647,18 @@ impl Printer {
                 self.line(&format!(
                     "  answer with :answer <option-id>   (request {request_id})"
                 ));
+            }
+            Event::AuthRequired { methods, .. } => {
+                self.line("? login needed; methods:");
+                for m in methods {
+                    self.line(&format!("    {:<16} {}", m.id, m.name));
+                    if let Some(t) = &m.terminal {
+                        let mut cmd = vec![t.command.as_str()];
+                        cmd.extend(t.args.iter().map(String::as_str));
+                        self.line(&format!("    {:<16} run first: {}", "", cmd.join(" ")));
+                    }
+                }
+                self.line("  log in with :login <method-id>");
             }
             Event::PermissionResolved { request_id } => {
                 if self.last_request.as_deref() == Some(request_id) {
@@ -792,6 +806,12 @@ mod tests {
             Some(Command::Invoke {
                 name: "review".into(),
                 args: "src/lib.rs".into()
+            })
+        );
+        assert_eq!(
+            parse(":login copilot-login", None),
+            Some(Command::Authenticate {
+                method_id: "copilot-login".into()
             })
         );
         assert_eq!(parse("", None), None);

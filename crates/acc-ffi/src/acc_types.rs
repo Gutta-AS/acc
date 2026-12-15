@@ -12,8 +12,8 @@ use acc_core::command::{
 };
 use acc_core::detached::{FeedEntry, FeedPath, Listing, Status};
 use acc_core::event::{
-    Event, ItemKind, Panel, PanelAction, PanelRow, PanelSection, PermissionOption, PermissionOptionKind,
-    Plan, PlanPriority, PlanStatus, Quota, QuotaWindow, Usage,
+    AuthMethod, Event, ItemKind, Panel, PanelAction, PanelRow, PanelSection, PermissionOption,
+    PermissionOptionKind, Plan, PlanPriority, PlanStatus, Quota, QuotaWindow, TerminalAuth, Usage,
 };
 use acc_core::harness::{Availability, Compat, Launcher};
 use acc_core::item::{DiffLine, FileChangeKind, FileDiff, Hunk, ItemDetail, LineTag, ToolKind};
@@ -139,6 +139,47 @@ impl From<PermissionOption> for AccPermissionOption {
             id: o.id,
             label: o.label,
             kind: o.kind.map(Into::into),
+        }
+    }
+}
+
+/// One way the agent offers to log in; run it with `AccCommand::Authenticate`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AccAuthMethod {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    /// A login command to run in a terminal on the agent's host first.
+    pub terminal: Option<AccTerminalAuth>,
+}
+
+/// A command that logs in interactively, to run in a terminal.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AccTerminalAuth {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
+    pub label: Option<String>,
+}
+
+impl From<AuthMethod> for AccAuthMethod {
+    fn from(m: AuthMethod) -> Self {
+        Self {
+            id: m.id,
+            name: m.name,
+            description: m.description,
+            terminal: m.terminal.map(Into::into),
+        }
+    }
+}
+
+impl From<TerminalAuth> for AccTerminalAuth {
+    fn from(t: TerminalAuth) -> Self {
+        Self {
+            command: t.command,
+            args: t.args,
+            env: t.env.into_iter().collect(),
+            label: t.label,
         }
     }
 }
@@ -316,6 +357,12 @@ pub enum AccEvent {
     PermissionRequested {
         permission: AccPermission,
     },
+    /// The agent needs a login before the session opens (the state is
+    /// blocked on auth); answer with `AccCommand::Authenticate`.
+    AuthRequired {
+        message: String,
+        methods: Vec<AccAuthMethod>,
+    },
     PermissionResolved {
         request_id: String,
     },
@@ -426,6 +473,10 @@ impl From<Event> for AccEvent {
                     native,
                 }
                 .into(),
+            },
+            Event::AuthRequired { message, methods } => Self::AuthRequired {
+                message,
+                methods: methods.into_iter().map(Into::into).collect(),
             },
             Event::PermissionResolved { request_id } => Self::PermissionResolved { request_id },
             Event::Usage(u) => Self::Usage { usage: u.into() },
@@ -958,6 +1009,10 @@ pub enum AccCommand {
         name: String,
         args: String,
     },
+    /// Logs in with one of `AccEvent::AuthRequired`'s methods (ACP agents).
+    Authenticate {
+        method_id: String,
+    },
     Refresh,
     /// Continue the conversation in another harness on the same directory:
     /// answered with `AccOutbound.Relaunch`, primed with the conversation so
@@ -996,6 +1051,7 @@ impl From<AccCommand> for Command {
                 option_id,
             },
             AccCommand::Invoke { name, args } => Command::Invoke { name, args },
+            AccCommand::Authenticate { method_id } => Command::Authenticate { method_id },
             AccCommand::Refresh => Command::Refresh,
             AccCommand::Handoff { harness, prompt } => Command::Handoff {
                 harness: harness.into(),

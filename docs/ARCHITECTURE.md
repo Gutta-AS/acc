@@ -633,6 +633,15 @@ report will start another turn on its own). Observations are ranked by source (`
 once it is stale. ACC's drivers report `Native`; the other sources are for states an embedder sees
 outside the harness's output and merges with `observe`.
 
+**Auth.** When an ACP agent answers `session/new`, `session/load` or `session/resume` with
+"authentication required" (-32000), the session goes to `blocked{auth}` and an
+`Event::AuthRequired { message, methods }` follows with the agent's `authMethods` from
+`initialize`: id, name, description, and the `_meta["terminal-auth"]` hint (command, args, env,
+label) when the agent gives one (Copilot names `copilot login`). A client runs that command in a
+terminal on the host if there is one, then sends `Command::Authenticate { method_id }`; once the
+agent accepts, the session opens. A failed `authenticate` leaves the session blocked with another
+`AuthRequired`. The other drivers return `Unsupported`.
+
 **Labels.** `LaunchRequest::labels` are the embedder's notes on a session (where it came from,
 say). ACC stores them in `spec.json`, carries them over to relaunches, and never reads them.
 
