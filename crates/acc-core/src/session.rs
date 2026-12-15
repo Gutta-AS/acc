@@ -1319,8 +1319,12 @@ impl Session {
                     .options()
                     .iter()
                     .any(|o| o.id == *id && o.apply == Apply::Restart);
-                if restart && *id == OptionId::Model {
-                    return Ok(Outbound::Relaunch(self.relaunch(false, Some(value.clone()))));
+                // Options the harness only takes at spawn (Cursor's model,
+                // Cursor and opencode permissions) mean a relaunch.
+                if restart && matches!(id, OptionId::Model | OptionId::Permission) {
+                    return Ok(Outbound::Relaunch(
+                        self.relaunch(false, Some((*id, value.clone()))),
+                    ));
                 }
             }
             Command::AnswerPermission { request_id, .. } => {
@@ -1339,12 +1343,20 @@ impl Session {
         Ok(Outbound::Send(bytes))
     }
 
-    fn relaunch(&self, fork: bool, model: Option<String>) -> LaunchRequest {
+    /// A relaunch of this session, with `set` (a model or permission)
+    /// replacing what it was launched with.
+    fn relaunch(&self, fork: bool, set: Option<(OptionId, String)>) -> LaunchRequest {
+        let (mut model, mut permission) = (None, None);
+        match set {
+            Some((OptionId::Model, v)) => model = Some(v),
+            Some((OptionId::Permission, v)) => permission = Some(v),
+            _ => {}
+        }
         LaunchRequest {
             harness: Some(self.spec.harness),
             cwd: self.spec.cwd.clone(),
             model: model.or_else(|| self.spec.model.clone()),
-            permission: self.spec.permission.clone(),
+            permission: permission.or_else(|| self.spec.permission.clone()),
             agent: self.spec.agent.clone(),
             resume: self.spec.native_id.clone().or_else(|| self.spec.resume.clone()),
             fork,
@@ -2548,6 +2560,32 @@ mod tests {
         let (s, _) = Session::revive(&spec, "b").unwrap();
         assert_eq!(s.spec().resume.as_deref(), Some("abc"));
         assert_eq!(s.spec().launch, spec.launch, "no resume flag on the command line");
+    }
+
+    #[test]
+    fn spawn_flag_permissions_relaunch_with_the_new_value() {
+        for (h, value) in [(Harness::Cursor, "yolo"), (Harness::Opencode, "auto")] {
+            let mut r = req(h);
+            r.model = Some("m1".into());
+            let (mut s, _) = Session::launch(r, "s1", "a", 1).unwrap();
+            let Ok(Outbound::Relaunch(again)) = s.command(Command::SetOption {
+                id: OptionId::Permission,
+                value: value.into(),
+            }) else {
+                panic!("{h:?}: a spawn-flag permission relaunches")
+            };
+            assert_eq!(again.permission.as_deref(), Some(value), "{h:?}");
+            assert_eq!(again.model.as_deref(), Some("m1"), "{h:?}: the model stays");
+            assert!(again.replaces_parent && !again.fork, "{h:?}");
+        }
+        let (mut s, _) = Session::launch(req(Harness::Cursor), "s1", "a", 1).unwrap();
+        let Ok(Outbound::Relaunch(again)) = s.command(Command::SetOption {
+            id: OptionId::Model,
+            value: "m2".into(),
+        }) else {
+            panic!("a Cursor model change relaunches")
+        };
+        assert_eq!(again.model.as_deref(), Some("m2"));
     }
 
     #[test]
