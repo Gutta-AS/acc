@@ -567,7 +567,7 @@ pub fn permission_settings_read_exec(harness: &str, cwd: &str) -> Result<Option<
 
 /// Adds `rules` (a JSON array of `Rule`s) to the settings `existing` (from
 /// `permissionSettingsReadExec`) and writes them back, so the harness stops
-/// asking: Claude, Codex, Cursor and opencode.
+/// asking: Claude, Codex, Cursor, opencode and Antigravity.
 #[wasm_bindgen(js_name = permissionSettingsWriteExec)]
 pub fn permission_settings_write_exec(
     harness: &str,
@@ -577,7 +577,7 @@ pub fn permission_settings_write_exec(
 ) -> Result<AccSettingsWrite, JsValue> {
     let h = crate::harness(harness)?;
     let rules: Vec<Rule> = arg(rules, "policy rules")?;
-    let (text, skipped) = policy::merge_settings(h, existing, &rules).map_err(|e| {
+    let (text, skipped) = policy::merge_settings(h, existing, &rules, cwd).map_err(|e| {
         let kind = match e {
             policy::SettingsError::Unsupported(_) => "Unsupported",
             policy::SettingsError::Unreadable(_) => "InvalidArgument",

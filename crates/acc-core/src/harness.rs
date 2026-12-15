@@ -348,7 +348,8 @@ pub fn parse_probe(out: &str) -> Vec<Availability> {
         .collect()
 }
 
-/// How to start a harness's ACP server (Cursor, Copilot, opencode). Lives
+/// How to start a harness's ACP server (Cursor, Copilot, opencode,
+/// Antigravity). Lives
 /// here rather than in [`crate::acp`] so launching needs no driver. Cursor takes global flags before
 /// the subcommand (`agent --model X [--yolo|--auto-review] acp`).
 pub fn acp_launch_spec(
@@ -387,7 +388,17 @@ pub fn acp_launch_spec(
             }
             args.push("acp".into());
         }
-        // agy: `agy acp`; login and mode are session-level.
+        // agy: `agy acp [--agent A] [--dangerously-skip-permissions]`;
+        // model, login and mode are session-level.
+        Harness::Antigravity => {
+            args.push("acp".into());
+            if let Some(a) = agent.map(str::trim).filter(|a| !a.is_empty()) {
+                args.extend(["--agent".to_owned(), a.to_owned()]);
+            }
+            if antigravity_skip_permissions(permission) {
+                args.push("--dangerously-skip-permissions".into());
+            }
+        }
         _ => args.push("acp".into()),
     }
     LaunchSpec {
@@ -406,6 +417,16 @@ pub fn cursor_permission_flag(permission: Option<&str>) -> Option<&'static str> 
         "auto-review" | "auto_review" | "auto" => Some("--auto-review"),
         _ => None,
     }
+}
+
+/// Whether agy should start with `--dangerously-skip-permissions`: only
+/// for yolo / bypass, not for its Auto mode (which still asks for some
+/// tools).
+pub fn antigravity_skip_permissions(permission: Option<&str>) -> bool {
+    matches!(
+        permission.map(|p| p.trim().to_ascii_lowercase()).as_deref(),
+        Some("yolo" | "force" | "unrestricted" | "run-everything" | "bypass" | "bypasspermissions")
+    )
 }
 
 /// Whether opencode should start with `--auto`.
@@ -594,6 +615,20 @@ mod tests {
         // Copilot takes no spawn flag for permission.
         let copilot = acp_launch_spec(Harness::Copilot, None, Some("yolo"), None);
         assert_eq!(copilot.args, ["--acp"]);
+        let agy = acp_launch_spec(Harness::Antigravity, Some("m"), Some("yolo"), Some(" reviewer "));
+        assert_eq!(
+            agy.args,
+            ["acp", "--agent", "reviewer", "--dangerously-skip-permissions"]
+        );
+        for p in ["bypass", "bypassPermissions", " YOLO "] {
+            assert!(antigravity_skip_permissions(Some(p)), "{p:?}");
+        }
+        // Auto is a session mode that still asks; it takes no spawn flag.
+        for p in [None, Some("auto"), Some("default"), Some("accept-edits")] {
+            assert!(!antigravity_skip_permissions(p), "{p:?}");
+        }
+        let agy = acp_launch_spec(Harness::Antigravity, None, Some("auto"), Some(""));
+        assert_eq!(agy.args, ["acp"]);
     }
 
     #[test]

@@ -428,8 +428,11 @@ then `merge_settings` (pure, reports rules a harness can't say) and `settings_wr
 gets `permissions.allow`/`deny` in `.claude/settings.local.json` (`Bash(npm test:*)`,
 `Edit(src/**)`), Codex `prefix_rule(...)` lines in `~/.codex/rules/default.rules` (commands only),
 Cursor `Shell(...)`/`Read(...)`/`Write(...)` in `.cursor/cli.json`, and opencode `permission.bash`
-patterns and `edit`/`webfetch` in `opencode.json` (left alone when it has comments). Copilot and pi
-have no rules file.
+patterns and `edit`/`webfetch` in `opencode.json` (left alone when it has comments), and Antigravity
+`command(...)`/`read_file(...)`/`write_file(...)`/`read_url(*)` in `permissions.allow`/`deny` of
+`~/.gemini/antigravity-cli/settings.json` (user-wide, so relative paths are made absolute against the
+session's directory; agy weighs Deny > Ask > Allow, so an allowed rule leaves `permissions.ask`).
+Copilot and pi have no rules file.
 
 **System prompt.** `LaunchRequest::system_prompt` adds instructions to the harness's own system prompt (append
 only; replacing it is not offered). Claude and pi get `--append-system-prompt`, Codex the thread's
