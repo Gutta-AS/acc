@@ -54,7 +54,7 @@ the split ever needs to be stronger than a feature.
 |---|---|
 | Claude Code | `-p --input-format stream-json --output-format stream-json` |
 | Codex | `app-server` JSON-RPC |
-| Cursor Agent | ACP (`agent acp`) |
+| Cursor Agent | ACP (`agent acp`; Grok Build 2.x too) |
 | Copilot CLI | ACP (`--acp`) |
 | pi | `--mode rpc` |
 | opencode | ACP (`opencode acp`) |
@@ -64,7 +64,16 @@ ACC drives whatever version is installed. `Harness::tested_versions` is the rang
 run against (live, or the recordings under `tests/fixtures`), and `parse_probe` grades each
 installed harness as `Compat::{Tested, Newer, Older, Unknown}` so clients can warn: newer is
 probably fine, older can lack a flag ACC passes. Unknown events are kept as `Event::Unrecognized`,
-never fatal. `Event::TurnCompleted` is the last event of a turn on every harness, after the state
+never fatal. Grok Build 2.x replaced Cursor's `agent` CLI and stays the Cursor harness: it takes
+the same `agent [--model m] [--yolo|--auto-review] [--sandbox disabled] acp` (its documented
+`grok agent stdio` is the same server), and the launch sets `GROK_DISABLE_AUTOUPDATER=1` (its
+`--no-auto-update` flag would stop a legacy Cursor CLI from starting). `Harness::programs` are the
+names `probe_script` looks for, first found wins (`agent`, `cursor-agent`, `grok`: a host can have
+only `grok`, so a client launches the probed path through `Launcher::program`), and
+`Harness::tested_versions_for` grades a `grok 2.x` version line against the Grok range rather than
+Cursor's dated one. Signed out, Grok offers the `grok.com` login (`xai.api_key` with
+`CURSOR_API_KEY` set; `cached_token` per its docs), and `session/new` blocks as `BlockKind::Auth`.
+`Event::TurnCompleted` is the last event of a turn on every harness, after the state
 the turn ended in.
 
 **Session names.** `Event::TitleChanged` carries the harness's name for the session, and
@@ -134,7 +143,8 @@ question tool) are `BlockKind::Question` requests whose `native` carries the for
 `questions`; `$/cancel_request` withdraws a waiting permission or question. A cost in a unit other
 than dollars (Copilot's AI Credits) is `Usage::other_cost`, never summed with `cost_usd`. Request ids carry a per-client tag, and `Start::Attach` lets a second
 client (or a reconnect) adopt a running agent from its log, reading other clients' responses by shape.
-Recorded Copilot 1.0.95, opencode 1.18.35, Cursor 2026.10.01 and Antigravity 1.5.25 sessions under
+Recorded Copilot 1.0.95, opencode 1.18.35, Cursor 2026.10.01 and Antigravity 1.5.25 sessions (and a
+signed-out Grok Build 2.0.21 handshake) under
 `crates/acc-core/tests/fixtures/acp` are replayed in CI. `acc run <harness> [cwd]` drives any harness
 through its driver for spikes, locally or detached on a host with `--ssh` (`acc acp` is the same for
 ACP harnesses). A prompt sent before the driver has a session (`AcpDriver` before
@@ -514,7 +524,7 @@ reads the whole filesystem except credentials (`~/.ssh` but its `config` and `kn
 `~/.git-credentials`, `~/.password-store`), and writes the working directory, the repository's
 git directory (`git rev-parse --git-common-dir`, so commits from worktrees work), temporary
 directories, package caches and the harness's own state (`sandbox::state_paths`: `~/.claude` and
-`~/.claude.json`, `~/.codex`, `~/.cursor`, `~/.copilot`, `~/.pi`, opencode's XDG directories).
+`~/.claude.json`, `~/.codex`, `~/.cursor` and `~/.grok`, `~/.copilot`, `~/.pi`, opencode's XDG directories).
 `ssh-agent` and `gh` keep working, so agents can still push and open PRs, and the network stays
 on. `Preset::ReadOnly` drops the workspace. Seatbelt can't nest, so under it Codex gets
 `-c sandbox_mode="danger-full-access"`, Claude `--settings '{"sandbox":{"enabled":false}}'`, Copilot

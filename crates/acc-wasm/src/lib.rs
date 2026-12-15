@@ -43,6 +43,8 @@ export interface HarnessInfo {
   harness: HarnessId;
   id: string;
   program: string;
+  /** Every name the harness can be installed as, `program` first (Cursor: `agent`, `cursor-agent`, `grok`). */
+  programs: string[];
   display_name: string;
   native_acp: boolean;
 }
@@ -405,6 +407,7 @@ struct HarnessInfo {
     harness: Harness,
     id: &'static str,
     program: &'static str,
+    programs: &'static [&'static str],
     display_name: &'static str,
     native_acp: bool,
 }
@@ -418,6 +421,7 @@ pub fn harnesses() -> Result<JsValue, JsError> {
             harness: *h,
             id: h.id(),
             program: h.program(),
+            programs: h.programs(),
             display_name: h.display_name(),
             native_acp: h.native_acp(),
         })

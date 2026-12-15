@@ -125,7 +125,13 @@ pub fn state_paths(harness: Harness) -> &'static [&'static str] {
             "~/.local/share/claude",
         ],
         Harness::Codex => &["~/.codex"],
-        Harness::Cursor => &["~/.cursor", "~/.config/cursor", "~/.local/share/cursor-agent"],
+        // `~/.grok`: Grok Build 2.x, which replaced the Cursor CLI.
+        Harness::Cursor => &[
+            "~/.cursor",
+            "~/.config/cursor",
+            "~/.local/share/cursor-agent",
+            "~/.grok",
+        ],
         Harness::Copilot => &["~/.copilot", "~/.config/github-copilot"],
         Harness::Pi => &["~/.pi"],
         Harness::Opencode => &[
@@ -551,7 +557,7 @@ mod tests {
             )),
         );
         assert!(cursor.contains(
-            "set -- \"$@\" nice agent --model gpt-5\n\
+            "set -- \"$@\" env GROK_DISABLE_AUTOUPDATER=1 nice agent --model gpt-5\n\
              if [ \"$acc_sb\" = seatbelt ]; then set -- \"$@\" --sandbox disabled; fi\n\
              set -- \"$@\" acp\n"
         ));

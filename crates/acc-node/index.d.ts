@@ -6,6 +6,8 @@ export interface HarnessInfo {
   harness: HarnessId;
   id: string;
   program: string;
+  /** Every name the harness can be installed as, `program` first (Cursor: `agent`, `cursor-agent`, `grok`). */
+  programs: string[];
   display_name: string;
   native_acp: boolean;
 }

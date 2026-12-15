@@ -22,7 +22,7 @@ pub fn name(h: Harness) -> String {
 /// How `version` compares with the versions ACC was tested with, as a
 /// note for the end of a line (empty when it is in the tested range).
 pub fn compat_note(h: Harness, version: &str) -> String {
-    let (min, max) = h.tested_versions();
+    let (min, max) = h.tested_versions_for(version);
     match h.compat(version) {
         Compat::Tested => String::new(),
         Compat::Newer => format!(" (newer than tested: {min} to {max})"),
@@ -34,15 +34,19 @@ pub fn compat_note(h: Harness, version: &str) -> String {
 pub fn doctor() -> ExitCode {
     println!("harnesses");
     for h in Harness::ALL {
-        match version(h.program(), "--version") {
-            Some(v) => println!(
-                "  ✓ {:<9} {:<9} {v:<32} try: acc run {}{}",
+        let found = h
+            .programs()
+            .iter()
+            .find_map(|p| version(p, "--version").map(|v| (*p, v)));
+        match found {
+            Some((program, v)) => println!(
+                "  ✓ {:<9} {:<12} {v:<32} try: acc run {}{}",
                 name(h),
-                h.program(),
+                program,
                 name(h),
                 compat_note(h, &v)
             ),
-            None => println!("  · {:<9} {:<9} not found", name(h), h.program()),
+            None => println!("  · {:<9} {:<12} not found", name(h), h.programs().join("/")),
         }
     }
     println!("sandbox");

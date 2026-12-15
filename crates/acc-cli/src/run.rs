@@ -151,6 +151,12 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     let mut spec = spec;
     if let Some(p) = program {
         spec.program = p;
+    } else if remote.is_none() {
+        // Grok Build 2.x, which replaced the Cursor CLI, can be on PATH as
+        // `grok` only.
+        if let Some(p) = installed_as(harness) {
+            spec.program = p.to_owned();
+        }
     }
     let sandbox = sandbox.get();
     spec.sandbox = sandbox.as_ref().map(|s| acc_core::sandbox::rules(harness, s));
@@ -332,6 +338,16 @@ impl Link {
 }
 
 /// Starts the harness as a local child process forwarding its output to `tx`.
+/// The first of `harness`'s program names found on `PATH`.
+fn installed_as(harness: Harness) -> Option<&'static str> {
+    let path = std::env::var_os("PATH")?;
+    harness
+        .programs()
+        .iter()
+        .copied()
+        .find(|p| std::env::split_paths(&path).any(|d| d.join(p).is_file()))
+}
+
 fn spawn_local(
     harness: Harness,
     spec: &LaunchSpec,
