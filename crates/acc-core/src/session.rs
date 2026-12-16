@@ -119,9 +119,9 @@ pub struct LaunchRequest {
     /// Instructions added to the harness's own system prompt for this
     /// session (always append, never replace). Claude and pi take it as
     /// `--append-system-prompt`, Codex as the thread's developer
-    /// instructions, ACP agents as `systemPrompt` when they advertise
-    /// `sessionCapabilities.systemPrompt` (a session that can't apply it
-    /// fails to open instead of running without it). Kept in `spec.json`
+    /// instructions, ACP agents as `systemPrompt` when they advertise it
+    /// and ahead of a new session's first prompt when they don't (with an
+    /// [`crate::Event::Notice`]). Kept in `spec.json`
     /// and carried over to relaunches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,

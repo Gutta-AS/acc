@@ -115,8 +115,10 @@ pub struct AcpConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<String>,
     /// Client system prompt (`systemPrompt`, `append` mode) sent when the
-    /// session opens; the session fails to open if the agent doesn't
-    /// advertise `sessionCapabilities.systemPrompt`.
+    /// session opens, for agents that advertise it
+    /// (`sessionCapabilities.systemPrompt`, or Antigravity's
+    /// `_meta.antigravity.systemPrompt.append`). Other agents get it ahead
+    /// of the text of a new session's first prompt instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     /// MCP servers for this session only, sent as `mcpServers` whenever a
@@ -274,10 +276,14 @@ pub struct AcpDriver {
     /// `_meta.steering.supported`: `_session/steering` redirects a running turn.
     #[serde(default)]
     steering: bool,
-    /// `sessionCapabilities.systemPrompt`: `systemPrompt` (append mode) is
-    /// accepted by the session requests.
+    /// `sessionCapabilities.systemPrompt` (or Antigravity's
+    /// `_meta.antigravity.systemPrompt.append`): `systemPrompt` (append
+    /// mode) is accepted by the session requests.
     #[serde(default)]
     system_prompt: bool,
+    /// Whether the launch system prompt goes in a prompt instead.
+    #[serde(default)]
+    injected_prompt: Injection,
     auth_methods: Vec<(String, String)>,
 
     session_id: Option<String>,
@@ -395,6 +401,7 @@ impl AcpDriver {
             close_session: false,
             steering: false,
             system_prompt: false,
+            injected_prompt: Injection::No,
             auth_methods: Vec::new(),
             session_id: None,
             titled: false,
@@ -495,14 +502,20 @@ impl AcpDriver {
         line(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
     }
 
-    /// Params of a `session/new`, `session/load` or `session/resume`: the
-    /// launch system prompt rides along in `append` mode.
+    /// Params of a `session/new`, `session/load`, `session/resume` or
+    /// `session/fork`: the launch system prompt rides along in `append`
+    /// mode, unless it goes in the first prompt instead.
     fn session_params(&self, session_id: Option<&str>) -> Value {
         let mut p = json!({ "cwd": self.cfg.cwd, "mcpServers": self.mcp_servers() });
         if let Some(id) = session_id {
             p["sessionId"] = json!(id);
         }
-        if let Some(text) = &self.cfg.system_prompt {
+        if let Some(text) = self
+            .cfg
+            .system_prompt
+            .as_ref()
+            .filter(|_| self.injected_prompt == Injection::No)
+        {
             p["systemPrompt"] = json!({
                 "mode": "append",
                 "content": [{ "type": "text", "text": text }],
@@ -540,7 +553,13 @@ impl AcpDriver {
     /// carries no text block.
     fn prompt(&mut self, text: &str, attachments: &[Attachment]) -> Result<Vec<u8>, DriverError> {
         let sid = self.require_session()?;
-        let prompt = prompt_blocks(text, attachments);
+        let prompt = match self.cfg.system_prompt.as_deref() {
+            Some(system) if self.injected_prompt == Injection::Due => {
+                self.injected_prompt = Injection::Yes;
+                prompt_blocks(&inject_system_prompt(system, text), attachments)
+            }
+            _ => prompt_blocks(text, attachments),
+        };
         let bytes = self.request(
             "session/prompt",
             json!({ "sessionId": sid, "prompt": prompt }),
@@ -721,6 +740,14 @@ impl AcpDriver {
             Pending::NewSession | Pending::Fork => {
                 let sid = r.get("sessionId").and_then(Value::as_str).map(str::to_owned);
                 if let Some(sid) = sid {
+                    // A fork has the history that carried it already.
+                    if self.injected_prompt != Injection::No {
+                        self.injected_prompt = if matches!(kind, Pending::NewSession) {
+                            Injection::Due
+                        } else {
+                            Injection::Yes
+                        };
+                    }
                     self.on_session_open(sid, &r, out);
                 } else {
                     self.fail("agent returned no sessionId", out);
@@ -910,11 +937,13 @@ impl AcpDriver {
             return;
         }
         if self.cfg.system_prompt.is_some() && self.cfg.start != Start::Attach && !self.system_prompt {
-            self.fail(
-                "agent doesn't advertise sessionCapabilities.systemPrompt, so it can't take a system prompt",
-                out,
-            );
-            return;
+            // Cursor, Copilot and opencode take no `systemPrompt`.
+            self.injected_prompt = Injection::Yes;
+            out.push(Event::Notice {
+                message:
+                    "The agent takes no system prompt, so it goes ahead of each new session's first prompt"
+                        .into(),
+            });
         }
         self.phase = Phase::Opening;
         let bytes = self.open_session();
@@ -940,7 +969,11 @@ impl AcpDriver {
             .into_iter()
             .flatten()
             .any(|m| m.pointer("/steering/supported").and_then(Value::as_bool) == Some(true));
-        self.system_prompt = has("systemPrompt");
+        self.system_prompt = has("systemPrompt")
+            || caps
+                .pointer("/_meta/antigravity/systemPrompt/append")
+                .and_then(Value::as_bool)
+                == Some(true);
         self.auth_methods = r
             .get("authMethods")
             .and_then(Value::as_array)
@@ -1526,6 +1559,10 @@ impl AcpDriver {
         let Some((id, _)) = &self.open_item else { return };
         match content.get("text").and_then(Value::as_str) {
             Some(text) if content.get("type").and_then(Value::as_str) == Some("text") => {
+                let text = match self.cfg.system_prompt.as_deref() {
+                    Some(system) if kind == ItemKind::UserMessage => strip_system_prompt(system, text),
+                    _ => text,
+                };
                 self.items.delta(id.clone(), text.to_owned(), out);
             }
             // Images, audio and resources ride along as updates to the item.
@@ -2512,9 +2549,11 @@ impl Driver for AcpDriver {
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter(|v| v.get("type").and_then(Value::as_str) == Some("user.message"))
             .filter_map(|v| {
-                v.pointer("/data/content")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
+                let text = v.pointer("/data/content").and_then(Value::as_str)?;
+                Some(match self.cfg.system_prompt.as_deref() {
+                    Some(system) => strip_system_prompt(system, text).to_owned(),
+                    None => text.to_owned(),
+                })
             })
             .collect();
     }
@@ -2751,12 +2790,8 @@ impl AcpDriver {
                     return Err(self.unsupported("fork"));
                 }
                 let sid = self.require_session()?;
-                let cwd = self.cfg.cwd.clone();
-                Ok(self.request(
-                    "session/fork",
-                    json!({ "sessionId": sid, "cwd": cwd, "mcpServers": self.mcp_servers() }),
-                    Pending::Fork,
-                ))
+                let params = self.session_params(Some(&sid));
+                Ok(self.request("session/fork", params, Pending::Fork))
             }
             Command::Compact { hint } => self.slash(
                 &["compact", "summarize", "compress"],
@@ -2824,6 +2859,33 @@ fn prompt_blocks(text: &str, attachments: &[Attachment]) -> Vec<Value> {
         prompt.push(json!({ "type": "image", "mimeType": a.media_type, "data": a.data }));
     }
     prompt
+}
+
+/// Whether the launch system prompt goes ahead of a new session's first
+/// prompt, for agents that take no `systemPrompt`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Injection {
+    /// The agent takes `systemPrompt`, or there is none.
+    #[default]
+    No,
+    /// It goes in a prompt, and the session has had it.
+    Yes,
+    /// It goes in a prompt, and the next `session/prompt` carries it.
+    Due,
+}
+
+/// A new session's first prompt text, with the launch system prompt ahead
+/// of it, for agents that take no `systemPrompt`.
+fn inject_system_prompt(system: &str, text: &str) -> String {
+    format!("<system-prompt>\n{system}\n</system-prompt>\n\n{text}")
+}
+
+/// `text` without the system prompt [`inject_system_prompt`] put ahead of
+/// it, so a replayed or repeated first prompt shows as the user wrote it.
+fn strip_system_prompt<'a>(system: &str, text: &'a str) -> &'a str {
+    let head = inject_system_prompt(system, "");
+    text.strip_prefix(head.as_str()).unwrap_or(text)
 }
 
 /// `native` holds the prompt's image refs ([`image::native`]).

@@ -444,8 +444,11 @@ have no rules file.
 **System prompt.** `LaunchRequest::system_prompt` adds instructions to the harness's own system prompt (append
 only; replacing it is not offered). Claude and pi get `--append-system-prompt`, Codex the thread's
 `developerInstructions` (start, resume and fork), and ACP agents `systemPrompt` in `append` mode on
-`session/new`, `load` and `resume` when they advertise `sessionCapabilities.systemPrompt`. An ACP agent that
-doesn't makes the session fail to open (state `error`) rather than run without the instructions. The text is kept
+`session/new`, `load`, `resume` and `fork` when they advertise `sessionCapabilities.systemPrompt` (Antigravity
+advertises `agentCapabilities._meta.antigravity.systemPrompt.append` instead). An ACP agent that advertises neither
+(Cursor, Copilot, opencode) gets the text ahead of each new session's first prompt, wrapped in
+`<system-prompt>…</system-prompt>`, with an `Event::Notice` saying so; the echoed and replayed user message shows
+only what the user wrote. A loaded, resumed or forked session already has it in its history. The text is kept
 in `spec.json` and carried over by revive, fork, restart and handoff.
 
 **Session MCP servers.** `LaunchRequest::mcp_servers` adds MCP servers for one session, next to the

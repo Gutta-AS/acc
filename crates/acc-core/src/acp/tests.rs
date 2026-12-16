@@ -2485,14 +2485,154 @@ fn system_prompt_on_resume_and_not_without_one() {
 }
 
 #[test]
-fn system_prompt_fails_the_session_when_the_agent_cant_take_it() {
+fn system_prompt_rides_on_fork_and_antigravity_meta_counts() {
+    let mut cfg = AcpConfig::new("/tmp", Start::New);
+    cfg.system_prompt = Some("Be brief.".into());
+    let mut d = AcpDriver::new(Harness::Antigravity, cfg);
+    let init = one(&d.handshake());
+    // agy 1.5.25 advertises it only under `_meta.antigravity`.
+    let events = feed(
+        &mut d,
+        &[result(
+            init["id"].clone(),
+            init_result(json!({
+                "sessionCapabilities": { "fork": {} },
+                "_meta": { "antigravity": { "systemPrompt": { "append": true } } },
+            })),
+        )],
+    );
+    assert!(!events.iter().any(|e| matches!(e, Event::Notice { .. })));
+    let new = one(&d.poll_transmit());
+    assert_eq!(new["params"]["systemPrompt"]["content"][0]["text"], "Be brief.");
+    feed(
+        &mut d,
+        &[result(new["id"].clone(), antigravity_session("s1", "default"))],
+    );
+    let _ = d.poll_transmit();
+    let fork = one(&d.command(Command::Fork).expect("fork"));
+    assert_eq!(fork["method"], "session/fork");
+    assert_eq!(fork["params"]["sessionId"], "s1");
+    assert_eq!(fork["params"]["systemPrompt"]["mode"], "append");
+    // The prompt itself carries nothing extra.
+    let prompt = one(&d.command(Command::prompt("hi")).expect("prompt"));
+    assert_eq!(prompt["params"]["prompt"][0]["text"], "hi");
+}
+
+#[test]
+fn system_prompt_goes_in_the_first_prompt_when_the_agent_cant_take_it() {
     let mut cfg = AcpConfig::new("/tmp", Start::New);
     cfg.system_prompt = Some("Be brief.".into());
     let mut d = AcpDriver::new(Harness::Opencode, cfg);
     let init = one(&d.handshake());
-    let events = feed(&mut d, &[result(init["id"].clone(), init_result(json!({})))]);
-    assert!(states(&events).contains(&RunState::Error));
-    assert!(d.poll_transmit().is_empty());
+    let events = feed(
+        &mut d,
+        &[result(
+            init["id"].clone(),
+            init_result(json!({ "sessionCapabilities": { "fork": {} } })),
+        )],
+    );
+    assert!(!states(&events).contains(&RunState::Error));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Notice { message } if message.contains("system prompt")))
+    );
+    let new = one(&d.poll_transmit());
+    assert_eq!(new["method"], "session/new");
+    assert!(new["params"].get("systemPrompt").is_none());
+    // A prompt sent before the session opens is the first one, too.
+    assert!(d.command(Command::prompt("hi")).expect("queued").is_empty());
+    feed(
+        &mut d,
+        &[result(new["id"].clone(), opencode_session("s1", "mock/mock-1"))],
+    );
+    let first = sent(&d.poll_transmit())
+        .into_iter()
+        .find(|m| m["method"] == "session/prompt")
+        .expect("first prompt");
+    let injected = "<system-prompt>\nBe brief.\n</system-prompt>\n\nhi";
+    assert_eq!(first["params"]["prompt"][0]["text"], injected);
+    // The user sees what they wrote, even if the agent repeats it.
+    let mut events = d.take_events();
+    events.extend(feed(
+        &mut d,
+        &[
+            update("s1", text_chunk("user_message_chunk", injected)),
+            result(first["id"].clone(), json!({ "stopReason": "end_turn" })),
+        ],
+    ));
+    assert_eq!(prompts(&events), [("prompt-1".to_owned(), "hi".to_owned())]);
+    // Only the first prompt carries it; a fork keeps its history, so it doesn't either.
+    let second = one(&d.command(Command::prompt("more")).expect("prompt"));
+    assert_eq!(second["params"]["prompt"][0]["text"], "more");
+    feed(
+        &mut d,
+        &[result(second["id"].clone(), json!({ "stopReason": "end_turn" }))],
+    );
+    let fork = one(&d.command(Command::Fork).expect("fork"));
+    assert!(fork["params"].get("systemPrompt").is_none());
+    feed(
+        &mut d,
+        &[result(fork["id"].clone(), opencode_session("s2", "mock/mock-1"))],
+    );
+    let _ = d.poll_transmit();
+    let in_fork = one(&d.command(Command::prompt("forked")).expect("prompt"));
+    assert_eq!(in_fork["params"]["prompt"][0]["text"], "forked");
+    feed(
+        &mut d,
+        &[result(in_fork["id"].clone(), json!({ "stopReason": "end_turn" }))],
+    );
+    // /new opens a fresh session, whose first prompt carries it again.
+    let new = one(&d.command(Command::New).expect("new"));
+    feed(
+        &mut d,
+        &[result(new["id"].clone(), opencode_session("s3", "mock/mock-1"))],
+    );
+    let _ = d.poll_transmit();
+    let again = one(&d.command(Command::prompt("x")).expect("prompt"));
+    assert_eq!(
+        again["params"]["prompt"][0]["text"],
+        "<system-prompt>\nBe brief.\n</system-prompt>\n\nx"
+    );
+}
+
+#[test]
+fn a_replayed_first_prompt_hides_the_injected_system_prompt() {
+    let mut cfg = AcpConfig::new(
+        "/tmp",
+        Start::Resume {
+            session_id: "s9".into(),
+        },
+    );
+    cfg.system_prompt = Some("Be brief.".into());
+    let mut d = AcpDriver::new(Harness::Cursor, cfg);
+    let init = one(&d.handshake());
+    feed(
+        &mut d,
+        &[result(
+            init["id"].clone(),
+            init_result(json!({ "loadSession": true })),
+        )],
+    );
+    let load = one(&d.poll_transmit());
+    assert!(load["params"].get("systemPrompt").is_none());
+    let events = feed(
+        &mut d,
+        &[
+            update(
+                "s9",
+                text_chunk(
+                    "user_message_chunk",
+                    "<system-prompt>\nBe brief.\n</system-prompt>\n\nhi",
+                ),
+            ),
+            result(load["id"].clone(), json!({})),
+        ],
+    );
+    assert_eq!(prompts(&events), [("item-1".to_owned(), "hi".to_owned())]);
+    // A loaded session had its first prompt already.
+    let prompt = one(&d.command(Command::prompt("next")).expect("prompt"));
+    assert_eq!(prompt["params"]["prompt"][0]["text"], "next");
 }
 
 /// The `native` of item `id`'s start.
