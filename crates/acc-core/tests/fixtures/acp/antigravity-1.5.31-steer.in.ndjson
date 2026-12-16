@@ -1,0 +1,4 @@
+{"id":"acc-0","jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"elicitation":{"form":{}},"fs":{"readTextFile":false,"writeTextFile":false},"session":{"compaction":{},"configOptions":{"boolean":{}}},"subagents":{},"terminal":false},"clientInfo":{"name":"acc","title":"Agent Control Core","version":"0.8.0"},"protocolVersion":1}}
+{"id":"acc-1","jsonrpc":"2.0","method":"session/new","params":{"cwd":"/home/v/proj","mcpServers":[]}}
+{"id":"acc-2","jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"Write the numbers from 1 to 200 as English words, one per line, in plain text. Do not use any tools.","type":"text"}],"sessionId":"9db9eb5a-92ad-4f62-a2a7-dbfdeebd558d"}}
+{"id":"acc-3","jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"Change of plan: stop where you are and reply with only the word STEERED.","type":"text"}],"sessionId":"9db9eb5a-92ad-4f62-a2a7-dbfdeebd558d"}}
