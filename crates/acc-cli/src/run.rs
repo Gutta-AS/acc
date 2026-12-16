@@ -21,6 +21,7 @@ use acc_core::driver::{Driver, DriverError};
 use acc_core::event::{ApprovedBy, ItemKind, PlanStatus};
 use acc_core::harness::LaunchSpec;
 use acc_core::item::ItemDetail;
+use acc_core::progress::Progress;
 use acc_core::sandbox::{Preset, Sandbox};
 use acc_core::session::{LaunchRequest, SessionSpec, driver_for};
 use acc_core::state::RunState;
@@ -81,6 +82,7 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
             "--identity" => ssh.identity = Some(value()?),
             "--insecure" => ssh.insecure = true,
             "--attach" => attach = Some(value()?),
+            "--ask-for-plan" => req.ask_for_plan = true,
             "--account" => req.account = Some(value()?),
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag:?}")),
             dir => dir.clone_into(&mut cwd),
@@ -629,6 +631,8 @@ struct Printer {
     /// Streaming text is on an unfinished line.
     mid_line: bool,
     last_request: Option<String>,
+    /// Plans and activity, for the progress shown beside the state.
+    progress: Progress,
 }
 
 impl Printer {
@@ -639,6 +643,7 @@ impl Printer {
             kinds: HashMap::new(),
             mid_line: false,
             last_request: None,
+            progress: Progress::new(),
         }
     }
 
@@ -654,6 +659,7 @@ impl Printer {
         if let Event::PermissionRequested { request_id, .. } = event {
             self.last_request = Some(request_id.clone());
         }
+        self.progress.apply(event, now_ms(), false);
         if self.json {
             println!("{}", serde_json::to_string(event).unwrap_or_default());
             return;
@@ -686,7 +692,13 @@ impl Printer {
                     RunState::Exited => "exited".to_owned(),
                 };
                 let msg = s.message.as_deref().map(|m| format!(": {m}")).unwrap_or_default();
-                self.line(&format!("[state {state}{msg}]"));
+                let at = match status_line(&self.progress) {
+                    Some(p) if matches!(s.state, RunState::Working { .. } | RunState::Blocked { .. }) => {
+                        format!(" · {p}")
+                    }
+                    _ => String::new(),
+                };
+                self.line(&format!("[state {state}{msg}{at}]"));
             }
             Event::ItemStarted { id, kind, detail, .. } => {
                 self.kinds.insert(id.clone(), *kind);
@@ -797,10 +809,18 @@ impl Printer {
                 }
             }
             Event::Plan(plan) => {
-                match &plan.id {
-                    Some(id) => self.line(&format!("☰ plan {id}")),
-                    None => self.line("☰ plan"),
-                }
+                let head = match &plan.parent {
+                    Some(parent) => format!("☰ plan of subagent {parent}"),
+                    None => match status_line(&self.progress) {
+                        Some(p) if self.progress.plan.is_some() => format!("☰ plan {p}"),
+                        _ => "☰ plan".to_owned(),
+                    },
+                };
+                let head = match (&plan.id, &plan.parent) {
+                    (Some(id), None) => format!("{head} {id}"),
+                    _ => head,
+                };
+                self.line(&head);
                 for l in plan.markdown.iter().flat_map(|m| m.lines()) {
                     self.line(&format!("  {l}"));
                 }
@@ -813,6 +833,11 @@ impl Printer {
                     self.line(&format!("  [{mark}] {}", e.content));
                 }
             }
+            Event::Goal { goal: Some(g) } => {
+                let status = format!("{:?}", g.status).to_lowercase();
+                self.line(&format!("◎ goal ({status}): {}", g.objective));
+            }
+            Event::Goal { goal: None } => self.line("◎ goal cleared"),
             Event::PlanRemoved { id } => self.line(&format!("☰ plan {id} removed")),
             Event::Exited { code } => self.line(&format!(
                 "● exited ({})",
@@ -838,6 +863,22 @@ impl Printer {
             | Event::Unrecognized { .. }
             | Event::Native { .. } => {}
         }
+    }
+}
+
+/// Where the agent is, in a few words: `3/7 · Running tests` with a plan,
+/// else what it is doing right now.
+fn status_line(p: &Progress) -> Option<String> {
+    match (p.counts(), p.current_step()) {
+        (Some(c), Some(step)) => {
+            let text = match (&step.active, step.status) {
+                (Some(active), PlanStatus::InProgress) => active,
+                _ => &step.content,
+            };
+            Some(format!("{}/{} · {}", c.completed, c.total, truncate(text)))
+        }
+        (Some(c), None) => Some(format!("{}/{}", c.completed, c.total)),
+        (None, _) => p.activity.current.as_ref().map(|c| truncate(&c.label)),
     }
 }
 

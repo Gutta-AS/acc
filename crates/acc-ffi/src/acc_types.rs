@@ -12,13 +12,14 @@ use acc_core::command::{
 };
 use acc_core::detached::{FeedEntry, FeedPath, Listing, Status};
 use acc_core::event::{
-    Approval, ApprovedBy, AuthMethod, Event, ItemKind, Panel, PanelAction, PanelRow, PanelSection,
-    PermissionOption, PermissionOptionKind, Plan, PlanPriority, PlanStatus, Quota, QuotaWindow, TerminalAuth,
-    Usage,
+    Approval, ApprovedBy, AuthMethod, Event, Goal, GoalStatus, ItemKind, Panel, PanelAction, PanelRow,
+    PanelSection, PermissionOption, PermissionOptionKind, Plan, PlanEntry, PlanPriority, PlanStatus, Quota,
+    QuotaWindow, TerminalAuth, Usage,
 };
 use acc_core::harness::{Availability, Compat, Launcher};
 use acc_core::item::{DiffLine, FileChangeKind, FileDiff, Hunk, ItemDetail, LineTag, ToolKind};
 use acc_core::policy::{Decision, Rule};
+use acc_core::progress::{Activity, CurrentItem, PlanCounts, Progress};
 use acc_core::sandbox::{Applied, Preset, Rules, Sandbox, Support};
 use acc_core::session::{LaunchRequest, Outbound, Permission, SessionSpec, Update};
 use acc_core::state::{BlockKind, RunState, SessionState, StateSource};
@@ -61,6 +62,7 @@ mirror_enum!(
 mirror_enum!(AccOptionId <=> OptionId { Model, Effort, Mode, Permission });
 mirror_enum!(AccPlanStatus <=> PlanStatus { Pending, InProgress, Completed });
 mirror_enum!(AccPlanPriority <=> PlanPriority { High, Medium, Low });
+mirror_enum!(AccGoalStatus <=> GoalStatus { Active, Paused, Blocked, UsageLimited, BudgetLimited, Complete });
 mirror_enum!(AccApply <=> Apply { Live, NextTurn, Restart });
 mirror_enum!(AccCommandSource <=> CommandSource { Builtin, Custom, Skill, Mcp, Plugin, Acc });
 mirror_enum!(AccFileChangeKind <=> FileChangeKind { Add, Delete, Update, Rename });
@@ -423,13 +425,18 @@ pub enum AccEvent {
     Panel {
         panel: AccPanel,
     },
-    /// The agent's to-do list; replaces the previous one with the same id.
+    /// The agent's to-do list; replaces the previous one with the same
+    /// `id` and `parent` (the main conversation's, or a subagent's).
     Plan {
         plan: AccPlan,
     },
     /// The plan with this id was cancelled; only sent for a known plan.
     PlanRemoved {
         id: String,
+    },
+    /// The goal the agent works toward across turns; `None` clears it.
+    Goal {
+        goal: Option<AccGoal>,
     },
     /// The turn's aggregated unified diff so far; replaces the previous one.
     TurnDiff {
@@ -535,6 +542,9 @@ impl From<Event> for AccEvent {
             Event::Notice { message } => Self::Notice { message },
             Event::Panel(panel) => Self::Panel { panel: panel.into() },
             Event::Plan(plan) => Self::Plan { plan: plan.into() },
+            Event::Goal { goal } => Self::Goal {
+                goal: goal.map(Into::into),
+            },
             Event::PlanRemoved { id } => Self::PlanRemoved { id },
             Event::TurnDiff { turn_id, diff } => Self::TurnDiff { turn_id, diff },
             Event::TurnCompleted => Self::TurnCompleted,
@@ -962,6 +972,9 @@ pub struct AccPlan {
     pub path: Option<String>,
     /// Why the plan is what it is, when the harness says (Codex).
     pub explanation: Option<String>,
+    /// The `Subagent` item this plan belongs to; `None` for the main
+    /// conversation's.
+    pub parent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -969,24 +982,153 @@ pub struct AccPlanEntry {
     pub content: String,
     pub status: AccPlanStatus,
     pub priority: Option<AccPlanPriority>,
+    /// The harness's id for the entry, where it has one (Claude's tasks).
+    pub id: Option<String>,
+    /// How the entry reads while in progress ("Running tests").
+    pub active: Option<String>,
+}
+
+impl From<PlanEntry> for AccPlanEntry {
+    fn from(e: PlanEntry) -> Self {
+        Self {
+            content: e.content,
+            status: e.status.into(),
+            priority: e.priority.map(Into::into),
+            id: e.id,
+            active: e.active,
+        }
+    }
 }
 
 impl From<Plan> for AccPlan {
     fn from(p: Plan) -> Self {
         Self {
             id: p.id,
-            entries: p
-                .entries
-                .into_iter()
-                .map(|e| AccPlanEntry {
-                    content: e.content,
-                    status: e.status.into(),
-                    priority: e.priority.map(Into::into),
-                })
-                .collect(),
+            entries: p.entries.into_iter().map(Into::into).collect(),
             markdown: p.markdown,
             path: p.path,
             explanation: p.explanation,
+            parent: p.parent,
+        }
+    }
+}
+
+/// A goal the agent pursues across turns (Codex's thread goal).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AccGoal {
+    pub objective: String,
+    pub status: AccGoalStatus,
+    pub tokens_used: Option<u64>,
+    pub token_budget: Option<u64>,
+    pub time_used_s: Option<u64>,
+}
+
+impl From<Goal> for AccGoal {
+    fn from(g: Goal) -> Self {
+        Self {
+            objective: g.objective,
+            status: g.status.into(),
+            tokens_used: g.tokens_used,
+            token_budget: g.token_budget,
+            time_used_s: g.time_used_s,
+        }
+    }
+}
+
+/// A plan's entries by status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct AccPlanCounts {
+    pub completed: u32,
+    pub in_progress: u32,
+    pub total: u32,
+}
+
+impl From<PlanCounts> for AccPlanCounts {
+    fn from(c: PlanCounts) -> Self {
+        Self {
+            completed: c.completed,
+            in_progress: c.in_progress,
+            total: c.total,
+        }
+    }
+}
+
+/// The newest running item of the main conversation, in a line.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AccCurrentItem {
+    pub id: String,
+    pub kind: AccItemKind,
+    pub label: String,
+}
+
+impl From<CurrentItem> for AccCurrentItem {
+    fn from(c: CurrentItem) -> Self {
+        Self {
+            id: c.id,
+            kind: c.kind.into(),
+            label: c.label,
+        }
+    }
+}
+
+/// What the session is doing, on every harness.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AccActivity {
+    pub turns: u32,
+    /// Tool calls, commands, file changes and subagent runs that finished.
+    pub items_completed: u32,
+    pub items_failed: u32,
+    pub current: Option<AccCurrentItem>,
+    /// When the running turn began (ms since the Unix epoch); `None` between turns.
+    pub turn_started_ms: Option<u64>,
+    /// When the session last did anything (ms since the Unix epoch).
+    pub last_activity_ms: Option<u64>,
+}
+
+impl From<Activity> for AccActivity {
+    fn from(a: Activity) -> Self {
+        Self {
+            turns: a.turns,
+            items_completed: a.items_completed,
+            items_failed: a.items_failed,
+            current: a.current.map(Into::into),
+            turn_started_ms: a.turn_started_ms,
+            last_activity_ms: a.last_activity_ms,
+        }
+    }
+}
+
+/// Where the agent is in its work: plans, goal and activity.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AccProgress {
+    pub goal: Option<AccGoal>,
+    /// The main conversation's to-do list.
+    pub plan: Option<AccPlan>,
+    /// Each running subagent's to-do list, by its `Subagent` item id.
+    pub subagent_plans: HashMap<String, AccPlan>,
+    pub activity: AccActivity,
+    /// The main plan's entries by status.
+    pub counts: Option<AccPlanCounts>,
+    /// How much of the main plan is done, 0–100.
+    pub percent: Option<u8>,
+    /// The main plan's entry in progress, else the first pending one.
+    pub current_step: Option<AccPlanEntry>,
+}
+
+impl From<&Progress> for AccProgress {
+    fn from(p: &Progress) -> Self {
+        Self {
+            goal: p.goal.clone().map(Into::into),
+            plan: p.plan.clone().map(Into::into),
+            subagent_plans: p
+                .subagent_plans
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone().into()))
+                .collect(),
+            activity: p.activity.clone().into(),
+            counts: p.counts().map(Into::into),
+            percent: p.percent(),
+            current_step: p.current_step().cloned().map(Into::into),
         }
     }
 }
@@ -1376,6 +1518,11 @@ pub struct AccLaunchRequest {
     /// pi, Codex, and ACP agents that advertise it).
     #[uniffi(default = None)]
     pub system_prompt: Option<String>,
+    /// Ask the agent to keep a to-do list (one sentence after the system
+    /// prompt; Claude also gets its task tools allowed). Skipped with a
+    /// notice on an ACP agent that can't take a system prompt, and on pi.
+    #[uniffi(default = false)]
+    pub ask_for_plan: bool,
     /// MCP servers for this session only, next to the harness's own (Claude,
     /// Codex, ACP agents; pi can't take them).
     #[uniffi(default = [])]
@@ -1503,6 +1650,7 @@ impl From<AccLaunchRequest> for LaunchRequest {
             require_sandbox: r.require_sandbox,
             deny_instead_of_prompting: r.deny_instead_of_prompting,
             system_prompt: r.system_prompt,
+            ask_for_plan: r.ask_for_plan,
             mcp_servers: r.mcp_servers.into_iter().map(Into::into).collect(),
             spend_cap: r.spend_cap.map(Into::into),
             checkpoints: r.checkpoints,
@@ -1534,6 +1682,7 @@ impl From<LaunchRequest> for AccLaunchRequest {
             require_sandbox: r.require_sandbox,
             deny_instead_of_prompting: r.deny_instead_of_prompting,
             system_prompt: r.system_prompt,
+            ask_for_plan: r.ask_for_plan,
             mcp_servers: r.mcp_servers.into_iter().map(Into::into).collect(),
             spend_cap: r.spend_cap.map(Into::into),
             checkpoints: r.checkpoints,
@@ -1570,6 +1719,9 @@ pub struct AccSessionSpec {
     /// See `AccLaunchRequest::checkpoints`.
     #[uniffi(default = false)]
     pub checkpoints: bool,
+    /// See `AccLaunchRequest::ask_for_plan`.
+    #[uniffi(default = false)]
+    pub ask_for_plan: bool,
     /// See `AccLaunchRequest::system_prompt`.
     #[uniffi(default = None)]
     pub system_prompt: Option<String>,
@@ -1598,6 +1750,7 @@ impl From<&SessionSpec> for AccSessionSpec {
             sandbox: s.sandbox.clone().map(Into::into),
             deny_instead_of_prompting: s.deny_instead_of_prompting,
             checkpoints: s.checkpoints,
+            ask_for_plan: s.ask_for_plan,
             system_prompt: s.system_prompt.clone(),
             account: s.account.clone(),
             json: s.to_json(),

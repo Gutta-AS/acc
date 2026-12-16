@@ -129,6 +129,11 @@ pub struct AcpConfig {
     /// of the text of a new session's first prompt instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    /// Ask the agent to keep a to-do list ([`crate::progress::ASK_FOR_PLAN`]),
+    /// appended to the system prompt. An agent that can't take one is
+    /// launched without it and a Notice says so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask_for_plan: bool,
     /// MCP servers for this session only, sent as `mcpServers` whenever a
     /// session opens (new, load, resume, fork). HTTP ones need the agent to
     /// advertise `mcpCapabilities.http`; without it the session fails to
@@ -151,6 +156,7 @@ impl AcpConfig {
             model: None,
             permission: None,
             system_prompt: None,
+            ask_for_plan: false,
             mcp_servers: Vec::new(),
             agent: None,
         }
@@ -636,12 +642,12 @@ impl AcpDriver {
         if let Some(id) = session_id {
             p["sessionId"] = json!(id);
         }
-        if let Some(text) = self
-            .cfg
-            .system_prompt
-            .as_ref()
-            .filter(|_| self.injected_prompt == Injection::No)
-        {
+        let text = crate::progress::with_ask_for_plan(
+            self.cfg.system_prompt.as_deref(),
+            self.cfg.ask_for_plan && self.system_prompt,
+        )
+        .filter(|_| self.injected_prompt == Injection::No);
+        if let Some(text) = &text {
             p["systemPrompt"] = json!({
                 "mode": "append",
                 "content": [{ "type": "text", "text": text }],
@@ -1112,6 +1118,12 @@ impl AcpDriver {
         if let Err(e) = self.check_http_mcp() {
             self.fail(&e.to_string(), out);
             return;
+        }
+        if self.cfg.ask_for_plan && self.cfg.start != Start::Attach && !self.system_prompt {
+            out.push(Event::Notice {
+                message: "The agent can't take a system prompt, so it isn't asked to keep a to-do list"
+                    .into(),
+            });
         }
         self.phase = Phase::Opening;
         let bytes = self.open_session();
@@ -1985,7 +1997,11 @@ impl AcpDriver {
                 self.note_session_refs(id, update);
                 self.finish_tool_if_done(id, update, out);
             }
-            // Usage, plans and the rest of a child session are its own.
+            // The child's to-do list, as its Subagent item's plan.
+            "plan" => out.push(Event::Plan(
+                Plan::from_list(update.get("entries"), "content").with_parent(Some(parent)),
+            )),
+            // Usage and the rest of a child session are its own.
             _ => out.push(native(kind, update)),
         }
     }

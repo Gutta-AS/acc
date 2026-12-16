@@ -142,15 +142,21 @@ pub enum Event {
     /// with the actions it offers. Answers a palette entry; a newer panel
     /// with the same `id` replaces the old one.
     Panel(Panel),
-    /// The agent's to-do list for the main conversation (Codex's turn plan,
-    /// ACP's plan, Claude's `TodoWrite`). A newer plan with the same `id`
-    /// replaces the old one whole, even when it switches between entries
-    /// and Markdown; plans with other ids stay.
+    /// The agent's to-do list (Codex's turn plan, ACP's plan, Claude's
+    /// `TodoWrite` and task tools), for the main conversation or, with
+    /// [`Plan::parent`], a subagent's. A newer plan with the same `parent`
+    /// and `id` replaces the old one whole, even when it switches between
+    /// entries and Markdown; plans with other ids stay.
     Plan(Plan),
     /// The plan with this `id` was cancelled or abandoned (ACP's
     /// `plan_removed`). Only sent for a plan reported before.
     PlanRemoved {
         id: String,
+    },
+    /// The goal the agent works toward across turns (Codex's thread goal).
+    /// `None` clears it.
+    Goal {
+        goal: Option<Goal>,
     },
     /// The turn's aggregated unified diff so far, for clients that show one
     /// per turn rather than per file-change item. A newer one replaces it.
@@ -357,6 +363,10 @@ pub struct Plan {
     /// Why the plan is what it is, when the harness says (Codex).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explanation: Option<String>,
+    /// The subagent run (its [`ItemKind::Subagent`] item) this plan
+    /// belongs to; `None` for the main conversation's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ItemId>,
 }
 
 impl Plan {
@@ -374,6 +384,8 @@ impl Plan {
                     content: str_at(e, text)?,
                     status: PlanStatus::parse(str_at(e, "status").as_deref()),
                     priority: PlanPriority::parse(str_at(e, "priority").as_deref()),
+                    id: str_at(e, "id").filter(|s| !s.is_empty()),
+                    active: str_at(e, "activeForm").filter(|s| !s.is_empty()),
                 })
             })
             .collect();
@@ -382,15 +394,39 @@ impl Plan {
             ..Self::default()
         }
     }
+
+    /// The same plan, for the subagent run `parent` (or the main
+    /// conversation with `None`).
+    pub fn with_parent(mut self, parent: Option<ItemId>) -> Self {
+        self.parent = parent;
+        self
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanEntry {
     pub content: String,
     pub status: PlanStatus,
     /// Only ACP agents rank their entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<PlanPriority>,
+    /// The harness's id for the entry, where it has one (Claude's tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// What the entry reads as while it is in progress ("Running tests"),
+    /// where the harness says (Claude's `activeForm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+}
+
+impl PlanEntry {
+    pub fn new(content: impl Into<String>, status: PlanStatus) -> Self {
+        Self {
+            content: content.into(),
+            status,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -405,7 +441,7 @@ pub enum PlanStatus {
 impl PlanStatus {
     /// A harness's status string: ACP's and Claude's `in_progress`, Codex's
     /// `inProgress`. Anything unknown counts as pending.
-    fn parse(s: Option<&str>) -> Self {
+    pub(crate) fn parse(s: Option<&str>) -> Self {
         match s {
             Some("in_progress" | "inProgress") => Self::InProgress,
             Some("completed") => Self::Completed,
@@ -429,6 +465,51 @@ impl PlanPriority {
             "medium" => Some(Self::Medium),
             "low" => Some(Self::Low),
             _ => None,
+        }
+    }
+}
+
+/// A goal the agent pursues across turns until it is met or stopped.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Goal {
+    pub objective: String,
+    pub status: GoalStatus,
+    /// Tokens spent on the goal so far, where the harness counts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_used: Option<u64>,
+    /// The token budget the goal stops at, if one was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget: Option<u64>,
+    /// Seconds spent on the goal so far, where the harness counts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_used_s: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatus {
+    #[default]
+    Active,
+    Paused,
+    /// The agent can't go on without the user.
+    Blocked,
+    /// Stopped by the account's usage limit.
+    UsageLimited,
+    /// Stopped by the goal's own token budget.
+    BudgetLimited,
+    Complete,
+}
+
+impl GoalStatus {
+    /// Codex's status word (`usageLimited`, ...); unknown words count as active.
+    pub(crate) fn parse(s: Option<&str>) -> Self {
+        match s {
+            Some("paused") => Self::Paused,
+            Some("blocked") => Self::Blocked,
+            Some("usageLimited" | "usage_limited") => Self::UsageLimited,
+            Some("budgetLimited" | "budget_limited") => Self::BudgetLimited,
+            Some("complete" | "completed") => Self::Complete,
+            _ => Self::Active,
         }
     }
 }

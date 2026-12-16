@@ -8,6 +8,7 @@ use crate::item::ItemDetail;
 
 const HI: &str = include_str!("../../tests/fixtures/claude/hi-and-controls.ndjson");
 const PERMISSION: &str = include_str!("../../tests/fixtures/claude/permission-deny.ndjson");
+const TASKS: &str = include_str!("../../tests/fixtures/claude/tasks-2.1.332.ndjson");
 
 /// Feeds a recording in uneven chunks, as an SSH channel would deliver it.
 fn replay(d: &mut ClaudeDriver, recording: &str) -> Vec<Event> {
@@ -714,7 +715,7 @@ fn unstreamed_blocks_of_one_message_stay_apart() {
 }
 
 #[test]
-fn todo_write_is_the_plan_but_a_subagents_is_not() {
+fn todo_write_is_the_plan_and_a_subagents_is_its_own() {
     let todo = |parent: Value| {
         json!({"type": "assistant", "parent_tool_use_id": parent, "message": {"id": "m1", "content": [
             {"type": "tool_use", "id": "toolu_1", "name": "TodoWrite", "input": {"todos": [
@@ -749,9 +750,19 @@ fn todo_write_is_the_plan_but_a_subagents_is_not() {
             .any(|e| matches!(e, Event::ItemStarted { id, .. } if id == "toolu_1"))
     );
 
+    assert_eq!(plan.parent, None);
+    assert_eq!(plan.entries[1].active.as_deref(), Some("Fixing it"));
+
     let mut d = ClaudeDriver::default();
     let events = d.on_output(&wire::line(&todo(json!("toolu_agent"))));
-    assert!(!events.iter().any(|e| matches!(e, Event::Plan(_))));
+    let plan = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Plan(p) => Some(p),
+            _ => None,
+        })
+        .expect("subagent plan");
+    assert_eq!(plan.parent.as_deref(), Some("toolu_agent"));
 }
 
 #[test]
@@ -1651,4 +1662,40 @@ fn fork_subagents_are_subagents() {
     assert_eq!(child.as_deref(), Some("afork1"));
     assert_eq!(output.as_deref(), Some("Second approach works."));
     assert_eq!(t.children("toolu_fork").count(), 1);
+}
+
+#[test]
+fn task_tools_build_the_plan() {
+    let mut d = ClaudeDriver::default();
+    let events = d.on_output(TASKS.as_bytes());
+    let plans: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Plan(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    // Three creates and six status changes, each sent as the whole list.
+    assert_eq!(plans.len(), 9);
+    let first = plans[0];
+    assert_eq!(first.entries.len(), 1);
+    assert_eq!(first.entries[0].id.as_deref(), Some("1"));
+    assert_eq!(first.entries[0].active.as_deref(), Some("Working out 6*7"));
+    let mid = plans[3];
+    assert_eq!(mid.entries[0].status, PlanStatus::InProgress);
+    let last = plans.last().unwrap();
+    let got: Vec<_> = last
+        .entries
+        .iter()
+        .map(|e| (e.content.as_str(), e.status))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Work out 6*7", PlanStatus::Completed),
+            ("Work out 12*12", PlanStatus::Completed),
+            ("Report both results", PlanStatus::Completed)
+        ]
+    );
+    assert!(plans.iter().all(|p| p.parent.is_none()));
 }

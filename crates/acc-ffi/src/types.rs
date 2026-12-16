@@ -493,6 +493,11 @@ pub enum Event {
     Plan {
         plan_json: String,
     },
+    /// The goal the agent works toward across turns, as
+    /// `acc_core::event::Goal` JSON; `None` clears it.
+    Goal {
+        goal_json: Option<String>,
+    },
     /// The plan with this id was cancelled; only sent for a known plan.
     PlanRemoved {
         id: String,
@@ -609,6 +614,9 @@ impl From<core_ev::Event> for Event {
             },
             E::Plan(plan) => Self::Plan {
                 plan_json: serde_json::to_string(&plan).unwrap_or_default(),
+            },
+            E::Goal { goal } => Self::Goal {
+                goal_json: goal.and_then(|g| serde_json::to_string(&g).ok()),
             },
             E::PlanRemoved { id } => Self::PlanRemoved { id },
             E::TurnDiff { turn_id, diff } => Self::TurnDiff { turn_id, diff },

@@ -56,6 +56,11 @@ assert.ok(session.options().some((o) => o.id === "permission"));
 const state = session.state();
 assert.equal(state.source, "native");
 assert.ok(state.observed_at_ms > 1000);
+// Activity without a plan: the denied Bash call failed.
+const progress = session.progress();
+assert.ok(progress.activity.turns >= 1 && progress.activity.items_failed >= 1, JSON.stringify(progress));
+assert.equal(progress.plan, null);
+assert.equal(progress.percent, null);
 
 assert.throws(() => session.send({ type: "answer_permission", request_id: "nope", option_id: "x" }), /unknown permission request/);
 assert.throws(() => session.send({ type: "bogus" }), /invalid command/);
@@ -109,6 +114,7 @@ assert.equal(kindOf(() => acc.AccSession.attach("{}", "x")), "InvalidSession");
 
 const restored = acc.AccSession.restore(desk.snapshot(), desk.spec());
 assert.deepEqual(restored.items(), desk.items());
+assert.deepEqual(restored.progress(), desk.progress());
 
 const fan = new acc.AccFanIn([{ key: "k", path: { type: "session_log", value: "abc" }, offset: 4 }]);
 const [line] = fan.feed(new TextEncoder().encode("k\t{}\n"));

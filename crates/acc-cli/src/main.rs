@@ -24,6 +24,8 @@ usage:
   acc run <harness> [cwd] [--resume ID] [--model M] [--program PATH] [--json]
                                         drive a harness headlessly (claude, codex, pi, cursor,
                                         copilot, opencode, agy); type prompts or :help on stdin
+      [--ask-for-plan]                  ask the agent to keep a to-do list; its progress
+                                        (3/7 · step) shows beside the state
       [--permission P] [--agent NAME] [--system-prompt TEXT] [--deny-instead-of-prompting]
                                         permission mode or profile, agent persona (Copilot),   
                                         text appended to the system prompt, deny tool calls that

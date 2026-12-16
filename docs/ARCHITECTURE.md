@@ -211,13 +211,38 @@ event: a Codex `userMessage` loses its images' base64 data URLs (`url`, `image_u
 `images` refs stand for. Anything else that reads a harness's items (a transcript file, say) uses
 the same feed.
 
-Beside items, the main conversation's to-do list arrives whole as `Event::Plan` (Codex's
-`turn/plan/updated`, ACP's `plan` update, Claude's `TodoWrite` call, which stays a tool item too),
-and Codex's aggregated diff of the turn as `Event::TurnDiff`; each replaces the one before. ACP
+Beside items, the agent's to-do list arrives whole as `Event::Plan` (Codex's
+`turn/plan/updated`, ACP's `plan` update or `plan_update`, Claude's `TodoWrite` call or `TaskCreate`/`TaskUpdate`
+calls, which stay tool items too), Codex's thread goal as `Event::Goal` (`None` when cleared), and
+Codex's aggregated diff of the turn as `Event::TurnDiff`; each replaces the one before. ACP
 agents that take the `plan` client capability send plan operations instead: each `plan_update`
 (entries or Markdown) arrives as an `Event::Plan` with its `id` and replaces only the plan with
-that id, and `plan_removed` for a known id arrives as `Event::PlanRemoved`.
-Subagents' plans stay theirs. What has no common shape yet passes through as `Event::Native`.
+that id, and `plan_removed` for a known id arrives as `Event::PlanRemoved`. A
+subagent's plan carries its Subagent item as `parent` (Codex child threads, ACP child sessions,
+`TodoWrite` inside an `Agent` call). Claude's task list is the session's, shared with its
+subagents, so it is the main plan; the driver keeps it and sends the whole list after each call
+whose result succeeded (the id comes back in `tool_use_result.task.id`). What has no common shape
+yet passes through as `Event::Native`.
+
+## Progress
+
+`progress::Progress` answers "where is the agent?" from the same events, on every harness. It
+keeps the main plan (latest wins; an empty list clears it), each running subagent's plan (dropped
+when the subagent finishes), the goal, and `Activity`: turns begun, actions (tool calls, commands,
+file changes, subagent runs) finished and failed, the newest running item of the main
+conversation as a one-line label, when the running turn began, and when the session last did
+anything, from which an embedder tells a stalled turn from a busy one. `counts()`, `percent()` and
+`current_step()` (the first entry in progress, else the first pending) read the main plan. Both
+`session::Session` and `live::Session` fold it after the transcript and hand it out as
+`progress()`; it is part of the snapshot (version 4). Replayed history is dated by each item's own
+times where the harness gives them, else the session's start, as usage is. `RunState::Working`'s
+`progress` stays the harness's own signal; no driver sets it. The bindings expose `progress()`
+with the derived counts, percent and current step (`AccProgress`, and `Progress::view` as JSON).
+
+Most sessions keep no to-do list unless asked: `claude -p` (2.1.332) offers no to-do tool at all
+unless `TaskCreate`/`TaskUpdate` are named in `--allowedTools`, and Codex writes a plan only for
+some tasks. `LaunchRequest::ask_for_plan` asks (see the system prompt below); the activity half
+works either way.
 
 ## Interactive commands
 
@@ -492,6 +517,14 @@ advertises `agentCapabilities._meta.antigravity.systemPrompt.append` instead). A
 `<system-prompt>…</system-prompt>`, with an `Event::Notice` saying so; the echoed and replayed user message shows
 only what the user wrote. A loaded, resumed or forked session already has it in its history. The text is kept
 in `spec.json` and carried over by revive, fork, restart and handoff.
+
+**Asking for a plan.** `LaunchRequest::ask_for_plan` appends one sentence
+(`progress::ASK_FOR_PLAN`) to the effective system prompt through the same channels, so the
+agent keeps a to-do list for `Progress` to show. Claude also gets
+`--allowedTools=TaskCreate,TaskUpdate,TaskList,TaskGet`, without which `-p` has no to-do tool. pi
+has no to-do tool and is not asked. An ACP agent that can't take a system prompt opens without the
+sentence and says so in an `Event::Notice`: the option never fails a launch by itself (a
+`system_prompt` still does). Kept in `spec.json` and carried over like the system prompt.
 
 **Session MCP servers.** `LaunchRequest::mcp_servers` adds MCP servers for one session, next to the
 ones the harness has configured (which `acc-loadout` manages). Each is stdio (`command`, `args`, `env`) or

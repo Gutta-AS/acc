@@ -887,11 +887,13 @@ fn split_reads_give_the_same_events() {
                 content: "Read the code".into(),
                 status: PlanStatus::InProgress,
                 priority: Some(PlanPriority::High),
+                ..PlanEntry::default()
             },
             PlanEntry {
                 content: "Fix it".into(),
                 status: PlanStatus::Pending,
                 priority: Some(PlanPriority::Low),
+                ..PlanEntry::default()
             },
         ],
         ..Plan::default()
@@ -941,6 +943,7 @@ fn plan_operations_key_plans_by_id() {
                     content: "Read".into(),
                     status: PlanStatus::Completed,
                     priority: Some(PlanPriority::High),
+                    ..PlanEntry::new("", PlanStatus::Pending)
                 }],
                 ..Plan::default()
             }),
@@ -3022,6 +3025,38 @@ fn a_replayed_first_prompt_hides_the_injected_system_prompt() {
     assert_eq!(prompt["params"]["prompt"][0]["text"], "next");
 }
 
+#[test]
+fn ask_for_plan_rides_in_the_system_prompt_or_is_skipped_with_a_notice() {
+    use crate::progress::ASK_FOR_PLAN;
+    let mut cfg = AcpConfig::new("/tmp", Start::New);
+    cfg.ask_for_plan = true;
+    let mut d = AcpDriver::new(Harness::Opencode, cfg.clone());
+    let init = one(&d.handshake());
+    feed(
+        &mut d,
+        &[result(
+            init["id"].clone(),
+            init_result(json!({ "sessionCapabilities": { "systemPrompt": {} } })),
+        )],
+    );
+    let new = one(&d.poll_transmit());
+    assert_eq!(new["params"]["systemPrompt"]["content"][0]["text"], ASK_FOR_PLAN);
+
+    // Without the capability the session still opens, without the nudge.
+    let mut d = AcpDriver::new(Harness::Opencode, cfg);
+    let init = one(&d.handshake());
+    let events = feed(&mut d, &[result(init["id"].clone(), init_result(json!({})))]);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Notice { message } if message.contains("to-do list")))
+    );
+    assert!(!states(&events).contains(&RunState::Error));
+    let new = one(&d.poll_transmit());
+    assert_eq!(new["method"], "session/new");
+    assert!(new["params"].get("systemPrompt").is_none());
+}
+
 /// The `native` of item `id`'s start.
 fn started_native<'a>(events: &'a [Event], id: &str) -> &'a serde_json::Value {
     events
@@ -3311,6 +3346,41 @@ fn announced_child_runs_under_its_task_call() {
     assert_eq!(agent.as_deref(), Some("investigator"));
     assert_eq!(status.as_deref(), Some("idle"));
     assert_eq!(output.as_deref(), Some("The temp path is wrong."));
+}
+
+#[test]
+fn a_child_sessions_plan_belongs_to_its_subagent_item() {
+    let mut d = ready_copilot();
+    let ev = feed(
+        &mut d,
+        &[
+            update(
+                "s1",
+                json!({ "sessionUpdate": "tool_call", "toolCallId": "call_001", "title": "Task", "kind": "other",
+                    "status": "in_progress",
+                    "rawInput": { "subagent_type": "investigator", "description": "Investigate",
+                        "prompt": "Look." } }),
+            ),
+            subagent_update(
+                "s1",
+                json!({ "sessionId": "sess_child_1", "title": "Investigator" }),
+            ),
+            update(
+                "sess_child_1",
+                json!({ "sessionUpdate": "plan", "entries": [
+                    { "content": "Reproduce", "status": "in_progress", "priority": "high" } ] }),
+            ),
+        ],
+    );
+    let plan = ev
+        .iter()
+        .find_map(|e| match e {
+            Event::Plan(p) => Some(p),
+            _ => None,
+        })
+        .expect("plan");
+    assert_eq!(plan.parent.as_deref(), Some("call_001"));
+    assert_eq!(plan.entries[0].content, "Reproduce");
 }
 
 #[test]

@@ -33,6 +33,7 @@
 //! - [`acp`]: the Agent Client Protocol driver (Cursor, Copilot, opencode).
 //! - [`live`]: a driver picked by harness, with timestamps and merged state,
 //!   for embedders that own a live byte stream (what `acc-ssh` builds on).
+//! - [`progress`]: where an agent is in its work: plans, goal, activity.
 //! - [`question`]: multi-part questions and how to answer all of them.
 //! - [`policy`]: allow and deny rules answered for every harness.
 //! - [`handoff`]: priming another harness with a conversation so far.
@@ -87,6 +88,8 @@ pub mod ndjson;
 pub mod pi;
 #[cfg(feature = "drivers")]
 pub mod policy;
+#[cfg(feature = "drivers")]
+pub mod progress;
 #[cfg(feature = "drivers")]
 pub mod question;
 #[cfg(feature = "drivers")]
