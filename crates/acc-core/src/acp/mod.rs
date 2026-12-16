@@ -52,8 +52,8 @@ use crate::command::{
 };
 use crate::driver::{Driver, DriverError};
 use crate::event::{
-    AuthMethod, Cost, Event, ItemId, ItemKind, PermissionOption, PermissionOptionKind, Plan, TerminalAuth,
-    Usage,
+    Approval, ApprovedBy, AuthMethod, Cost, Event, ItemId, ItemKind, PermissionOption, PermissionOptionKind,
+    Plan, TerminalAuth, Usage,
 };
 use crate::harness::{Harness, LaunchSpec};
 use crate::image::{self, ImageRef};
@@ -329,6 +329,11 @@ pub struct AcpDriver {
     /// mode) is accepted by the session requests.
     #[serde(default)]
     system_prompt: bool,
+    /// `_meta.antigravity.autoReview` (agy 1.5.25): tool calls and
+    /// permission requests say whether its auto review approved or
+    /// escalated them.
+    #[serde(default)]
+    auto_review: bool,
     /// `mcpCapabilities.http`: `mcpServers` may include HTTP servers.
     #[serde(default)]
     http_mcp: bool,
@@ -510,6 +515,7 @@ impl AcpDriver {
             close_session: false,
             steering: Steering::None,
             system_prompt: false,
+            auto_review: false,
             http_mcp: false,
             injected_prompt: Injection::No,
             auth_methods: Vec::new(),
@@ -1147,6 +1153,10 @@ impl AcpDriver {
             .pointer("/mcpCapabilities/http")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        self.auto_review = caps
+            .pointer("/_meta/antigravity/autoReview")
+            .and_then(Value::as_bool)
+            == Some(true);
         self.auth_methods = r
             .get("authMethods")
             .and_then(Value::as_array)
@@ -1356,12 +1366,16 @@ impl AcpDriver {
             .and_then(Value::as_str)
             .map(|t| self.scoped_tool(sid, t));
         let tool_call_id = scoped.as_ref().map(|(id, _)| id.clone());
+        // agy puts its review on the request; the tool call may carry it too.
+        let approval = self.approval_of(params).or_else(|| self.approval_of(tool));
         if let Some((tid, child)) = scoped {
+            let before = self.reviewed(&tid);
             if self.open_tools.contains(&tid) {
                 self.upgrade_to_subagent(&tid, tool, child.map(|(c, _)| c), out);
             } else {
-                self.start_tool(tid, tool, child, out);
+                self.start_tool(tid.clone(), tool, child, out);
             }
+            self.note_approval(&tid, before, approval.clone(), out);
         }
         let options: Vec<PermissionOption> = params
             .get("options")
@@ -1418,6 +1432,7 @@ impl AcpDriver {
             item_id,
             detail,
             native,
+            approval,
         });
         self.set_state(
             RunState::Blocked {
@@ -1476,6 +1491,7 @@ impl AcpDriver {
             item_id,
             detail: None,
             native,
+            approval: None,
         });
         self.set_state(
             RunState::Blocked {
@@ -1937,6 +1953,7 @@ impl AcpDriver {
                 };
                 let id = id.as_str();
                 self.resolve_permissions_for(id, out);
+                let before = self.reviewed(id);
                 if self.open_tools.contains(id) {
                     self.upgrade_to_subagent(id, update, Some(child.clone()), out);
                     if !is_final(update) {
@@ -1945,6 +1962,7 @@ impl AcpDriver {
                 } else {
                     self.start_tool(id.to_owned(), update, Some((child, parent)), out);
                 }
+                self.note_approval(id, before, self.approval_of(update), out);
                 self.note_session_refs(id, update);
                 self.finish_tool_if_done(id, update, out);
             }
@@ -2198,12 +2216,14 @@ impl AcpDriver {
             return;
         }
         self.working(out);
+        let before = self.reviewed(id);
         if self.open_tools.contains(id) {
             self.upgrade_to_subagent(id, update, None, out);
             self.items.update(id.to_owned(), strip_tag(update), out);
         } else {
             self.start_tool(id.to_owned(), update, None, out);
         }
+        self.note_approval(id, before, self.approval_of(update), out);
         self.note_session_refs(id, update);
         self.finish_tool_if_done(id, update, out);
     }
@@ -2218,6 +2238,7 @@ impl AcpDriver {
             return;
         }
         self.working(out);
+        let before = self.reviewed(id);
         if !self.open_tools.contains(id) {
             self.start_tool(id.to_owned(), update, None, out);
         } else {
@@ -2226,8 +2247,42 @@ impl AcpDriver {
                 self.items.update(id.to_owned(), strip_tag(update), out);
             }
         }
+        self.note_approval(id, before, self.approval_of(update), out);
         self.note_session_refs(id, update);
         self.finish_tool_if_done(id, update, out);
+    }
+
+    /// Antigravity's auto review of a tool call or permission request, read
+    /// once `initialize` advertised it (or when attached, with no
+    /// `initialize` of ours to read it from).
+    fn approval_of(&self, v: &Value) -> Option<Approval> {
+        if self.auto_review || self.cfg.start == Start::Attach {
+            auto_review(v)
+        } else {
+            None
+        }
+    }
+
+    /// The approval tool item `id`'s frames carried so far.
+    fn reviewed(&self, id: &str) -> Option<Approval> {
+        self.approval_of(self.items.native(id)?)
+    }
+
+    /// Reports `approval` for tool item `id`, unless its frames said so
+    /// already (`before`): agy repeats it on the request.
+    fn note_approval(
+        &self,
+        id: &str,
+        before: Option<Approval>,
+        approval: Option<Approval>,
+        out: &mut Vec<Event>,
+    ) {
+        if let Some(approval) = approval.filter(|a| before.as_ref() != Some(a)) {
+            out.push(Event::ItemApproval {
+                id: id.to_owned(),
+                approval,
+            });
+        }
     }
 
     /// Progress on a tool call means its permission was answered, possibly
@@ -3117,6 +3172,30 @@ fn is_final(update: &Value) -> bool {
         update.get("status").and_then(Value::as_str),
         Some("completed" | "failed")
     )
+}
+
+/// `_meta.antigravity.autoReview` (agy 1.5.25, `auto` and `accept-edits`
+/// modes), on `tool_call` and `tool_call_update` notifications and on
+/// `session/request_permission`, such as
+/// `{"decision": "escalated", "mode": "accept-edits", "trigger": {"type": "default_fallback"}}`.
+/// An escalated call waits on the user; an approving verdict was the
+/// agent's own (not yet seen: the recorded `auto` sessions carried none on
+/// the calls agy let through). A decision ACC doesn't know is left out.
+fn auto_review(v: &Value) -> Option<Approval> {
+    let review = v.pointer("/_meta/antigravity/autoReview")?;
+    let approved_by = match review.get("decision").and_then(Value::as_str)? {
+        "escalated" | "escalate" | "ask" => ApprovedBy::User,
+        "approved" | "approve" | "auto_approved" | "allowed" | "allow" => ApprovedBy::Agent,
+        _ => return None,
+    };
+    let trigger = review.get("trigger");
+    Some(Approval {
+        approved_by,
+        trigger: trigger
+            .and_then(|t| t.get("type").and_then(Value::as_str).or_else(|| t.as_str()))
+            .map(str::to_owned),
+        mode: str_at(review, "mode").map(str::to_owned),
+    })
 }
 
 /// A tool call without an empty `rawInput` (`{}`, or none yet), so it

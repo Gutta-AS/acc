@@ -12,8 +12,9 @@ use acc_core::command::{
 };
 use acc_core::detached::{FeedEntry, FeedPath, Listing, Status};
 use acc_core::event::{
-    AuthMethod, Event, ItemKind, Panel, PanelAction, PanelRow, PanelSection, PermissionOption,
-    PermissionOptionKind, Plan, PlanPriority, PlanStatus, Quota, QuotaWindow, TerminalAuth, Usage,
+    Approval, ApprovedBy, AuthMethod, Event, ItemKind, Panel, PanelAction, PanelRow, PanelSection,
+    PermissionOption, PermissionOptionKind, Plan, PlanPriority, PlanStatus, Quota, QuotaWindow, TerminalAuth,
+    Usage,
 };
 use acc_core::harness::{Availability, Compat, Launcher};
 use acc_core::item::{DiffLine, FileChangeKind, FileDiff, Hunk, ItemDetail, LineTag, ToolKind};
@@ -73,6 +74,11 @@ mirror_enum!(
     AccPermissionOptionKind <=> PermissionOptionKind { AllowOnce, AllowAlways, RejectOnce, RejectAlways }
 );
 mirror_enum!(
+    /// Who approves a tool call: the harness on its own (`Agent`), a
+    /// person it escalated to (`User`), or ACC's policy.
+    AccApprovedBy <=> ApprovedBy { Agent, User, Policy }
+);
+mirror_enum!(
     /// What a session follower recorded.
     AccHostState <=> HostState { Blocked, Done, Error, Exited }
 );
@@ -121,6 +127,27 @@ impl From<SessionState> for AccSessionState {
             message: s.message,
             source: s.source.into(),
             observed_at_ms: s.observed_at_ms,
+        }
+    }
+}
+
+/// Who decided whether a tool call runs, and why, as far as anyone says.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AccApproval {
+    pub approved_by: AccApprovedBy,
+    /// The harness's own name for what made it decide (Antigravity's
+    /// trigger type, such as `default_fallback`).
+    pub trigger: Option<String>,
+    /// The harness's permission mode it decided in (`auto`, `accept-edits`).
+    pub mode: Option<String>,
+}
+
+impl From<Approval> for AccApproval {
+    fn from(a: Approval) -> Self {
+        Self {
+            approved_by: a.approved_by.into(),
+            trigger: a.trigger,
+            mode: a.mode,
         }
     }
 }
@@ -199,6 +226,10 @@ pub struct AccPermission {
     /// The harness's own tool input or request parameters as JSON (empty
     /// when none); a question's questions.
     pub native_json: String,
+    /// Who the harness says decides it (`User` when its auto review
+    /// escalated the call), when it says.
+    #[uniffi(default = None)]
+    pub approval: Option<AccApproval>,
 }
 
 impl From<Permission> for AccPermission {
@@ -211,6 +242,7 @@ impl From<Permission> for AccPermission {
             item_id: p.item_id,
             detail: p.detail.map(Into::into),
             native_json: json(&p.native),
+            approval: p.approval.map(Into::into),
         }
     }
 }
@@ -357,6 +389,12 @@ pub enum AccEvent {
     PermissionRequested {
         permission: AccPermission,
     },
+    /// Who decided whether a tool item runs without asking; becomes the
+    /// item's `approval`.
+    ItemApproval {
+        id: String,
+        approval: AccApproval,
+    },
     /// The agent needs a login before the session opens (the state is
     /// blocked on auth); answer with `AccCommand::Authenticate`.
     AuthRequired {
@@ -462,6 +500,7 @@ impl From<Event> for AccEvent {
                 item_id,
                 detail,
                 native,
+                approval,
             } => Self::PermissionRequested {
                 permission: Permission {
                     request_id,
@@ -471,8 +510,13 @@ impl From<Event> for AccEvent {
                     item_id,
                     detail,
                     native,
+                    approval,
                 }
                 .into(),
+            },
+            Event::ItemApproval { id, approval } => Self::ItemApproval {
+                id,
+                approval: approval.into(),
             },
             Event::AuthRequired { message, methods } => Self::AuthRequired {
                 message,
@@ -725,6 +769,10 @@ pub struct AccItem {
     /// to place it among `AccCheckpoint`s.
     #[uniffi(default = None)]
     pub log_offset: Option<u64>,
+    /// Who decided whether this tool call runs without asking, when anyone
+    /// says (see `AccEvent::ItemApproval`).
+    #[uniffi(default = None)]
+    pub approval: Option<AccApproval>,
 }
 
 pub fn item(i: &Item) -> AccItem {
@@ -740,6 +788,7 @@ pub fn item(i: &Item) -> AccItem {
         started_at_ms: i.started_at_ms,
         completed_at_ms: i.completed_at_ms,
         log_offset: i.log_offset,
+        approval: i.approval.clone().map(Into::into),
     }
 }
 

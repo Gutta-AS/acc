@@ -664,6 +664,7 @@ impl PiDriver {
             item_id: None,
             detail: None,
             native: v.clone(),
+            approval: None,
         });
     }
 

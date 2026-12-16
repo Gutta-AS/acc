@@ -453,6 +453,22 @@ is `AllowOnce` (or `RejectOnce` / `RejectAlways`), followed by an `Event::Notice
 accept/decline). Questions are always left to the user. One client per session should hold the
 policy, or several answer the same request.
 
+**Who approved a tool call.** `event::Approval` says who decides whether a tool call runs without
+asking: `ApprovedBy::Agent` (the harness's own reviewer let it through), `User` (it escalated: a
+person answers its request) or `Policy` (ACC's policy answered), with the harness's `trigger` and
+permission `mode` where it names them. Antigravity 1.5.25 advertises its auto review as
+`agentCapabilities._meta.antigravity.autoReview` in `initialize` and, in `auto` and `accept-edits`
+modes, attaches `_meta.antigravity.autoReview` (`{"decision": "escalated", "mode": "accept-edits",
+"trigger": {"type": "default_fallback"}}`, recorded) to `tool_call`/`tool_call_update` and
+`session/request_permission`. Once the capability is advertised (or when attached, with no `initialize`
+of ours to read it from), the ACP driver reports it as `Event::ItemApproval` after the item starts,
+once per change, and on `PermissionRequested::approval`. `Transcript` keeps the latest on
+`Item::approval`; when the policy allows a request, the session reports `Policy` for its item and the
+policy's notice says why the agent asked (`Allowed by policy: touch c.txt (escalated by the agent:
+default_fallback)`). The recorded agy 1.5.25 sessions in `auto` sent no review on the calls it let
+through, so `Agent` is read from any non-escalating decision (`approved`, `allowed`, ...) rather than
+from a recording.
+
 The same rules go into the harnesses' own settings, so they stop asking: `settings_read_script`,
 then `merge_settings` (pure, reports rules a harness can't say) and `settings_write_script`. Claude
 gets `permissions.allow`/`deny` in `.claude/settings.local.json` (`Bash(npm test:*)`,
