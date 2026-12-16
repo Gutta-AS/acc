@@ -372,7 +372,7 @@ pub fn skill_template(name: String, description: String) -> String {
 
 /// Prints `harness`'s MCP config at `scope` (nothing when the file doesn't
 /// exist yet), for `mcp_servers`. `None` when the harness has no such file
-/// there (Copilot has no project file).
+/// there (Copilot and Antigravity have no project file).
 #[uniffi::export]
 pub fn mcp_read_exec(harness: AccHarness, scope: AccScope) -> Option<AccExec> {
     mcp::read_script(harness.into(), &scope.into()).map(AccExec::script)

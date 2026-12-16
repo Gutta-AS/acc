@@ -1,6 +1,6 @@
 [package]
 name = "acc-ffi"
-description = "UniFFI bindings (Swift, Kotlin) for acc-core, acc-loadout, and the acc-ssh transport"
+description = "UniFFI bindings (Swift, Kotlin) for acc-core, acc-loadout, acc-accounts and the acc-ssh transport"
 version.workspace = true
 edition.workspace = true
 # acc-ssh (russh) needs 1.89.
@@ -19,14 +19,17 @@ path = "uniffi-bindgen.rs"
 required-features = ["bindgen"]
 
 [features]
-default = ["loadout"]
+default = ["loadout", "accounts"]
 bindgen = ["uniffi/cli"]
 # Skills and MCP servers. Off leaves them out of the library.
 loadout = ["dep:acc-loadout"]
+# Sign-in status, sign-in and account profiles. Off leaves them out.
+accounts = ["dep:acc-accounts"]
 
 [dependencies]
 acc-core = { workspace = true, features = ["drivers"] }
 acc-loadout = { workspace = true, optional = true }
+acc-accounts = { workspace = true, optional = true, features = ["drivers"] }
 acc-ssh.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

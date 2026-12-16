@@ -1,0 +1,25 @@
+[package]
+name = "acc-accounts"
+description = "Sign-in status, sign-in and account profiles for the harnesses acc-core drives, on any host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# `headroom`: ranks a harness's profiles by remaining quota from a usage
+# roll-up, which needs acc-core's drivers.
+drivers = ["acc-core/drivers"]
+
+[dependencies]
+# Host side only (harness catalogue, shell quoting, path helpers).
+acc-core = { workspace = true, default-features = false }
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
