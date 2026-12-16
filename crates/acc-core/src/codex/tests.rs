@@ -1,4 +1,4 @@
-//! Replays recorded `codex app-server` 0.162.1 sessions through the driver.
+//! Replays recorded `codex app-server` sessions (0.162.1; the goal one 0.172.0) through the driver.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
@@ -9,6 +9,7 @@ use crate::item::ItemDetail;
 const HANDSHAKE: &str = include_str!("../../tests/fixtures/codex/handshake.ndjson");
 const TURN: &str = include_str!("../../tests/fixtures/codex/turn-network-error.ndjson");
 const SUBAGENT: &str = include_str!("../../tests/fixtures/codex/subagent-0.162.1.ndjson");
+const GOAL: &str = include_str!("../../tests/fixtures/codex/goal-0.172.0.ndjson");
 const THREAD: &str = "01a125ba-bc10-7a62-8401-c7b0088728d3";
 
 fn replay(d: &mut CodexDriver, recording: &str) -> Vec<Event> {
@@ -1428,4 +1429,58 @@ fn thread_goal_is_set_and_cleared() {
         json!({"method": "thread/goal/cleared", "params": {"threadId": "other"}}),
     );
     assert!(other.is_empty());
+}
+
+/// Recorded from 0.172.0: `thread/goal/set` (what `/goal` sends) on an idle
+/// thread starts a turn by itself; the agent works the goal in steps, marks
+/// it `complete`, and `thread/goal/clear` after the turn clears it. 0.172
+/// offers no `update_plan` tool, so the turn has no `turn/plan/updated`.
+#[test]
+fn recorded_goal_is_tracked_in_progress() {
+    use crate::progress::Progress;
+    let mut d = CodexDriver::default();
+    d.handshake();
+    let mut progress = Progress::new();
+    let mut goals = Vec::new();
+    let mut events = Vec::new();
+    for (at, line) in (0u64..).zip(GOAL.split_inclusive('\n')) {
+        for e in d.on_output(line.as_bytes()) {
+            progress.apply(&e, at, false);
+            if matches!(e, Event::Goal { .. }) {
+                goals.push(progress.goal.clone());
+            }
+            events.push(e);
+        }
+    }
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Unrecognized { .. })),
+        "{events:#?}"
+    );
+    let goal = |status, time_used_s| {
+        Some(Goal {
+            objective: "Work out 6*7, then 12*12, then report both results, one step at a time.".into(),
+            status,
+            tokens_used: Some(0),
+            token_budget: None,
+            time_used_s: Some(time_used_s),
+        })
+    };
+    assert_eq!(
+        goals,
+        [
+            goal(GoalStatus::Active, 0),
+            goal(GoalStatus::Active, 4),
+            goal(GoalStatus::Complete, 4),
+            None,
+        ]
+    );
+    // The goal's turn is the session's only one, and it ended.
+    assert_eq!(progress.activity.turns, 1);
+    assert_eq!(progress.activity.turn_started_ms, None);
+    // No plan: no counts, percent or current step.
+    assert_eq!(progress.plan, None);
+    assert_eq!(progress.counts(), None);
+    assert_eq!(progress.percent(), None);
+    assert_eq!(progress.current_step(), None);
+    assert!(!events.iter().any(|e| matches!(e, Event::Plan(_))));
 }
