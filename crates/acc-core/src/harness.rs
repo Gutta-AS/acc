@@ -49,7 +49,8 @@ impl Protocol {
 pub struct LaunchSpec {
     pub program: String,
     pub args: Vec<String>,
-    /// Extra environment, e.g. `PI_PROGRAM_STATUS=1`.
+    /// Extra environment, e.g. `PI_PROGRAM_STATUS=1`. A value starting
+    /// with `~/` is expanded against the host's `$HOME`.
     pub env: Vec<(String, String)>,
     pub protocol: Protocol,
     /// Run confined by these rules (see [`crate::sandbox`]).
@@ -231,6 +232,21 @@ impl Harness {
         }
     }
 
+    /// The environment variable that moves the harness's whole config
+    /// directory (login included), which is how an account profile is
+    /// picked ([`profile_dir`]). `None` where no such variable is known
+    /// (Antigravity) or it isn't confirmed yet (opencode).
+    pub fn config_dir_env(self) -> Option<&'static str> {
+        match self {
+            Harness::Claude => Some("CLAUDE_CONFIG_DIR"),
+            Harness::Codex => Some("CODEX_HOME"),
+            Harness::Cursor => Some("CURSOR_CONFIG_DIR"),
+            Harness::Copilot => Some("COPILOT_HOME"),
+            Harness::Pi => Some("PI_CODING_AGENT_DIR"),
+            Harness::Opencode | Harness::Antigravity => None,
+        }
+    }
+
     /// Arguments that print the harness version without side effects.
     pub fn version_args(self) -> &'static [&'static str] {
         &["--version"]
@@ -293,6 +309,29 @@ fn parse_version(line: &str) -> Option<Vec<u64>> {
         .map(|w| w.trim_matches('.'))
         .find(|w| w.contains('.'))
         .and_then(|w| w.split('.').map(|n| n.parse().ok()).collect())
+}
+
+/// Root of account profiles, relative to `$HOME`.
+pub const PROFILE_ROOT: &str = ".acc/a";
+
+/// Whether `name` can name an account profile: `[A-Za-z0-9._-]+`, no
+/// leading dot, at most 64 bytes (one path component, safe unquoted).
+pub fn valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+/// The config directory of `harness`'s account profile `name`, as a
+/// `~/`-relative path (`~/.acc/a/claude-code/work`), which the harness is
+/// pointed at through [`Harness::config_dir_env`]. `None` when the harness
+/// has no such variable or the name isn't valid.
+pub fn profile_dir(harness: Harness, name: &str) -> Option<String> {
+    harness.config_dir_env()?;
+    valid_profile_name(name).then(|| format!("~/{PROFILE_ROOT}/{}/{name}", harness.id()))
 }
 
 /// A harness found on a host by [`probe_script`].
@@ -600,5 +639,23 @@ mod tests {
     fn pi_forces_program_status() {
         let spec = Harness::Pi.launch(None);
         assert!(spec.env.contains(&("PI_PROGRAM_STATUS".into(), "1".into())));
+    }
+
+    #[test]
+    fn profiles_live_under_acc_a() {
+        assert_eq!(
+            profile_dir(Harness::Codex, "work").as_deref(),
+            Some("~/.acc/a/codex/work")
+        );
+        assert_eq!(profile_dir(Harness::Codex, "../x"), None);
+        assert_eq!(profile_dir(Harness::Codex, ".hidden"), None);
+        assert_eq!(profile_dir(Harness::Antigravity, "work"), None);
+        assert!(
+            Harness::ALL
+                .iter()
+                .filter(|h| h.config_dir_env().is_some())
+                .count()
+                == 5
+        );
     }
 }

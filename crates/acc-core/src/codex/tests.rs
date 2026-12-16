@@ -740,6 +740,24 @@ fn rate_limits_become_quota() {
 }
 
 #[test]
+fn account_updated_fills_the_quota_plan() {
+    let mut d = started();
+    feed(
+        &mut d,
+        json!({"method": "account/updated", "params": {"authMode": "chatgpt", "planType": "pro"}}),
+    );
+    let events = feed(
+        &mut d,
+        json!({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+        "primary": {"usedPercent": 1.0, "windowDurationMins": 300, "resetsAt": 1791652200}}}}),
+    );
+    let Event::Quota(q) = &events[0] else {
+        panic!("quota")
+    };
+    assert_eq!(q.plan.as_deref(), Some("pro"));
+}
+
+#[test]
 fn resumed_history_is_replayed_as_items() {
     let mut d = CodexDriver::new(CodexConfig {
         resume: Some("t".into()),

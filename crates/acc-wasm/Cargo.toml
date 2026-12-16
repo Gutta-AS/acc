@@ -1,6 +1,6 @@
 [package]
 name = "acc-wasm"
-description = "wasm-bindgen bindings (browser, Node) for acc-core and acc-loadout"
+description = "wasm-bindgen bindings (browser, Node) for acc-core, acc-loadout and acc-accounts"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,13 +11,16 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["loadout"]
+default = ["loadout", "accounts"]
 # Skills and MCP servers. Off leaves them out of the library.
 loadout = ["dep:acc-loadout"]
+# Sign-in status, sign-in and account profiles. Off leaves them out.
+accounts = ["dep:acc-accounts"]
 
 [dependencies]
 acc-core = { workspace = true, features = ["drivers"] }
 acc-loadout = { workspace = true, optional = true }
+acc-accounts = { workspace = true, optional = true, features = ["drivers"] }
 js-sys.workspace = true
 serde.workspace = true
 serde-wasm-bindgen.workspace = true

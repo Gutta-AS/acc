@@ -147,6 +147,18 @@ pub struct LaunchRequest {
     /// relaunches and handoffs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checkpoints: bool,
+    /// The account profile to run under (see `acc-accounts`): the harness
+    /// is pointed at `~/.acc/a/<harness>/<name>/` through its own config
+    /// directory variable ([`Harness::config_dir_env`]). `None` runs it
+    /// under its default login. Kept in `spec.json` and carried over to
+    /// revivals and relaunches; never a credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Set by [`Command::SwitchAccount`]'s relaunch only: Claude resumes a
+    /// session another account started (`--allow-account-switch`), which
+    /// it otherwise refuses. Not stored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_account_switch: bool,
 }
 
 /// A session's spend cap (see [`LaunchRequest::spend_cap`]).
@@ -351,6 +363,9 @@ pub struct SessionSpec {
     /// See [`LaunchRequest::checkpoints`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checkpoints: bool,
+    /// See [`LaunchRequest::account`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl SessionSpec {
@@ -382,6 +397,7 @@ impl SessionSpec {
             mcp_servers: Vec::new(),
             spend_cap: None,
             checkpoints: false,
+            account: None,
         }
     }
 
@@ -441,6 +457,8 @@ pub enum SessionError {
     NoHarness,
     #[error("invalid worktree name {0:?}")]
     InvalidWorktree(String),
+    #[error("invalid account profile name {0:?}")]
+    InvalidAccount(String),
     #[error("the session has no worktree")]
     NoWorktree,
     #[error("the session takes no checkpoints")]
@@ -641,6 +659,25 @@ impl Session {
         {
             return Err(SessionError::InvalidWorktree(name.to_owned()));
         }
+        // The profile's directory and the variable that selects it.
+        let profile = match req.account.as_deref() {
+            None => None,
+            Some(name) if !crate::harness::valid_profile_name(name) => {
+                return Err(SessionError::InvalidAccount(name.to_owned()));
+            }
+            Some(name) => {
+                let (Some(var), Some(dir)) = (
+                    harness.config_dir_env(),
+                    crate::harness::profile_dir(harness, name),
+                ) else {
+                    return Err(SessionError::Driver(DriverError::Unsupported {
+                        harness,
+                        what: "account profiles",
+                    }));
+                };
+                Some((var, dir))
+            }
+        };
         if let Some(bad) = req.mcp_servers.iter().find(|s| !s.valid()) {
             return Err(SessionError::InvalidMcpServer(bad.name.clone()));
         }
@@ -695,6 +732,7 @@ impl Session {
             mcp_servers: req.mcp_servers.clone(),
             spend_cap: req.spend_cap,
             checkpoints: req.checkpoints,
+            account: req.account.clone(),
         };
         let mut driver = driver_for(&spec, false, client_tag);
         spec.launch = match harness {
@@ -730,13 +768,26 @@ impl Session {
         if let Some(flag) = spec.spend_cap.and_then(|c| c.flag(harness)) {
             spec.launch.args.push(flag);
         }
+        if let (Harness::Claude, true, Some(_)) = (harness, req.allow_account_switch, &spec.resume) {
+            spec.launch.args.push("--allow-account-switch".to_owned());
+        }
+        if let Some((var, dir)) = &profile {
+            spec.launch.env.push(((*var).to_owned(), dir.clone()));
+        }
         if let Some(launcher) = &spec.launcher {
             spec.launch = launcher.wrap(spec.launch);
         }
         // Outermost, so a launcher's prefix (`nice`, `env`) runs inside it.
-        spec.launch.sandbox = spec.sandbox.as_ref().map(|s| crate::sandbox::Rules {
-            required: spec.require_sandbox,
-            ..crate::sandbox::rules(harness, s)
+        spec.launch.sandbox = spec.sandbox.as_ref().map(|s| {
+            let mut rules = crate::sandbox::Rules {
+                required: spec.require_sandbox,
+                ..crate::sandbox::rules(harness, s)
+            };
+            // The profile holds the login the harness refreshes.
+            if let Some((_, dir)) = &profile {
+                rules.write.push(dir.clone());
+            }
+            rules
         });
         let mut exec = dir.launch_exec(
             &spec.launch,
@@ -840,6 +891,8 @@ impl Session {
             mcp_servers: spec.mcp_servers.clone(),
             spend_cap: spec.spend_cap,
             checkpoints: spec.checkpoints,
+            account: spec.account.clone(),
+            allow_account_switch: false,
         };
         // The same session: snapshots taken before still match it.
         Self::launch(req, &spec.id, client_tag, spec.created_ms)
@@ -1313,6 +1366,9 @@ impl Session {
             Command::Handoff { harness, prompt } => {
                 return Ok(Outbound::Relaunch(self.handoff(*harness, prompt.as_deref())?));
             }
+            Command::SwitchAccount { account } => {
+                return Ok(Outbound::Relaunch(self.switch_account(account.clone())?));
+            }
             Command::SetOption { id, value } => {
                 let restart = self
                     .driver
@@ -1363,6 +1419,8 @@ impl Session {
             mcp_servers: self.spec.mcp_servers.clone(),
             spend_cap: self.spec.spend_cap,
             checkpoints: self.spec.checkpoints,
+            account: self.spec.account.clone(),
+            allow_account_switch: false,
         }
     }
 
@@ -1401,6 +1459,49 @@ impl Session {
             spend_cap: self.spec.spend_cap.filter(|c| c.flag(to).is_some()),
             checkpoints: self.spec.checkpoints,
             ..LaunchRequest::default()
+        })
+    }
+
+    /// The same conversation under another account profile (`None`: the
+    /// default login), replacing this session. Claude, Codex and pi resume
+    /// their own session there, since a profile shares the default home's
+    /// sessions (`acc-accounts` links them in); Claude is told to allow the
+    /// account switch. The ACP agents keep sessions per config directory
+    /// as far as is known, so they start a new session primed with the
+    /// conversation so far (see [`crate::handoff`]).
+    fn switch_account(&self, account: Option<String>) -> Result<LaunchRequest, SessionError> {
+        let harness = self.spec.harness;
+        if harness.config_dir_env().is_none() {
+            return Err(SessionError::Driver(DriverError::Unsupported {
+                harness,
+                what: "account profiles",
+            }));
+        }
+        if let Some(name) = account
+            .as_deref()
+            .filter(|n| !crate::harness::valid_profile_name(n))
+        {
+            return Err(SessionError::InvalidAccount(name.to_owned()));
+        }
+        if harness.native_acp() {
+            let prompt = crate::handoff::primer(
+                &self.transcript,
+                harness,
+                &self.spec.cwd,
+                None,
+                crate::handoff::PRIMER_CHARS,
+            );
+            return Ok(LaunchRequest {
+                resume: None,
+                prompt: Some(prompt),
+                account,
+                ..self.relaunch(false, None)
+            });
+        }
+        Ok(LaunchRequest {
+            account,
+            allow_account_switch: harness == Harness::Claude,
+            ..self.relaunch(false, None)
         })
     }
 
@@ -1463,6 +1564,7 @@ impl Session {
             buckets: self.spending.buckets(),
             quota: self.quota.clone(),
             quota_at_ms: self.quota_at_ms,
+            profile: self.spec.account.clone(),
         }
     }
 
@@ -2538,6 +2640,100 @@ mod tests {
             Session::restore(&snapshot, s.spec().clone()).is_ok(),
             "snapshots from before still match the session"
         );
+    }
+
+    #[test]
+    fn an_account_profile_runs_the_harness_under_its_directory() {
+        let launch = |h: Harness, account: &str| {
+            Session::launch(
+                LaunchRequest {
+                    account: Some(account.into()),
+                    sandbox: Some(Sandbox::default()),
+                    ..req(h)
+                },
+                "s1",
+                "a",
+                1,
+            )
+        };
+        let (s, exec) = launch(Harness::Claude, "work").unwrap();
+        let dir = "~/.acc/a/claude-code/work".to_owned();
+        assert!(
+            s.spec()
+                .launch
+                .env
+                .contains(&("CLAUDE_CONFIG_DIR".into(), dir.clone()))
+        );
+        assert!(s.spec().launch.sandbox.as_ref().unwrap().write.contains(&dir));
+        assert!(
+            exec.script
+                .contains("CLAUDE_CONFIG_DIR=\"$HOME\"/.acc/a/claude-code/work")
+        );
+        assert_eq!(s.spec().account.as_deref(), Some("work"));
+        assert!(matches!(
+            launch(Harness::Claude, "../x"),
+            Err(SessionError::InvalidAccount(_))
+        ));
+        assert!(matches!(
+            launch(Harness::Antigravity, "work"),
+            Err(SessionError::Driver(DriverError::Unsupported { .. }))
+        ));
+
+        // Revivals keep it.
+        let mut spec = s.spec().clone();
+        spec.native_id = Some("abc".into());
+        let (again, _) = Session::revive(&spec, "b").unwrap();
+        assert_eq!(again.spec().account.as_deref(), Some("work"));
+        assert!(
+            !again
+                .spec()
+                .launch
+                .args
+                .iter()
+                .any(|a| a == "--allow-account-switch")
+        );
+    }
+
+    #[test]
+    fn switching_accounts_resumes_or_primes() {
+        let (mut s, _) = Session::launch(req(Harness::Claude), "s1", "a", 1).unwrap();
+        s.spec.native_id = Some("abc".into());
+        let Ok(Outbound::Relaunch(r)) = s.command(Command::SwitchAccount {
+            account: Some("work".into()),
+        }) else {
+            panic!("relaunch")
+        };
+        assert_eq!(
+            (r.account.as_deref(), r.resume.as_deref()),
+            (Some("work"), Some("abc"))
+        );
+        assert!(r.replaces_parent && r.allow_account_switch);
+        let (next, _) = Session::launch(r, "s2", "a", 2).unwrap();
+        assert!(
+            next.spec()
+                .launch
+                .args
+                .iter()
+                .any(|a| a == "--allow-account-switch")
+        );
+        // Back to the default login.
+        let Ok(Outbound::Relaunch(r)) = s.command(Command::SwitchAccount { account: None }) else {
+            panic!("relaunch")
+        };
+        assert_eq!(r.account, None);
+
+        // ACP agents start over, primed with the conversation.
+        let (mut s, _) = Session::launch(req(Harness::Copilot), "s3", "a", 1).unwrap();
+        let Ok(Outbound::Relaunch(r)) = s.command(Command::SwitchAccount {
+            account: Some("work".into()),
+        }) else {
+            panic!("relaunch")
+        };
+        assert_eq!(r.resume, None);
+        assert!(r.prompt.is_some() && !r.allow_account_switch);
+
+        let (mut s, _) = Session::launch(req(Harness::Antigravity), "s4", "a", 1).unwrap();
+        assert!(s.command(Command::SwitchAccount { account: None }).is_err());
     }
 
     #[test]

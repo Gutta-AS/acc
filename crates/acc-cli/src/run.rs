@@ -60,6 +60,7 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     let mut json = false;
     let mut ssh = crate::remote::Options::default();
     let mut attach = None;
+    let mut account: Option<String> = None;
     let mut sandbox = SandboxFlags::default();
     let mut it = args.iter().copied().peekable();
     while let Some(arg) = it.next() {
@@ -76,6 +77,7 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
             "--identity" => ssh.identity = Some(value()?),
             "--insecure" => ssh.insecure = true,
             "--attach" => attach = Some(value()?),
+            "--account" => account = Some(value()?),
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag:?}")),
             dir => dir.clone_into(&mut cwd),
         }
@@ -152,13 +154,32 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     if let Some(p) = program {
         spec.program = p;
     }
+    // An account profile: the harness's config directory variable points
+    // at `~/.acc/a/<harness>/<name>` (see `acc accounts profile add`).
+    let profile = match &account {
+        None => None,
+        Some(name) => {
+            let var = harness
+                .config_dir_env()
+                .ok_or_else(|| format!("{} has no account profiles", harness.display_name()))?;
+            let dir = acc_core::harness::profile_dir(harness, name)
+                .ok_or_else(|| format!("invalid account profile name {name:?}"))?;
+            spec.env.push((var.to_owned(), dir.clone()));
+            Some(dir)
+        }
+    };
     let sandbox = sandbox.get();
-    spec.sandbox = sandbox.as_ref().map(|s| acc_core::sandbox::rules(harness, s));
+    spec.sandbox = sandbox.as_ref().map(|s| {
+        let mut rules = acc_core::sandbox::rules(harness, s);
+        rules.write.extend(profile.clone());
+        rules
+    });
     let (tx, rx) = mpsc::channel();
     let mut link = match remote {
         Some(r) => {
             let mut record = acc_core::session::SessionSpec::new("", harness, &cwd_str, spec.clone(), 0);
             record.sandbox = sandbox;
+            record.account = account;
             Link::Remote(r.start(record, attach.as_deref(), replay, tx.clone())?)
         }
         None => spawn_local(harness, &spec, &cwd_str, tx.clone())?,
@@ -351,7 +372,7 @@ fn spawn_local(
             );
             ("sh".to_owned(), vec!["-c".to_owned(), script], Vec::new())
         }
-        None => (spec.program.clone(), spec.args.clone(), spec.env.clone()),
+        None => (spec.program.clone(), spec.args.clone(), expand_home(&spec.env)),
     };
     let mut proc = Proc::new(&program);
     // Started from inside Claude Code (its Bash tool, `!`), a child Claude
@@ -760,6 +781,17 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Launch env with a leading `~/` in a value expanded, as the host scripts do.
+fn expand_home(env: &[(String, String)]) -> Vec<(String, String)> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    env.iter()
+        .map(|(k, v)| match v.strip_prefix("~/") {
+            Some(rest) if !home.is_empty() => (k.clone(), format!("{home}/{rest}")),
+            _ => (k.clone(), v.clone()),
+        })
+        .collect()
 }
 
 #[cfg(test)]
