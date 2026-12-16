@@ -22,6 +22,7 @@ pub(crate) fn session_error(e: SessionError) -> JsValue {
         SessionError::Driver(DriverError::MissingArgument(_)) => "MissingArgument",
         SessionError::Driver(DriverError::Unsupported { .. }) => "Unsupported",
         SessionError::Driver(DriverError::AttachmentRejected(_)) => "AttachmentRejected",
+        SessionError::Driver(DriverError::SessionNotFound(_)) => "SessionNotFound",
         SessionError::NotResumable(_) => "NotResumable",
         _ => "InvalidSession",
     };
@@ -227,6 +228,21 @@ impl AccSession {
         updates(self.inner.take_updates(ms(now_ms)))
     }
 
+    /// When to call `tick` next (`Date.now()` time), or undefined while
+    /// nothing waits for the log to fall silent. Ask again after every
+    /// `feed` and `command`.
+    #[wasm_bindgen(js_name = nextTickMs)]
+    pub fn next_tick_ms(&self) -> Option<f64> {
+        self.inner.next_tick_ms().map(|t| t as f64)
+    }
+
+    /// Acts on the time: once the log has been silent long enough, returns
+    /// what that means (JSON array of `Update`s), such as a turn that
+    /// background work woke (with no prompt to reply to) completing.
+    pub fn tick(&mut self, now_ms: f64) -> JsValue {
+        updates(self.inner.tick(ms(now_ms)))
+    }
+
     /// Bytes to write to the harness now (send with `input_exec`).
     #[wasm_bindgen(js_name = takeTransmit)]
     pub fn take_transmit(&mut self) -> Vec<u8> {
@@ -255,6 +271,26 @@ impl AccSession {
     /// `SessionState` JSON, or `null`.
     pub fn state(&self) -> JsValue {
         js(&self.inner.state())
+    }
+
+    /// Why the session can't go on, when retrying won't help, as an
+    /// `AccError` (`kind` `SessionNotFound` once the harness says it doesn't
+    /// have the session: `revive` resumed it, or a prompt or option change
+    /// was sent to it), or `null`. The state is `error` by then.
+    pub fn failure(&self) -> JsValue {
+        self.inner
+            .failure()
+            .map_or(JsValue::NULL, |e| session_error(e.into()))
+    }
+
+    /// A `LaunchRequest` for a new session of the same harness and settings,
+    /// primed with this session's conversation and `next`, for one whose
+    /// harness lost it (`failure` is `SessionNotFound`). Ask the session that
+    /// followed the earlier run (or was restored from its snapshot): a
+    /// revived one starts reading after it. Stop the revived run, then
+    /// `launch` this.
+    pub fn fresh_start(&self, next: Option<String>) -> JsValue {
+        js(&self.inner.fresh_start(next.as_deref()))
     }
 
     /// JSON array of `Item`s.
@@ -324,6 +360,45 @@ impl AccSession {
     #[wasm_bindgen(js_name = worktreeDiscardExec)]
     pub fn worktree_discard_exec(&self) -> Result<AccExec, JsValue> {
         Ok(self.inner.worktree_discard_exec().map_err(session_error)?.into())
+    }
+
+    /// Prints the session's checkpoints (parse them with `parseCheckpoints`).
+    #[wasm_bindgen(js_name = checkpointListExec)]
+    pub fn checkpoint_list_exec(&self) -> Result<AccExec, JsValue> {
+        Ok(self.inner.checkpoint_list_exec().map_err(session_error)?.into())
+    }
+
+    /// Prints what changed between two checkpoints (to the files as they
+    /// are now without `to`) as a `git diff`; exits 10 when one is gone.
+    #[wasm_bindgen(js_name = checkpointDiffExec)]
+    pub fn checkpoint_diff_exec(&self, from: u32, to: Option<u32>) -> Result<AccExec, JsValue> {
+        Ok(self
+            .inner
+            .checkpoint_diff_exec(from, to)
+            .map_err(session_error)?
+            .into())
+    }
+
+    /// Puts the files back to a checkpoint (parse the output with
+    /// `parseRestore`). Exits 10 when it is gone, 11 while a turn runs,
+    /// 12 when git refused to update the files.
+    #[wasm_bindgen(js_name = checkpointRestoreExec)]
+    pub fn checkpoint_restore_exec(&self, seq: u32) -> Result<AccExec, JsValue> {
+        Ok(self
+            .inner
+            .checkpoint_restore_exec(seq)
+            .map_err(session_error)?
+            .into())
+    }
+
+    /// Keeps the last `keep` checkpoints; 0 removes them all.
+    #[wasm_bindgen(js_name = checkpointPruneExec)]
+    pub fn checkpoint_prune_exec(&self, keep: u32) -> Result<AccExec, JsValue> {
+        Ok(self
+            .inner
+            .checkpoint_prune_exec(keep)
+            .map_err(session_error)?
+            .into())
     }
 
     /// What the session spent over time (`UsageRecord`), for `rollUpUsage`.
@@ -428,6 +503,20 @@ pub fn parse_session_events(stdout: &str) -> JsValue {
     js(&acc_core::watch::parse_events(stdout))
 }
 
+/// Parses a session's checkpoints (from `checkpointListExec`): JSON array
+/// of `Checkpoint`s.
+#[wasm_bindgen(js_name = parseCheckpoints)]
+pub fn parse_checkpoints(stdout: &str) -> JsValue {
+    js(&acc_core::checkpoint::parse_checkpoints(stdout))
+}
+
+/// Parses the output of `checkpointRestoreExec`: `RestoreSummary` JSON, or
+/// `null`.
+#[wasm_bindgen(js_name = parseRestore)]
+pub fn parse_restore(stdout: &str) -> JsValue {
+    js(&acc_core::checkpoint::parse_restore(stdout))
+}
+
 /// Finds the installed harnesses (login `PATH`, with versions).
 #[wasm_bindgen(js_name = probeExec)]
 pub fn probe_exec() -> AccExec {
@@ -499,7 +588,7 @@ pub fn permission_settings_read_exec(harness: &str, cwd: &str) -> Result<Option<
 
 /// Adds `rules` (a JSON array of `Rule`s) to the settings `existing` (from
 /// `permissionSettingsReadExec`) and writes them back, so the harness stops
-/// asking: Claude, Codex, Cursor and opencode.
+/// asking: Claude, Codex, Cursor, opencode and Antigravity.
 #[wasm_bindgen(js_name = permissionSettingsWriteExec)]
 pub fn permission_settings_write_exec(
     harness: &str,
@@ -509,7 +598,7 @@ pub fn permission_settings_write_exec(
 ) -> Result<AccSettingsWrite, JsValue> {
     let h = crate::harness(harness)?;
     let rules: Vec<Rule> = arg(rules, "policy rules")?;
-    let (text, skipped) = policy::merge_settings(h, existing, &rules).map_err(|e| {
+    let (text, skipped) = policy::merge_settings(h, existing, &rules, cwd).map_err(|e| {
         let kind = match e {
             policy::SettingsError::Unsupported(_) => "Unsupported",
             policy::SettingsError::Unreadable(_) => "InvalidArgument",

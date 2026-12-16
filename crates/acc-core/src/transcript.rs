@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use crate::event::ItemStatus;
-use crate::event::{Event, ItemId, ItemKind};
+use crate::event::{Approval, Event, ItemId, ItemKind};
 use crate::image::{self, ImageRef};
 use crate::item::{ItemDetail, merge};
 use crate::state::RunState;
@@ -47,6 +47,17 @@ pub struct Item {
     /// still has them. Empty, and left out of the JSON, otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageRef>,
+    /// The session log's length once the line that began the item was read,
+    /// so it can be placed among [`crate::checkpoint::Checkpoint`]s. For a
+    /// prompt this client just sent: what it had read by then. `None` for
+    /// items that don't come from the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_offset: Option<u64>,
+    /// Who decided whether this tool call runs without asking: the
+    /// harness's own reviewer (`agent`, or `user` when it escalated) or
+    /// ACC's policy. `None` where nobody says ([`Event::ItemApproval`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Approval>,
 }
 
 impl Item {
@@ -106,6 +117,9 @@ pub struct Transcript {
     #[serde(skip)]
     index: HashMap<ItemId, usize>,
     next_seq: u64,
+    /// Where the log is being read; new items get it.
+    #[serde(skip)]
+    log_offset: Option<u64>,
 }
 
 /// A deserialized [`Transcript`] before its id index is rebuilt.
@@ -121,6 +135,7 @@ impl From<Stored> for Transcript {
             items: s.items,
             index: HashMap::new(),
             next_seq: s.next_seq,
+            log_offset: None,
         };
         // Transcripts saved before items kept their image refs still have
         // them in `native`.
@@ -137,6 +152,12 @@ impl From<Stored> for Transcript {
 impl Transcript {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Where the log is being read: the [`Item::log_offset`] of items that
+    /// begin from now on.
+    pub fn set_log_offset(&mut self, offset: Option<u64>) {
+        self.log_offset = offset;
     }
 
     pub fn items(&self) -> &[Item] {
@@ -265,6 +286,8 @@ impl Transcript {
             started_at_ms: None,
             completed_at_ms: None,
             images: Vec::new(),
+            log_offset: self.log_offset,
+            approval: None,
         });
         let last = self.items.len() - 1;
         (&mut self.items[last], true)
@@ -313,6 +336,11 @@ impl Transcript {
                 item.detail = detail.clone();
                 merge(&mut item.native, native);
                 item.keep_images(native);
+                Some(ItemChange::Updated { id: id.clone() })
+            }
+            Event::ItemApproval { id, approval } => {
+                let &i = self.index.get(id)?;
+                self.items[i].approval = Some(approval.clone());
                 Some(ItemChange::Updated { id: id.clone() })
             }
             Event::ItemCompleted {

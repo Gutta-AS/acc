@@ -96,6 +96,27 @@ pub enum Event {
         /// question ([`crate::question::parse`]). Policy doesn't read it.
         #[serde(default, skip_serializing_if = "Value::is_null")]
         native: Value,
+        /// Who the harness says decides this request, when it says
+        /// (Antigravity's auto review: `user` for a call it escalated).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<Approval>,
+    },
+    /// Who decided whether a tool item runs without asking: the harness's
+    /// own reviewer (Antigravity's `auto` and `accept-edits` modes), or
+    /// ACC's [`crate::policy::Policy`]. Becomes the item's
+    /// [`crate::transcript::Item::approval`]; a newer one replaces it.
+    ItemApproval {
+        id: ItemId,
+        approval: Approval,
+    },
+    /// The agent needs the user to log in before a session can open. Comes
+    /// with the session's `Blocked { kind: Auth }` state (ACP agents answer
+    /// `session/new` with "authentication required"). Run one of `methods`
+    /// with [`crate::command::Command::Authenticate`]; a method with a
+    /// `terminal` hint wants that command run in a terminal first.
+    AuthRequired {
+        message: String,
+        methods: Vec<AuthMethod>,
     },
     /// A pending request was answered (possibly by another client) or withdrawn.
     PermissionResolved {
@@ -180,6 +201,34 @@ pub enum ItemStatus {
     Failed,
 }
 
+/// One way the agent offers to log in (ACP `authMethods` in `initialize`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthMethod {
+    /// What [`crate::command::Command::Authenticate`] takes.
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// A login command to run in a terminal on the agent's host before
+    /// authenticating (ACP `_meta["terminal-auth"]`; Copilot `copilot login`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<TerminalAuth>,
+}
+
+/// A command that logs in interactively, to run in a terminal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalAuth {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Extra environment variables for the command.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// What to call the terminal or its button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionOption {
     pub id: String,
@@ -203,6 +252,32 @@ impl PermissionOption {
         self.kind = Some(kind);
         self
     }
+}
+
+/// Who decided whether a tool call runs, and why, as far as anyone says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Approval {
+    pub approved_by: ApprovedBy,
+    /// The harness's own name for what made it decide (Antigravity's
+    /// `trigger.type`, such as `default_fallback`), when it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+    /// The harness's permission mode it decided in (`auto`,
+    /// `accept-edits`), when it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// Who approves a tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovedBy {
+    /// The harness approved it on its own, without asking.
+    Agent,
+    /// The harness escalated it: a person answers its permission request.
+    User,
+    /// One of ACC's [`crate::policy::Policy`] rules answered the request.
+    Policy,
 }
 
 /// What a permission option does.

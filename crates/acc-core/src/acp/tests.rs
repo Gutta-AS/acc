@@ -154,6 +154,102 @@ fn antigravity_starts_in_default_mode_unless_asked() {
     }
 }
 
+/// agy with `caps` advertised, its session open in `auto`.
+fn antigravity_with(caps: Value) -> AcpDriver {
+    let mut cfg = AcpConfig::new("/home/v/proj", Start::New);
+    cfg.permission = Some("auto".into());
+    let mut d = AcpDriver::new(Harness::Antigravity, cfg);
+    let init = one(&d.handshake());
+    feed(&mut d, &[result(init["id"].clone(), init_result(caps))]);
+    let new = one(&d.poll_transmit());
+    feed(
+        &mut d,
+        &[result(new["id"].clone(), antigravity_session("s1", "auto"))],
+    );
+    d.poll_transmit();
+    d
+}
+
+fn reviewed_call(id: &str, review: Value) -> Value {
+    update(
+        "s1",
+        json!({ "sessionUpdate": "tool_call", "toolCallId": id, "name": "run_command",
+                "kind": "execute", "title": "ls", "status": "in_progress",
+                "rawInput": { "CommandLine": "ls" },
+                "_meta": { "antigravity": { "autoReview": review } } }),
+    )
+}
+
+fn approvals(events: &[Event]) -> Vec<(&str, &Approval)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ItemApproval { id, approval } => Some((id.as_str(), approval)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn antigravity_auto_review_says_who_approved() {
+    let caps = json!({ "_meta": { "antigravity": { "autoReview": true } } });
+    let mut d = antigravity_with(caps);
+    // A call its review let through (agy 1.5.25's release notes; `escalated`
+    // is the decision recorded in `tests/fixtures/acp`).
+    let events = feed(
+        &mut d,
+        &[reviewed_call(
+            "c1",
+            json!({ "decision": "approved", "mode": "auto" }),
+        )],
+    );
+    let agent = Approval {
+        approved_by: ApprovedBy::Agent,
+        trigger: None,
+        mode: Some("auto".into()),
+    };
+    assert_eq!(approvals(&events), [("c1", &agent)]);
+    let started = events.iter().position(|e| matches!(e, Event::ItemStarted { .. }));
+    let approved = events
+        .iter()
+        .position(|e| matches!(e, Event::ItemApproval { .. }));
+    assert!(started < approved);
+
+    // The same verdict again isn't news; an escalation is.
+    let same = update(
+        "s1",
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "in_progress",
+                "_meta": { "antigravity": { "autoReview": { "decision": "approved", "mode": "auto" } } } }),
+    );
+    assert!(approvals(&feed(&mut d, &[same])).is_empty());
+    let events = feed(
+        &mut d,
+        &[
+            json!({ "jsonrpc": "2.0", "id": 5, "method": "session/request_permission", "params": {
+            "sessionId": "s1",
+            "toolCall": { "toolCallId": "c2", "title": "rm -rf build", "kind": "execute",
+                          "rawInput": { "CommandLine": "rm -rf build" } },
+            "options": [ { "optionId": "allow", "name": "Allow", "kind": "allow_once" } ],
+            "_meta": { "antigravity": { "autoReview": {
+                "decision": "escalated", "mode": "auto", "trigger": { "type": "destructive" } } } }
+        } }),
+        ],
+    );
+    let user = Approval {
+        approved_by: ApprovedBy::User,
+        trigger: Some("destructive".into()),
+        mode: Some("auto".into()),
+    };
+    assert_eq!(approvals(&events), [("c2", &user)]);
+    assert!(events.iter().any(|e| matches!(e,
+        Event::PermissionRequested { approval: Some(a), .. } if *a == user)));
+
+    // Without the capability, `_meta` is left to `native`.
+    let mut d = antigravity_with(json!({}));
+    let events = feed(&mut d, &[reviewed_call("c1", json!({ "decision": "escalated" }))]);
+    assert!(approvals(&events).is_empty());
+}
+
 fn ready_copilot() -> AcpDriver {
     let mut d = driver(Harness::Copilot, Start::New);
     let init = one(&d.handshake());
@@ -221,7 +317,7 @@ fn handshake_opens_a_new_session() {
     }));
     assert_eq!(states(&events), [RunState::Idle]);
     assert_eq!(d.session_id(), Some("s1"));
-    assert_eq!(d.auth_methods()[0].0, "copilot-login");
+    assert_eq!(d.auth_methods()[0].id, "copilot-login");
 
     let names: Vec<_> = d.commands().iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
@@ -1019,10 +1115,104 @@ fn auth_required_blocks_until_authenticated() {
         Some("Authentication required (methods: copilot-login)")
     );
 
-    let auth = one(&d.authenticate("copilot-login"));
+    assert_eq!(
+        events.get(1),
+        Some(&Event::AuthRequired {
+            message: "Authentication required".into(),
+            methods: vec![AuthMethod {
+                id: "copilot-login".into(),
+                name: "Log in with Copilot".into(),
+                description: None,
+                terminal: None,
+            }],
+        })
+    );
+
+    assert!(matches!(
+        d.command(Command::Authenticate {
+            method_id: "nope".into()
+        }),
+        Err(DriverError::InvalidOption(_))
+    ));
+    let auth = one(&d
+        .command(Command::Authenticate {
+            method_id: "copilot-login".into(),
+        })
+        .expect("authenticate"));
+    assert_eq!(auth["method"], "authenticate");
     assert_eq!(auth["params"]["methodId"], "copilot-login");
     feed(&mut d, &[result(auth["id"].clone(), json!({}))]);
     assert_eq!(one(&d.poll_transmit())["method"], "session/new");
+}
+
+#[test]
+fn failed_authenticate_waits_for_another_try() {
+    let mut d = driver(Harness::Copilot, Start::New);
+    d.handshake();
+    feed(&mut d, &[result("acc-0", init_result(json!({})))]);
+    let new = one(&d.poll_transmit());
+    feed(
+        &mut d,
+        &[
+            json!({ "jsonrpc": "2.0", "id": new["id"], "error": { "code": -32000, "message": "Authentication required" } }),
+        ],
+    );
+    let auth = one(&d.authenticate("copilot-login"));
+    let events = feed(
+        &mut d,
+        &[
+            json!({ "jsonrpc": "2.0", "id": auth["id"], "error": { "code": -32603, "message": "login cancelled" } }),
+        ],
+    );
+    assert_eq!(
+        states(&events),
+        [RunState::Blocked {
+            kind: BlockKind::Auth
+        }]
+    );
+    assert!(events.iter().any(|e| matches!(e,
+        Event::AuthRequired { message, methods } if message.contains("login cancelled") && methods.len() == 1)));
+    assert!(d.poll_transmit().is_empty());
+
+    let auth = one(&d.authenticate("copilot-login"));
+    feed(&mut d, &[result(auth["id"].clone(), json!({}))]);
+    assert_eq!(one(&d.poll_transmit())["method"], "session/new");
+}
+
+#[test]
+fn auth_methods_carry_terminal_hints() {
+    let mut d = driver(Harness::Copilot, Start::New);
+    d.handshake();
+    let mut init = init_result(json!({}));
+    init["authMethods"] = json!([{
+        "id": "copilot-login", "name": "Log in with Copilot CLI",
+        "description": "Run `copilot login` in the terminal",
+        "_meta": { "terminal-auth": {
+            "command": "/usr/bin/copilot", "args": ["login"],
+            "env": { "NO_COLOR": "1" }, "label": "Copilot Login" } }
+    }]);
+    feed(&mut d, &[result("acc-0", init)]);
+    let m = &d.auth_methods()[0];
+    assert_eq!(
+        m.description.as_deref(),
+        Some("Run `copilot login` in the terminal")
+    );
+    let t = m.terminal.as_ref().expect("terminal");
+    assert_eq!(t.command, "/usr/bin/copilot");
+    assert_eq!(t.args, ["login"]);
+    assert_eq!(t.env.get("NO_COLOR").map(String::as_str), Some("1"));
+    assert_eq!(t.label.as_deref(), Some("Copilot Login"));
+}
+
+#[test]
+fn snapshot_with_paired_auth_methods_still_restores() {
+    let mut d = ready_copilot();
+    d.command(Command::Refresh).expect("refresh");
+    let mut v: Value = serde_json::to_value(&d).expect("serialize");
+    v["auth_methods"] = json!([["copilot-login", "Log in with Copilot"]]);
+    let d: AcpDriver = serde_json::from_value(v).expect("old snapshot");
+    assert_eq!(d.auth_methods()[0].id, "copilot-login");
+    assert_eq!(d.auth_methods()[0].name, "Log in with Copilot");
 }
 
 #[test]
@@ -1476,6 +1666,7 @@ fn images_need_the_agents_prompt_capability() {
     let with_image = || Command::Prompt {
         text: String::new(),
         attachments: vec![png.clone()],
+        synthetic: false,
     };
     // `ready_copilot` advertises no promptCapabilities.
     let mut d = ready_copilot();
@@ -1515,6 +1706,7 @@ fn images_need_the_agents_prompt_capability() {
         .command(Command::Prompt {
             text: "and this".into(),
             attachments: vec![png.clone()],
+            synthetic: false,
         })
         .expect("prompt"));
     assert_eq!(
@@ -1869,6 +2061,48 @@ fn credits_are_not_dollars() {
 }
 
 #[test]
+fn failed_prompt_shows_provider_status_and_retry_delay() {
+    let mut d = ready_opencode(json!({}));
+    let error_message = |d: &mut AcpDriver, data: Value| {
+        let prompt = one(&d.command(Command::prompt("go")).expect("prompt"));
+        let events = feed(
+            d,
+            &[json!({ "jsonrpc": "2.0", "id": prompt["id"], "error": {
+                "code": -32603, "message": "Internal error: Rate limit reached", "data": data } })],
+        );
+        assert_eq!(events.last(), Some(&Event::TurnCompleted));
+        events
+            .iter()
+            .find_map(|e| match e {
+                Event::StateChanged(s) if s.state == RunState::Error => s.message.clone(),
+                _ => None,
+            })
+            .expect("error state")
+    };
+    // The frame opencode 2.4.3 sends for a rate-limited turn (#66631).
+    assert_eq!(
+        error_message(
+            &mut d,
+            json!({ "service": "session", "errorName": "provider.rate-limit",
+                    "status": 429, "retryAfterMs": 60_000 })
+        ),
+        "Internal error: Rate limit reached (429), retry in 60 s"
+    );
+    assert_eq!(
+        error_message(&mut d, json!({ "status": 503 })),
+        "Internal error: Rate limit reached (503)"
+    );
+    assert_eq!(
+        error_message(&mut d, json!({ "retryAfterMs": 1_500 })),
+        "Internal error: Rate limit reached, retry in 2 s"
+    );
+    assert_eq!(
+        error_message(&mut d, json!({ "service": "session" })),
+        "Internal error: Rate limit reached"
+    );
+}
+
+#[test]
 fn opencode_tool_names_classify_its_calls() {
     let mut d = ready_opencode(json!({}));
     let events = feed(
@@ -2138,6 +2372,194 @@ fn background_work_reporting_after_a_cancel_does_not_resume_the_run() {
     assert!(!events.iter().any(|e| matches!(e, Event::ItemStarted { .. })));
 }
 
+/// Antigravity 1.5.10 and opencode 2.3: a turn the agent starts on its own
+/// after `session/prompt` replied (background work woke it) gets no reply,
+/// so it ends once the agent is silent with nothing running or pending.
+#[test]
+fn a_woken_turn_ends_with_silence_once_nothing_runs() {
+    let mut d = ready_copilot();
+    let prompt = one(&d
+        .command(Command::prompt("start it in the background"))
+        .expect("prompt"));
+    assert_eq!(d.quiet_after_ms(), None, "a prompt's turn has its reply");
+    feed(
+        &mut d,
+        &[result(prompt["id"].clone(), json!({ "stopReason": "end_turn" }))],
+    );
+    assert_eq!(d.quiet_after_ms(), None, "nothing to end");
+    assert!(d.on_quiet().is_empty());
+
+    // Woken: a tool call that asks first.
+    let events = feed(
+        &mut d,
+        &[
+            update("s1", text_chunk("agent_message_chunk", "It finished; checking.")),
+            update(
+                "s1",
+                json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "cat out.log",
+                        "kind": "execute", "status": "pending", "rawInput": { "command": "cat out.log" } }),
+            ),
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+                "sessionId": "s1", "toolCall": { "toolCallId": "t1" },
+                "options": [{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }] } }),
+        ],
+    );
+    assert_eq!(
+        states(&events),
+        [
+            working(),
+            RunState::Blocked {
+                kind: BlockKind::Permission
+            }
+        ]
+    );
+    assert_eq!(d.quiet_after_ms(), None, "waiting on the user");
+    let answer = d.command(Command::AnswerPermission {
+        request_id: "7".into(),
+        option_id: "allow".into(),
+    });
+    assert!(!answer.expect("answer").is_empty());
+    assert_eq!(d.quiet_after_ms(), None, "the agent has the answer");
+    feed(
+        &mut d,
+        &[update(
+            "s1",
+            json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "in_progress" }),
+        )],
+    );
+    assert_eq!(d.quiet_after_ms(), None, "a tool call is running");
+    assert!(d.on_quiet().is_empty());
+    feed(
+        &mut d,
+        &[
+            update(
+                "s1",
+                json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed" }),
+            ),
+            update("s1", text_chunk("agent_message_chunk", "All good.")),
+        ],
+    );
+    assert_eq!(d.quiet_after_ms(), Some(WOKEN_TURN_QUIET_MS));
+    let events = d.on_quiet();
+    assert_eq!(states(&events), [RunState::Done]);
+    assert!(matches!(events.last(), Some(Event::TurnCompleted)));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ItemCompleted {
+            status: ItemStatus::Completed,
+            ..
+        }
+    )));
+    assert_eq!(d.quiet_after_ms(), None);
+
+    // A reply that ends it after all (another client's prompt) is no second end.
+    let events = feed(&mut d, &[result("other-9", json!({ "stopReason": "end_turn" }))]);
+    assert!(events.is_empty(), "{events:?}");
+
+    // Another wake opens a new turn, which silence ends again.
+    let events = feed(
+        &mut d,
+        &[update("s1", text_chunk("agent_message_chunk", "Again."))],
+    );
+    assert_eq!(states(&events), [working()]);
+    assert_eq!(d.quiet_after_ms(), Some(WOKEN_TURN_QUIET_MS));
+}
+
+/// opencode 2.3 runs subagents in the background: the call returns at once
+/// with `status: "running"`, the child streams afterwards, and the turn
+/// that started it ends before the child reports.
+#[test]
+fn an_opencode_background_subagent_runs_until_its_child_goes_quiet() {
+    let mut d = ready_copilot();
+    let prompt = one(&d
+        .command(Command::prompt("explore in the background"))
+        .expect("prompt"));
+    let child_meta = json!({ "opencode/child-session": { "id": "ses_child", "parentID": "s1" } });
+    let events = feed(
+        &mut d,
+        &[
+            update(
+                "s1",
+                json!({ "sessionUpdate": "tool_call", "toolCallId": "sub1", "name": "subagent",
+                        "title": "subagent", "kind": "think", "status": "pending", "rawInput": {} }),
+            ),
+            update(
+                "s1",
+                json!({ "sessionUpdate": "tool_call_update", "toolCallId": "sub1", "status": "in_progress",
+                        "rawInput": { "agent": "explore", "description": "Look around", "prompt": "List files" } }),
+            ),
+            update(
+                "s1",
+                json!({ "sessionUpdate": "tool_call_update", "toolCallId": "sub1", "status": "completed",
+                        "content": [{ "type": "content", "content": { "type": "text",
+                            "text": "The subagent is working in the background (sessionID: ses_child)." } }],
+                        "rawOutput": { "metadata": { "sessionID": "ses_child", "status": "running" } } }),
+            ),
+            update("s1", text_chunk("agent_message_chunk", "started")),
+            result(prompt["id"].clone(), json!({ "stopReason": "end_turn" })),
+        ],
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::ItemCompleted { id, .. } if id == "sub1"))
+    );
+    assert_eq!(states(&events).last(), Some(&RunState::Waiting));
+    let running = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::ItemUpdated { id, detail, .. } if id == "sub1" => Some(detail.clone()),
+            _ => None,
+        })
+        .expect("subagent updated");
+    let ItemDetail::Subagent {
+        background,
+        output,
+        child,
+        ..
+    } = running
+    else {
+        panic!("subagent")
+    };
+    assert!(background);
+    assert_eq!(output, None, "the launch notice is no report");
+    assert_eq!(child.as_deref(), Some("ses_child"));
+
+    // The child works on after the turn: under its subagent, without
+    // opening a turn of the parent's.
+    let mut chunk = text_chunk("agent_message_chunk", "Found ");
+    chunk["_meta"] = child_meta.clone();
+    let mut more = text_chunk("agent_message_chunk", "two files.");
+    more["_meta"] = child_meta;
+    let events = feed(&mut d, &[update("s1", chunk), update("s1", more)]);
+    assert!(states(&events).is_empty(), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::ItemStarted { parent: Some(p), .. } if p == "sub1"))
+    );
+    assert_eq!(d.quiet_after_ms(), Some(WOKEN_TURN_QUIET_MS));
+
+    // Quiet: the child is done, its last message the report.
+    let events = d.on_quiet();
+    assert_eq!(states(&events), [RunState::Done]);
+    assert!(!events.iter().any(|e| matches!(e, Event::TurnCompleted)));
+    let done = events
+        .iter()
+        .find_map(|e| match e {
+            Event::ItemCompleted { id, detail, .. } if id == "sub1" => Some(detail.clone()),
+            _ => None,
+        })
+        .expect("subagent completed");
+    let ItemDetail::Subagent { output, status, .. } = done else {
+        panic!("subagent detail")
+    };
+    assert_eq!(output.as_deref(), Some("Found two files."));
+    assert_eq!(status.as_deref(), Some("completed"));
+    assert_eq!(d.quiet_after_ms(), None);
+}
+
 /// An opencode 2.2.7 driver with a session open; its `initialize` result
 /// advertises steering in the top-level `_meta`, beside `agentCapabilities`.
 fn ready_steerable(meta: Value) -> AcpDriver {
@@ -2269,6 +2691,127 @@ fn no_steering_without_the_capability() {
     }
 }
 
+/// An Antigravity driver with a session open, as agy `version` announces itself.
+fn ready_antigravity(version: &str) -> AcpDriver {
+    let mut d = driver(Harness::Antigravity, Start::New);
+    let init = one(&d.handshake());
+    let mut r = init_result(json!({ "loadSession": true }));
+    r["agentInfo"] = json!({ "name": "Antigravity ACP Server", "version": version });
+    feed(&mut d, &[result(init["id"].clone(), r)]);
+    let new = one(&d.poll_transmit());
+    feed(
+        &mut d,
+        &[result(new["id"].clone(), antigravity_session("s1", "default"))],
+    );
+    d.poll_transmit();
+    d.take_events();
+    d
+}
+
+#[test]
+fn antigravity_takes_a_second_prompt_into_the_running_turn() {
+    let mut d = ready_antigravity("1.5.31");
+    let first = one(&d.command(Command::prompt("go")).expect("prompt"));
+    d.take_events();
+    // agy advertises no steering: a second `session/prompt` steers.
+    let second = one(&d.command(Command::prompt("more")).expect("prompt"));
+    assert_eq!(second["method"], "session/prompt");
+    assert_eq!(
+        prompts(&d.take_events()),
+        [("prompt-2".to_owned(), "more".to_owned())]
+    );
+    // The first prompt's answer doesn't end the turn...
+    let events = feed(
+        &mut d,
+        &[
+            update("s1", text_chunk("agent_message_chunk", "one two")),
+            result(first["id"].clone(), json!({ "stopReason": "end_turn" })),
+            update("s1", text_chunk("agent_message_chunk", " three")),
+        ],
+    );
+    assert!(!events.contains(&Event::TurnCompleted), "{events:?}");
+    assert_eq!(states(&events), [working()]);
+    // ...the second's does, once.
+    let events = feed(
+        &mut d,
+        &[result(
+            second["id"].clone(),
+            json!({ "stopReason": "end_turn", "usage": { "inputTokens": 7 } }),
+        )],
+    );
+    assert_eq!(states(&events), [RunState::Done]);
+    assert_eq!(events.iter().filter(|e| **e == Event::TurnCompleted).count(), 1);
+    // Idle again: a normal prompt opens a new turn.
+    let next = one(&d.command(Command::prompt("thanks")).expect("prompt"));
+    assert_eq!(next["method"], "session/prompt");
+    let events = feed(
+        &mut d,
+        &[result(next["id"].clone(), json!({ "stopReason": "end_turn" }))],
+    );
+    assert!(events.contains(&Event::TurnCompleted));
+}
+
+#[test]
+fn a_superseded_reply_still_counts_its_usage() {
+    // The first turn ended just as the second prompt went out: agy answers
+    // the first with its usage and runs the second as the next turn, which
+    // ACC already shows as part of this one.
+    let mut d = ready_antigravity("1.5.31");
+    let first = one(&d.command(Command::prompt("go")).expect("prompt"));
+    let second = one(&d.command(Command::prompt("more")).expect("prompt"));
+    let events = feed(
+        &mut d,
+        &[result(
+            first["id"].clone(),
+            json!({ "stopReason": "end_turn", "usage": { "inputTokens": 5 } }),
+        )],
+    );
+    assert!(!events.contains(&Event::TurnCompleted));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Usage(u) if u.input_tokens == Some(5))),
+        "{events:?}"
+    );
+    let events = feed(
+        &mut d,
+        &[result(second["id"].clone(), json!({ "stopReason": "end_turn" }))],
+    );
+    assert_eq!(states(&events), [RunState::Done]);
+}
+
+#[test]
+fn antigravity_before_1_5_31_queues_a_second_prompt_as_its_own_turn() {
+    let mut d = ready_antigravity("1.5.30");
+    let first = one(&d.command(Command::prompt("go")).expect("prompt"));
+    let second = one(&d.command(Command::prompt("more")).expect("prompt"));
+    assert_eq!(second["method"], "session/prompt");
+    let events = feed(
+        &mut d,
+        &[result(first["id"].clone(), json!({ "stopReason": "end_turn" }))],
+    );
+    assert!(events.contains(&Event::TurnCompleted));
+}
+
+#[test]
+fn steering_survives_a_snapshot_and_reads_the_old_bool() {
+    let restore = |state: Value| serde_json::from_value::<AcpDriver>(state).expect("restore");
+    let second_method = |mut d: AcpDriver| {
+        d.command(Command::prompt("go")).expect("prompt");
+        one(&d.command(Command::prompt("more")).expect("prompt"))["method"].clone()
+    };
+    let agy = ready_antigravity("1.5.31");
+    let state = agy.snapshot().expect("snapshot");
+    assert_eq!(state["steering"], "prompt");
+    assert_eq!(second_method(restore(state)), "session/prompt");
+    // Before `Steering`, a snapshot kept only whether steering was advertised.
+    let mut old = ready_steerable(Value::Null).snapshot().expect("snapshot");
+    old["steering"] = json!(true);
+    assert_eq!(second_method(restore(old.clone())), "_session/steering");
+    old["steering"] = json!(false);
+    assert_eq!(second_method(restore(old)), "session/prompt");
+}
+
 #[test]
 fn system_prompt_rides_on_session_requests_when_advertised() {
     let mut cfg = AcpConfig::new("/tmp", Start::New);
@@ -2329,14 +2872,154 @@ fn system_prompt_on_resume_and_not_without_one() {
 }
 
 #[test]
-fn system_prompt_fails_the_session_when_the_agent_cant_take_it() {
+fn system_prompt_rides_on_fork_and_antigravity_meta_counts() {
+    let mut cfg = AcpConfig::new("/tmp", Start::New);
+    cfg.system_prompt = Some("Be brief.".into());
+    let mut d = AcpDriver::new(Harness::Antigravity, cfg);
+    let init = one(&d.handshake());
+    // agy 1.5.25 advertises it only under `_meta.antigravity`.
+    let events = feed(
+        &mut d,
+        &[result(
+            init["id"].clone(),
+            init_result(json!({
+                "sessionCapabilities": { "fork": {} },
+                "_meta": { "antigravity": { "systemPrompt": { "append": true } } },
+            })),
+        )],
+    );
+    assert!(!events.iter().any(|e| matches!(e, Event::Notice { .. })));
+    let new = one(&d.poll_transmit());
+    assert_eq!(new["params"]["systemPrompt"]["content"][0]["text"], "Be brief.");
+    feed(
+        &mut d,
+        &[result(new["id"].clone(), antigravity_session("s1", "default"))],
+    );
+    let _ = d.poll_transmit();
+    let fork = one(&d.command(Command::Fork).expect("fork"));
+    assert_eq!(fork["method"], "session/fork");
+    assert_eq!(fork["params"]["sessionId"], "s1");
+    assert_eq!(fork["params"]["systemPrompt"]["mode"], "append");
+    // The prompt itself carries nothing extra.
+    let prompt = one(&d.command(Command::prompt("hi")).expect("prompt"));
+    assert_eq!(prompt["params"]["prompt"][0]["text"], "hi");
+}
+
+#[test]
+fn system_prompt_goes_in_the_first_prompt_when_the_agent_cant_take_it() {
     let mut cfg = AcpConfig::new("/tmp", Start::New);
     cfg.system_prompt = Some("Be brief.".into());
     let mut d = AcpDriver::new(Harness::Opencode, cfg);
     let init = one(&d.handshake());
-    let events = feed(&mut d, &[result(init["id"].clone(), init_result(json!({})))]);
-    assert!(states(&events).contains(&RunState::Error));
-    assert!(d.poll_transmit().is_empty());
+    let events = feed(
+        &mut d,
+        &[result(
+            init["id"].clone(),
+            init_result(json!({ "sessionCapabilities": { "fork": {} } })),
+        )],
+    );
+    assert!(!states(&events).contains(&RunState::Error));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Notice { message } if message.contains("system prompt")))
+    );
+    let new = one(&d.poll_transmit());
+    assert_eq!(new["method"], "session/new");
+    assert!(new["params"].get("systemPrompt").is_none());
+    // A prompt sent before the session opens is the first one, too.
+    assert!(d.command(Command::prompt("hi")).expect("queued").is_empty());
+    feed(
+        &mut d,
+        &[result(new["id"].clone(), opencode_session("s1", "mock/mock-1"))],
+    );
+    let first = sent(&d.poll_transmit())
+        .into_iter()
+        .find(|m| m["method"] == "session/prompt")
+        .expect("first prompt");
+    let injected = "<system-prompt>\nBe brief.\n</system-prompt>\n\nhi";
+    assert_eq!(first["params"]["prompt"][0]["text"], injected);
+    // The user sees what they wrote, even if the agent repeats it.
+    let mut events = d.take_events();
+    events.extend(feed(
+        &mut d,
+        &[
+            update("s1", text_chunk("user_message_chunk", injected)),
+            result(first["id"].clone(), json!({ "stopReason": "end_turn" })),
+        ],
+    ));
+    assert_eq!(prompts(&events), [("prompt-1".to_owned(), "hi".to_owned())]);
+    // Only the first prompt carries it; a fork keeps its history, so it doesn't either.
+    let second = one(&d.command(Command::prompt("more")).expect("prompt"));
+    assert_eq!(second["params"]["prompt"][0]["text"], "more");
+    feed(
+        &mut d,
+        &[result(second["id"].clone(), json!({ "stopReason": "end_turn" }))],
+    );
+    let fork = one(&d.command(Command::Fork).expect("fork"));
+    assert!(fork["params"].get("systemPrompt").is_none());
+    feed(
+        &mut d,
+        &[result(fork["id"].clone(), opencode_session("s2", "mock/mock-1"))],
+    );
+    let _ = d.poll_transmit();
+    let in_fork = one(&d.command(Command::prompt("forked")).expect("prompt"));
+    assert_eq!(in_fork["params"]["prompt"][0]["text"], "forked");
+    feed(
+        &mut d,
+        &[result(in_fork["id"].clone(), json!({ "stopReason": "end_turn" }))],
+    );
+    // /new opens a fresh session, whose first prompt carries it again.
+    let new = one(&d.command(Command::New).expect("new"));
+    feed(
+        &mut d,
+        &[result(new["id"].clone(), opencode_session("s3", "mock/mock-1"))],
+    );
+    let _ = d.poll_transmit();
+    let again = one(&d.command(Command::prompt("x")).expect("prompt"));
+    assert_eq!(
+        again["params"]["prompt"][0]["text"],
+        "<system-prompt>\nBe brief.\n</system-prompt>\n\nx"
+    );
+}
+
+#[test]
+fn a_replayed_first_prompt_hides_the_injected_system_prompt() {
+    let mut cfg = AcpConfig::new(
+        "/tmp",
+        Start::Resume {
+            session_id: "s9".into(),
+        },
+    );
+    cfg.system_prompt = Some("Be brief.".into());
+    let mut d = AcpDriver::new(Harness::Cursor, cfg);
+    let init = one(&d.handshake());
+    feed(
+        &mut d,
+        &[result(
+            init["id"].clone(),
+            init_result(json!({ "loadSession": true })),
+        )],
+    );
+    let load = one(&d.poll_transmit());
+    assert!(load["params"].get("systemPrompt").is_none());
+    let events = feed(
+        &mut d,
+        &[
+            update(
+                "s9",
+                text_chunk(
+                    "user_message_chunk",
+                    "<system-prompt>\nBe brief.\n</system-prompt>\n\nhi",
+                ),
+            ),
+            result(load["id"].clone(), json!({})),
+        ],
+    );
+    assert_eq!(prompts(&events), [("item-1".to_owned(), "hi".to_owned())]);
+    // A loaded session had its first prompt already.
+    let prompt = one(&d.command(Command::prompt("next")).expect("prompt"));
+    assert_eq!(prompt["params"]["prompt"][0]["text"], "next");
 }
 
 /// The `native` of item `id`'s start.
@@ -2358,6 +3041,7 @@ fn session_mcp_servers_ride_along_when_a_session_opens() {
         command: "sh".into(),
         args: vec!["/s.sh".into()],
         env: [("ACC_UI_SESSION".to_owned(), "s1".to_owned())].into(),
+        ..Default::default()
     }];
     let mut d = AcpDriver::new(Harness::Copilot, cfg);
     let init = one(&d.handshake());
@@ -2386,4 +3070,623 @@ fn session_mcp_servers_ride_along_when_a_session_opens() {
         )],
     );
     assert_eq!(one(&d.poll_transmit())["params"]["mcpServers"], json!([]));
+}
+
+fn http_mcp_config() -> AcpConfig {
+    let mut cfg = AcpConfig::new("/home/v/proj", Start::New);
+    cfg.mcp_servers = vec![crate::session::SessionMcpServer {
+        name: "planui".into(),
+        url: Some("https://planui.example/mcp".into()),
+        headers: [("Authorization".to_owned(), "Bearer t".to_owned())].into(),
+        ..Default::default()
+    }];
+    cfg
+}
+
+#[test]
+fn http_mcp_servers_ride_along_when_the_agent_advertises_mcp_capabilities_http() {
+    // Antigravity 1.5.26 advertises `mcpCapabilities.http` in `agy acp`.
+    let mut d = AcpDriver::new(Harness::Antigravity, http_mcp_config());
+    let init = one(&d.handshake());
+    feed(
+        &mut d,
+        &[result(
+            init["id"].clone(),
+            init_result(json!({ "mcpCapabilities": { "http": true, "sse": false } })),
+        )],
+    );
+    let new = one(&d.poll_transmit());
+    assert_eq!(new["method"], "session/new");
+    let http = json!([{ "type": "http", "name": "planui", "url": "https://planui.example/mcp",
+        "headers": [{ "name": "Authorization", "value": "Bearer t" }] }]);
+    assert_eq!(new["params"]["mcpServers"], http);
+    // /new and fork keep them.
+    feed(&mut d, &[result(new["id"].clone(), copilot_session("s1"))]);
+    let _ = d.poll_transmit();
+    let again = sent(&d.command(Command::New).unwrap())
+        .into_iter()
+        .find(|m| m["method"] == "session/new")
+        .unwrap();
+    assert_eq!(again["params"]["mcpServers"], http);
+}
+
+#[test]
+fn http_mcp_servers_fail_the_session_when_the_agent_cant_take_them() {
+    let mut d = AcpDriver::new(Harness::Antigravity, http_mcp_config());
+    let init = one(&d.handshake());
+    let events = feed(
+        &mut d,
+        &[result(
+            init["id"].clone(),
+            init_result(json!({ "mcpCapabilities": { "http": false } })),
+        )],
+    );
+    let message = events
+        .iter()
+        .find_map(|e| match e {
+            Event::StateChanged(s) if s.state == RunState::Error => s.message.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(message.contains("mcpCapabilities.http"), "{message}");
+    assert!(d.poll_transmit().is_empty());
+
+    // A client that joined later refuses to open another session with them.
+    let mut cfg = http_mcp_config();
+    cfg.start = Start::Attach;
+    let mut d = AcpDriver::new(Harness::Antigravity, cfg);
+    feed(
+        &mut d,
+        &[
+            result(json!("other-0"), init_result(json!({}))),
+            result(json!("other-1"), copilot_session("s1")),
+        ],
+    );
+    assert!(matches!(
+        d.command(Command::New),
+        Err(DriverError::Unsupported { .. })
+    ));
+}
+
+// Subagent sessions, stable in ACP schema 1.34. The frames follow the
+// examples on the schema's Subagents page.
+
+fn subagent_update(owner: &str, fields: Value) -> Value {
+    let mut u = json!({ "sessionUpdate": "subagent_update" });
+    u.as_object_mut()
+        .expect("object")
+        .extend(fields.as_object().expect("object").clone());
+    update(owner, u)
+}
+
+fn started<'a>(events: &'a [Event], want: &str) -> (&'a ItemKind, &'a Option<ItemId>, &'a ItemDetail) {
+    events
+        .iter()
+        .find_map(|e| match e {
+            Event::ItemStarted {
+                id,
+                kind,
+                parent,
+                detail,
+                ..
+            } if id == want => Some((kind, parent, detail)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{want} not started in {events:#?}"))
+}
+
+/// The last detail reported for item `want`.
+fn last_detail(events: &[Event], want: &str) -> ItemDetail {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::ItemStarted { id, detail, .. }
+            | Event::ItemUpdated { id, detail, .. }
+            | Event::ItemCompleted { id, detail, .. }
+                if id == want =>
+            {
+                Some(detail.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no detail for {want}"))
+}
+
+fn completed(events: &[Event], want: &str) -> Option<ItemStatus> {
+    events.iter().find_map(|e| match e {
+        Event::ItemCompleted { id, status, .. } if id == want => Some(*status),
+        _ => None,
+    })
+}
+
+#[test]
+fn handshake_advertises_subagent_sessions() {
+    let mut d = driver(Harness::Copilot, Start::New);
+    let init = one(&d.handshake());
+    assert_eq!(init["params"]["clientCapabilities"]["subagents"], json!({}));
+}
+
+#[test]
+fn announced_child_runs_under_its_task_call() {
+    let mut d = ready_copilot();
+    let ev = feed(
+        &mut d,
+        &[
+            update(
+                "s1",
+                json!({ "sessionUpdate": "tool_call", "toolCallId": "call_001", "title": "Task", "kind": "other",
+                    "status": "in_progress",
+                    "rawInput": { "subagent_type": "investigator", "description": "Investigate Windows tests",
+                        "prompt": "Find out why the integration tests fail on Windows." } }),
+            ),
+            subagent_update(
+                "s1",
+                json!({ "sessionId": "sess_child_1", "title": "Test investigator",
+                    "description": "Investigates platform-specific test failures.", "capabilities": { "cancel": {} } }),
+            ),
+            subagent_update(
+                "s1",
+                json!({ "sessionId": "sess_child_1", "state": { "state": "running" } }),
+            ),
+            // The child's own tool call reuses an id of the parent's.
+            update(
+                "sess_child_1",
+                json!({ "sessionUpdate": "tool_call", "toolCallId": "call_001", "title": "Run the integration tests",
+                    "kind": "execute", "status": "pending" }),
+            ),
+            json!({ "jsonrpc": "2.0", "id": 12, "method": "session/request_permission", "params": {
+                "sessionId": "sess_child_1", "toolCall": { "toolCallId": "call_001" },
+                "options": [
+                    { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "reject-once", "name": "Reject", "kind": "reject_once" } ] } }),
+        ],
+    );
+    let (kind, _, _) = started(&ev, "call_001");
+    assert_eq!(*kind, ItemKind::Subagent);
+    let (kind, parent, _) = started(&ev, "sess_child_1/call_001");
+    assert_eq!(*kind, ItemKind::CommandExecution);
+    assert_eq!(parent.as_deref(), Some("call_001"));
+    let ItemDetail::Subagent { child, status, .. } = last_detail(&ev, "call_001") else {
+        panic!("subagent")
+    };
+    assert_eq!(child.as_deref(), Some("sess_child_1"));
+    assert_eq!(status.as_deref(), Some("running"));
+    let asked = ev.iter().find_map(|e| match e {
+        Event::PermissionRequested { item_id, .. } => Some(item_id.clone()),
+        _ => None,
+    });
+    assert_eq!(asked, Some(Some("sess_child_1/call_001".to_owned())));
+
+    let ev = feed(
+        &mut d,
+        &[
+            update(
+                "sess_child_1",
+                json!({ "sessionUpdate": "tool_call_update", "toolCallId": "call_001", "status": "completed" }),
+            ),
+            update(
+                "sess_child_1",
+                text_chunk("agent_message_chunk", "The temp path is wrong."),
+            ),
+            subagent_update(
+                "s1",
+                json!({ "sessionId": "sess_child_1", "state": { "state": "idle", "stopReason": "end_turn" } }),
+            ),
+            update(
+                "s1",
+                json!({ "sessionUpdate": "tool_call_update", "toolCallId": "call_001", "status": "completed",
+                    "content": [ { "type": "session", "sessionId": "sess_child_1" },
+                        { "type": "content", "content": { "type": "text", "text": "The temp path is wrong." } } ] }),
+            ),
+        ],
+    );
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, Event::PermissionResolved { request_id } if request_id == "12"))
+    );
+    assert_eq!(
+        completed(&ev, "sess_child_1/call_001"),
+        Some(ItemStatus::Completed)
+    );
+    let message = ev.iter().find_map(|e| match e {
+        Event::ItemStarted {
+            kind: ItemKind::AgentMessage,
+            parent,
+            ..
+        } => Some(parent.clone()),
+        _ => None,
+    });
+    assert_eq!(message, Some(Some("call_001".to_owned())));
+    assert_eq!(completed(&ev, "call_001"), Some(ItemStatus::Completed));
+    let ItemDetail::Subagent {
+        agent,
+        output,
+        status,
+        ..
+    } = last_detail(&ev, "call_001")
+    else {
+        panic!("subagent")
+    };
+    assert_eq!(agent.as_deref(), Some("investigator"));
+    assert_eq!(status.as_deref(), Some("idle"));
+    assert_eq!(output.as_deref(), Some("The temp path is wrong."));
+}
+
+#[test]
+fn child_without_a_tool_call_follows_its_work_state() {
+    let mut d = ready_copilot();
+    let ev = feed(
+        &mut d,
+        &[
+            subagent_update(
+                "s1",
+                json!({ "sessionId": "sess_child_1", "title": "Test investigator",
+                    "description": "Investigates platform-specific test failures." }),
+            ),
+            update(
+                "sess_child_1",
+                json!({ "sessionUpdate": "session_message", "messageId": "msg_from_parent_1",
+                    "senderSessionId": "s1", "recipientSessionId": "sess_child_1", "senderMessageId": "msg_to_child_1",
+                    "content": [ { "type": "text", "text": "Find out why the integration tests fail on Windows." } ] }),
+            ),
+            subagent_update(
+                "s1",
+                json!({ "sessionId": "sess_child_1", "state": { "state": "running" } }),
+            ),
+            // Its own subagent nests under it.
+            subagent_update(
+                "sess_child_1",
+                json!({ "sessionId": "sess_grandchild", "title": "Log reader" }),
+            ),
+            // The report comes back to the parent, streamed.
+            update(
+                "s1",
+                json!({ "sessionUpdate": "session_message", "messageId": "report_1",
+                    "senderSessionId": "sess_child_1", "recipientSessionId": "s1" }),
+            ),
+            update(
+                "s1",
+                json!({ "sessionUpdate": "session_message_chunk", "messageId": "report_1",
+                    "content": { "type": "text", "text": "Tests fail " } }),
+            ),
+            update(
+                "s1",
+                json!({ "sessionUpdate": "session_message_chunk", "messageId": "report_1",
+                    "content": { "type": "text", "text": "on path length." } }),
+            ),
+        ],
+    );
+    let (kind, parent, _) = started(&ev, "subagent:sess_child_1");
+    assert_eq!((*kind, parent.as_deref()), (ItemKind::Subagent, None));
+    let (kind, parent, _) = started(&ev, "subagent:sess_grandchild");
+    assert_eq!(
+        (*kind, parent.as_deref()),
+        (ItemKind::Subagent, Some("subagent:sess_child_1"))
+    );
+    let ItemDetail::Subagent {
+        tool,
+        agent,
+        description,
+        prompt,
+        child,
+        status,
+        output,
+        ..
+    } = last_detail(&ev, "subagent:sess_child_1")
+    else {
+        panic!("subagent")
+    };
+    assert_eq!(tool, "subagent_update");
+    assert_eq!(agent.as_deref(), Some("Test investigator"));
+    assert_eq!(description, "Investigates platform-specific test failures.");
+    assert_eq!(
+        prompt.as_deref(),
+        Some("Find out why the integration tests fail on Windows.")
+    );
+    assert_eq!(child.as_deref(), Some("sess_child_1"));
+    assert_eq!(status.as_deref(), Some("running"));
+    assert_eq!(output.as_deref(), Some("Tests fail on path length."));
+    // Messages between sessions aren't the user's.
+    assert!(!ev.iter().any(|e| matches!(
+        e,
+        Event::ItemStarted {
+            kind: ItemKind::UserMessage,
+            ..
+        }
+    )));
+
+    // A failure ends the child's work, not the child.
+    let ev = feed(
+        &mut d,
+        &[subagent_update(
+            "s1",
+            json!({ "sessionId": "sess_child_1", "state": { "state": "idle", "stopReason": "error",
+                "error": { "code": -32000, "message": "Authentication required" } } }),
+        )],
+    );
+    assert_eq!(completed(&ev, "subagent:sess_child_1"), Some(ItemStatus::Failed));
+    let ItemDetail::Subagent { status, .. } = last_detail(&ev, "subagent:sess_child_1") else {
+        panic!("subagent")
+    };
+    assert_eq!(status.as_deref(), Some("error"));
+    assert!(
+        states(&ev).is_empty(),
+        "a child's state isn't the session's: {ev:#?}"
+    );
+
+    // More work for the same child starts its item again.
+    let ev = feed(
+        &mut d,
+        &[subagent_update(
+            "s1",
+            json!({ "sessionId": "sess_child_1", "state": { "state": "running" } }),
+        )],
+    );
+    let (kind, _, _) = started(&ev, "subagent:sess_child_1");
+    assert_eq!(*kind, ItemKind::Subagent);
+}
+
+#[test]
+fn session_message_without_known_participants_stays_native() {
+    let mut d = ready_copilot();
+    let ev = feed(
+        &mut d,
+        &[
+            subagent_update("s1", json!({ "sessionId": "sess_child_1" })),
+            update(
+                "sess_child_1",
+                json!({ "sessionUpdate": "session_message", "messageId": "m1",
+                    "content": [ { "type": "text", "text": "From somewhere" } ] }),
+            ),
+        ],
+    );
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, Event::Native { kind, .. } if kind == "session_message"))
+    );
+    let ItemDetail::Subagent { prompt, .. } = last_detail(&ev, "subagent:sess_child_1") else {
+        panic!("subagent")
+    };
+    assert_eq!(prompt, None);
+}
+
+#[test]
+fn updates_of_an_unannounced_session_are_ignored() {
+    let mut d = ready_copilot();
+    let ev = feed(
+        &mut d,
+        &[update("sess_other", text_chunk("agent_message_chunk", "hi"))],
+    );
+    assert!(
+        !ev.iter().any(|e| matches!(e, Event::ItemStarted { .. })),
+        "{ev:#?}"
+    );
+}
+
+fn error_reply(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// A resuming driver that has sent `session/load` (or `session/resume`).
+fn resuming(harness: Harness, caps: Value) -> (AcpDriver, Value) {
+    let mut d = driver(
+        harness,
+        Start::Resume {
+            session_id: "gone".into(),
+        },
+    );
+    d.handshake();
+    feed(&mut d, &[result("acc-0", init_result(caps))]);
+    let open = one(&d.poll_transmit());
+    (d, open)
+}
+
+#[test]
+fn a_session_the_agent_does_not_have_is_reported_as_not_found() {
+    // Antigravity 1.5.15 answers an unknown id with -32002.
+    for (caps, method) in [
+        (json!({ "loadSession": true }), "session/load"),
+        (
+            json!({ "sessionCapabilities": { "resume": {} } }),
+            "session/resume",
+        ),
+    ] {
+        let (mut d, open) = resuming(Harness::Antigravity, caps);
+        assert_eq!(open["method"], method);
+        let events = feed(
+            &mut d,
+            &[error_reply(
+                open["id"].clone(),
+                -32002,
+                "Resource not found: gone",
+            )],
+        );
+        let Some(Event::StateChanged(s)) = events.first() else {
+            panic!("{events:?}")
+        };
+        assert_eq!(s.state, RunState::Error);
+        assert_eq!(s.message.as_deref(), Some("the harness has no session gone"));
+        assert_eq!(d.failure(), Some(DriverError::SessionNotFound("gone".into())));
+        assert!(!d.replaying);
+        // It survives a snapshot.
+        let back: AcpDriver = serde_json::from_value(d.snapshot().expect("snapshot")).expect("restore");
+        assert_eq!(back.failure(), d.failure());
+    }
+
+    // Other errors (and Antigravity before 1.5.15, which said -32603) stay generic.
+    let (mut d, open) = resuming(Harness::Antigravity, json!({ "loadSession": true }));
+    let events = feed(
+        &mut d,
+        &[error_reply(open["id"].clone(), -32603, "Internal error")],
+    );
+    assert_eq!(states(&events), [RunState::Error]);
+    assert_eq!(d.failure(), None);
+    // -32002 for a new session isn't about a session to resume.
+    let mut d = driver(Harness::Antigravity, Start::New);
+    d.handshake();
+    feed(&mut d, &[result("acc-0", init_result(json!({})))]);
+    let new = one(&d.poll_transmit());
+    feed(&mut d, &[error_reply(new["id"].clone(), -32002, "nope")]);
+    assert_eq!(d.failure(), None);
+}
+
+#[test]
+fn a_prompt_asked_again_while_loading_still_waits_after_the_reply() {
+    // Antigravity 1.5.15 replays history, asks the running session's open
+    // prompts again, and only then answers `session/load`.
+    let (mut d, open) = resuming(Harness::Antigravity, json!({ "loadSession": true }));
+    let events = feed(
+        &mut d,
+        &[
+            update("gone", text_chunk("user_message_chunk", "clean up")),
+            update(
+                "gone",
+                json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "rm -rf build", "kind": "execute" }),
+            ),
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+            "sessionId": "gone", "toolCall": { "toolCallId": "t1", "title": "rm -rf build", "kind": "execute" },
+            "options": [{ "optionId": "allow-once", "name": "Allow", "kind": "allow_once" }] } }),
+            result(open["id"].clone(), antigravity_session("gone", "default")),
+        ],
+    );
+    assert_eq!(
+        states(&events),
+        [RunState::Blocked {
+            kind: BlockKind::Permission
+        }],
+        "the replay is not live work and the reply doesn't clear the prompt"
+    );
+    assert!(events.iter().any(|e| matches!(e, Event::SessionStarted { .. })));
+    let answer = one(&d
+        .command(Command::AnswerPermission {
+            request_id: "7".into(),
+            option_id: "allow-once".into(),
+        })
+        .expect("answer"));
+    assert_eq!(answer["id"], 7);
+    assert_eq!(answer["result"]["outcome"]["optionId"], "allow-once");
+
+    // Without a prompt waiting, the reply leaves the session idle.
+    let (mut d, open) = resuming(Harness::Antigravity, json!({ "loadSession": true }));
+    let events = feed(
+        &mut d,
+        &[
+            update("gone", text_chunk("user_message_chunk", "hi")),
+            result(open["id"].clone(), antigravity_session("gone", "default")),
+        ],
+    );
+    assert_eq!(states(&events), [RunState::Idle]);
+}
+
+/// An open Antigravity session `s1`: config options for mode, legacy
+/// `modes`/`models` when `legacy`.
+fn open_antigravity_with(legacy: bool) -> AcpDriver {
+    let mut d = driver(Harness::Antigravity, Start::New);
+    let init = one(&d.handshake());
+    feed(&mut d, &[result(init["id"].clone(), init_result(json!({})))]);
+    let new = one(&d.poll_transmit());
+    let session = if legacy {
+        json!({ "sessionId": "s1",
+            "modes": { "currentModeId": "default",
+                "availableModes": [{ "id": "default", "name": "Default" }, { "id": "auto", "name": "Auto" }] },
+            "models": { "currentModelId": "m1",
+                "availableModels": [{ "modelId": "m1" }, { "modelId": "m2" }] } })
+    } else {
+        antigravity_session("s1", "default")
+    };
+    feed(&mut d, &[result(new["id"].clone(), session)]);
+    d.poll_transmit();
+    d
+}
+
+fn set_option(d: &mut AcpDriver, id: OptionId, value: &str) -> Value {
+    one(&d
+        .command(Command::SetOption {
+            id,
+            value: value.into(),
+        })
+        .expect("set"))
+}
+
+#[test]
+fn a_session_lost_while_open_is_reported_as_not_found() {
+    // Antigravity 1.5.23 checks the session first and answers -32002 for one
+    // it doesn't have (it used to say -32602, like a bad prompt or option).
+    type Send = fn(&mut AcpDriver) -> Value;
+    let cases: [(bool, &str, Send); 4] = [
+        (false, "session/prompt", |d| {
+            one(&d.command(Command::prompt("go")).expect("prompt"))
+        }),
+        (false, "session/set_config_option", |d| {
+            set_option(d, OptionId::Mode, "auto")
+        }),
+        (true, "session/set_mode", |d| {
+            set_option(d, OptionId::Mode, "auto")
+        }),
+        (true, "session/set_model", |d| {
+            set_option(d, OptionId::Model, "m2")
+        }),
+    ];
+    for (legacy, method, send) in cases {
+        let mut d = open_antigravity_with(legacy);
+        let req = send(&mut d);
+        assert_eq!(req["method"], method);
+        let events = feed(
+            &mut d,
+            &[error_reply(req["id"].clone(), -32002, "Resource not found: s1")],
+        );
+        let errors: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::StateChanged(s) => Some((s.state.clone(), s.message.clone())),
+                _ => None,
+            })
+            .filter(|(s, _)| *s == RunState::Error)
+            .collect();
+        assert_eq!(
+            errors,
+            [(RunState::Error, Some("the harness has no session s1".to_owned()))],
+            "{method}: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Notice { .. })),
+            "{method}: not a rejected option: {events:?}"
+        );
+        assert_eq!(
+            events.last() == Some(&Event::TurnCompleted),
+            method == "session/prompt",
+            "{method}: {events:?}"
+        );
+        assert_eq!(
+            d.failure(),
+            Some(DriverError::SessionNotFound("s1".into())),
+            "{method}"
+        );
+        let back: AcpDriver = serde_json::from_value(d.snapshot().expect("snapshot")).expect("restore");
+        assert_eq!(back.failure(), d.failure());
+    }
+
+    // -32602 (Antigravity before 1.5.23) stays a failed prompt or a
+    // rejected option.
+    let mut d = open_antigravity_with(false);
+    let prompt = one(&d.command(Command::prompt("go")).expect("prompt"));
+    let events = feed(
+        &mut d,
+        &[error_reply(prompt["id"].clone(), -32602, "Invalid params")],
+    );
+    assert!(states(&events).contains(&RunState::Error));
+    assert_eq!(d.failure(), None);
+    let set = set_option(&mut d, OptionId::Mode, "auto");
+    let events = feed(
+        &mut d,
+        &[error_reply(set["id"].clone(), -32602, "Invalid params")],
+    );
+    assert_eq!(
+        events,
+        [Event::Notice {
+            message: "Couldn't change the setting: Invalid params".into()
+        }]
+    );
+    assert_eq!(d.failure(), None);
 }

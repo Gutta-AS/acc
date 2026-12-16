@@ -33,6 +33,14 @@ pub enum Error {
     NotResumable(String),
     #[error("remote script failed (exit {code:?}): {stderr}")]
     Remote { code: Option<u32>, stderr: String },
+    /// The launch required a sandbox ([`acc_core::session::LaunchRequest::require_sandbox`])
+    /// and the host couldn't apply one, so the harness never started. Says why.
+    #[error("the host can't sandbox the session: {0}")]
+    SandboxUnavailable(String),
+    /// The launch request was refused before anything ran (a bad MCP server,
+    /// spend cap, worktree name...).
+    #[error("invalid launch request: {0}")]
+    Request(String),
     #[cfg(feature = "drivers")]
     #[error(transparent)]
     Driver(#[from] DriverError),

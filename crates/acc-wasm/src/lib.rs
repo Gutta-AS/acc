@@ -27,10 +27,14 @@ use acc_core::state::SessionState;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
+#[cfg(feature = "accounts")]
+pub mod accounts;
 #[cfg(feature = "loadout")]
 pub mod loadout;
 pub mod session;
 
+#[cfg(feature = "accounts")]
+pub use accounts::*;
 #[cfg(feature = "loadout")]
 pub use loadout::*;
 pub use session::*;
@@ -43,6 +47,8 @@ export interface HarnessInfo {
   harness: HarnessId;
   id: string;
   program: string;
+  /** Every name the harness can be installed as, `program` first (Cursor: `agent`, `cursor-agent`, `grok`). */
+  programs: string[];
   display_name: string;
   native_acp: boolean;
 }
@@ -93,7 +99,7 @@ export interface LaunchSpec {
   program: string;
   args: string[];
   env: [string, string][];
-  protocol: "claude_stream_json" | "codex_app_server" | "acp" | "pi_rpc" | "opencode_http";
+  protocol: "claude_stream_json" | "codex_app_server" | "acp" | "pi_rpc";
   sandbox?: SandboxRules | null;
 }
 
@@ -102,6 +108,8 @@ export type RunState =
   | { state: "working"; progress: number | null }
   | { state: "blocked"; kind: "permission" | "question" | "auth" }
   | { state: "done" }
+  /** The turn ended, but background work (a background subagent) will start another on its own. */
+  | { state: "waiting" }
   | { state: "error" }
   | { state: "exited" };
 
@@ -184,8 +192,12 @@ export interface Item {
   started_at_ms?: number;
   /** When the harness says the item finished, ms since the Unix epoch. */
   completed_at_ms?: number;
+  /** The session log's length once the line that began the item was read. */
+  log_offset?: number;
   /** ACC's refs to the images a user message carried (absent without images). */
   images?: ImageRef[];
+  /** Who decided whether this tool call runs without asking, when anyone says. */
+  approval?: Approval;
 }
 
 /** An image a user message carried, without its bytes. */
@@ -240,11 +252,31 @@ export interface HostEvent {
   offset: number;
 }
 
+/** Who decided whether a tool call runs, and why, as far as anyone says. */
+export interface Approval {
+  /** `agent`: the harness approved it on its own; `user`: it escalated to a
+   * person; `policy`: one of ACC's policy rules answered. */
+  approved_by: "agent" | "user" | "policy";
+  /** The harness's own name for what made it decide (Antigravity's trigger type, e.g. `default_fallback`). */
+  trigger?: string;
+  /** The harness's permission mode it decided in (`auto`, `accept-edits`). */
+  mode?: string;
+}
+
 export interface PermissionOption {
   id: string;
   label: string;
   /** What answering with it does, when the harness says. */
   kind?: "allow_once" | "allow_always" | "reject_once" | "reject_always";
+}
+
+/** One way the agent offers to log in; run it with `{ type: "authenticate" }`. */
+export interface AuthMethod {
+  id: string;
+  name: string;
+  description?: string;
+  /** A login command to run in a terminal on the agent's host first (ACP `_meta["terminal-auth"]`). */
+  terminal?: { command: string; args?: string[]; env?: Record<string, string>; label?: string };
 }
 
 export interface PolicyRule {
@@ -275,12 +307,16 @@ export interface UsageRecord {
   buckets: { start_ms: number; spend: Spend }[];
   quota?: Quota;
   quota_at_ms?: number;
+  /** The account profile the session ran under. */
+  profile?: string;
 }
 
 export interface UsageRollup {
   total: Spend;
   accounts: {
     harness: HarnessId;
+    /** The account profile its sessions ran under; absent for the default login. */
+    profile?: string;
     account: string | null;
     plan: string | null;
     sessions: number;
@@ -326,7 +362,13 @@ export type Event =
       detail?: ItemDetail;
       /** The harness's own tool input or request parameters; a question's questions. */
       native?: unknown;
+      /** Who the harness says decides it (`user` when its auto review escalated the call). */
+      approval?: Approval;
     }
+  /** Who decided whether a tool item runs without asking; becomes its `approval`. */
+  | { type: "item_approval"; id: string; approval: Approval }
+  /** The agent needs a login before the session opens (state is blocked on auth). */
+  | { type: "auth_required"; message: string; methods: AuthMethod[] }
   | { type: "permission_resolved"; request_id: string }
   | ({ type: "usage" } & Usage)
   | ({ type: "quota" } & Quota)
@@ -334,8 +376,11 @@ export type Event =
   | { type: "commands_changed" }
   | { type: "options_changed" }
   | { type: "notice"; message: string }
+  | ({ type: "panel" } & Panel)
   | ({ type: "plan" } & Plan)
   | { type: "plan_removed"; id: string }
+  /** The turn's aggregated unified diff so far; a newer one replaces it. */
+  | { type: "turn_diff"; turn_id?: string; diff: string }
   | { type: "turn_completed" }
   | { type: "exited"; code: number | null }
   | { type: "unrecognized"; raw: string }
@@ -344,7 +389,9 @@ export type Event =
 export type OptionId = "model" | "effort" | "mode" | "permission";
 
 export type Command =
-  | { type: "prompt"; text: string }
+  /** `synthetic`: relayed, not typed by the user (another session, a script,
+   * a fan-in); Claude gets it as `isSynthetic`, other harnesses ignore it. */
+  | { type: "prompt"; text: string; attachments?: Attachment[]; synthetic?: boolean }
   | { type: "interrupt" }
   | { type: "compact"; hint?: string | null }
   | { type: "new" }
@@ -355,8 +402,53 @@ export type Command =
   | { type: "set_option"; id: OptionId; value: string }
   | { type: "answer_permission"; request_id: string; option_id: string }
   | { type: "invoke"; name: string; args: string }
+  /** Log in with one of `auth_required`'s methods (ACP agents only). */
+  | { type: "authenticate"; method_id: string }
   | { type: "refresh" }
-  | { type: "handoff"; harness: HarnessId; prompt?: string | null };
+  | { type: "handoff"; harness: HarnessId; prompt?: string | null }
+  /** Continue under another account profile (`null`: the default login); a detached session answers with a relaunch. */
+  | { type: "switch_account"; account?: string | null };
+
+/** The agent's to-do list (Codex's turn plan, ACP's plan, Claude's `TodoWrite`). A newer plan replaces the old one. */
+export interface Plan {
+  entries: { content: string; status: "pending" | "in_progress" | "completed"; priority?: "high" | "medium" | "low" }[];
+  /** Why the plan is what it is, when the harness says (Codex). */
+  explanation?: string;
+}
+
+/** A button: runs `{ type: "invoke", name: command, args }`. With `prompt`, ask for text first and append it to `args` after a space. */
+export interface PanelAction {
+  label: string;
+  command: string;
+  args: string;
+  prompt?: string;
+  destructive?: boolean;
+}
+
+/** What a TUI would show in a dialog (MCP servers, status, rules). A newer panel with the same `id` replaces the old one. */
+export interface Panel {
+  /** The palette entry it answers, e.g. `mcp`. */
+  id: string;
+  title: string;
+  sections: {
+    title?: string;
+    rows: { label: string; value?: string; detail?: string; actions?: PanelAction[] }[];
+    actions?: PanelAction[];
+  }[];
+}
+
+/** An image sent with a prompt, inline. */
+export interface Attachment {
+  /** `image/png`, `image/jpeg`, `image/gif` or `image/webp`. */
+  media_type: string;
+  /** Standard base64 with padding. */
+  data: string;
+}
+
+/** What a palette entry needs before it is invoked; the answer is `args`. */
+export type CommandInput =
+  | { kind: "option"; id: OptionId }
+  | { kind: "choice"; choices: { value: string; label: string; description?: string }[]; required: boolean };
 
 export interface CommandEntry {
   name: string;
@@ -367,12 +459,17 @@ export interface CommandEntry {
     | { exec: "text" }
     | { exec: "rpc"; method: string }
     | { exec: "endpoint"; method: string; path: string }
-    | { exec: "skill_item" };
+    | { exec: "skill_item" }
+    /** Only the harness's own TUI can run it; open the TUI instead. */
+    | { exec: "terminal" };
+  input?: CommandInput;
 }
 
 export interface OptionDef {
   id: OptionId;
   values: string[];
+  /** Display names for `values`, in order, where the harness gives them. */
+  labels?: string[];
   current: string | null;
   apply: "live" | "next_turn" | "restart";
 }
@@ -420,6 +517,7 @@ struct HarnessInfo {
     harness: Harness,
     id: &'static str,
     program: &'static str,
+    programs: &'static [&'static str],
     display_name: &'static str,
     native_acp: bool,
 }
@@ -433,6 +531,7 @@ pub fn harnesses() -> Result<JsValue, JsError> {
             harness: *h,
             id: h.id(),
             program: h.program(),
+            programs: h.programs(),
             display_name: h.display_name(),
             native_acp: h.native_acp(),
         })
@@ -560,6 +659,22 @@ impl Session {
     ) -> Result<Vec<u8>, JsError> {
         let cmd: Command = from_js(command, "command")?;
         self.inner.send(cmd).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    /// When to call `tick` next (`Date.now()` time), or undefined while
+    /// nothing waits for the harness to fall silent. Ask again after every
+    /// `receive` and `send`.
+    #[wasm_bindgen(js_name = nextTickMs)]
+    pub fn next_tick_ms(&self) -> Option<f64> {
+        self.inner.next_tick_ms().map(|t| t as f64)
+    }
+
+    /// Acts on the time: once the harness has been silent long enough,
+    /// returns what that means, such as a turn that background work woke
+    /// (with no prompt to reply to) completing. Cheap to call early.
+    #[wasm_bindgen(unchecked_return_type = "Event[]")]
+    pub fn tick(&mut self, now_ms: f64) -> Result<JsValue, JsError> {
+        to_js(&self.inner.tick(ms(now_ms)))
     }
 
     /// The harness process ended; returns the events to show for it.

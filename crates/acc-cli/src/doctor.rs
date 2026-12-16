@@ -22,7 +22,7 @@ pub fn name(h: Harness) -> String {
 /// How `version` compares with the versions ACC was tested with, as a
 /// note for the end of a line (empty when it is in the tested range).
 pub fn compat_note(h: Harness, version: &str) -> String {
-    let (min, max) = h.tested_versions();
+    let (min, max) = h.tested_versions_for(version);
     match h.compat(version) {
         Compat::Tested => String::new(),
         Compat::Newer => format!(" (newer than tested: {min} to {max})"),
@@ -33,16 +33,28 @@ pub fn compat_note(h: Harness, version: &str) -> String {
 
 pub fn doctor() -> ExitCode {
     println!("harnesses");
+    let logins = crate::accounts::local_status();
     for h in Harness::ALL {
-        match version(h.program(), "--version") {
-            Some(v) => println!(
-                "  ✓ {:<9} {:<9} {v:<32} try: acc run {}{}",
+        // Whether it is signed in, from `acc accounts`.
+        let login = crate::accounts::find(&logins, h).map_or_else(String::new, |s| {
+            let (mark, state) = crate::accounts::state_text(s);
+            // The reason is in `acc accounts`.
+            let state = state.split(':').next().unwrap_or_default();
+            format!("{mark} {state:<11}")
+        });
+        let found = h
+            .programs()
+            .iter()
+            .find_map(|p| version(p, "--version").map(|v| (*p, v)));
+        match found {
+            Some((program, v)) => println!(
+                "  ✓ {:<9} {:<12} {v:<32} {login:<13} try: acc run {}{}",
                 name(h),
-                h.program(),
+                program,
                 name(h),
                 compat_note(h, &v)
             ),
-            None => println!("  · {:<9} {:<9} not found", name(h), h.program()),
+            None => println!("  · {:<9} {:<12} not found", name(h), h.programs().join("/")),
         }
     }
     println!("sandbox");

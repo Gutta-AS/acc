@@ -82,6 +82,36 @@ fn resume_uses_thread_resume() {
     assert_eq!(msgs[2]["params"]["threadId"], THREAD);
 }
 
+/// Approvals go to the user (ACC), never Codex's automatic reviewer, on
+/// every thread ACC opens: start, resume, new and fork.
+#[test]
+fn every_thread_routes_approvals_to_the_user() {
+    let reviewer = |msg: &Value| msg["params"]["approvalsReviewer"].clone();
+    let mut d = CodexDriver::new(CodexConfig {
+        approval_policy: Some("on-request".into()),
+        ..CodexConfig::default()
+    });
+    let start = sent(&d.handshake());
+    assert_eq!(start[2]["method"], "thread/start");
+    assert_eq!(start[2]["params"]["approvalPolicy"], "on-request");
+    assert_eq!(reviewer(&start[2]), "user");
+
+    let mut d = CodexDriver::new(CodexConfig {
+        resume: Some(THREAD.into()),
+        ..CodexConfig::default()
+    });
+    let resume = sent(&d.handshake());
+    assert_eq!(resume[2]["method"], "thread/resume");
+    assert_eq!(reviewer(&resume[2]), "user");
+
+    let mut d = started();
+    let new = sent(&d.command(Command::New).unwrap());
+    assert_eq!(reviewer(&new[0]), "user");
+    let fork = sent(&d.command(Command::Fork).unwrap());
+    assert_eq!(fork[0]["method"], "thread/fork");
+    assert_eq!(reviewer(&fork[0]), "user");
+}
+
 #[test]
 fn thread_name_is_the_title() {
     let mut d = CodexDriver::new(CodexConfig {
@@ -204,6 +234,35 @@ fn recorded_turn_streams_user_item_and_retry_state() {
     );
     let interrupt = sent(&d.command(Command::Interrupt).unwrap());
     assert_eq!(interrupt[0]["method"], "turn/interrupt");
+}
+
+#[test]
+fn mode_switch_keeps_developer_instructions() {
+    let mut d = CodexDriver::new(CodexConfig {
+        developer_instructions: Some("be terse".into()),
+        ..CodexConfig::default()
+    });
+    d.handshake();
+    replay(&mut d, HANDSHAKE);
+    d.command(Command::SetOption {
+        id: OptionId::Mode,
+        value: "plan".into(),
+    })
+    .unwrap();
+    let msgs = sent(&d.command(Command::prompt("go")).unwrap());
+    let settings = &msgs[0]["params"]["collaborationMode"]["settings"];
+    assert_eq!(settings["developer_instructions"], "be terse");
+
+    // Without instructions configured, the field stays null.
+    let mut d = started();
+    d.command(Command::SetOption {
+        id: OptionId::Mode,
+        value: "plan".into(),
+    })
+    .unwrap();
+    let msgs = sent(&d.command(Command::prompt("go")).unwrap());
+    let settings = &msgs[0]["params"]["collaborationMode"]["settings"];
+    assert!(settings["developer_instructions"].is_null());
 }
 
 #[test]
@@ -399,6 +458,69 @@ fn model_not_found_is_final_and_named() {
     assert_eq!(turn_error(&err).as_deref(), Some("No capacity for this model"));
     let err = json!({"message": "", "codexErrorInfo": "sessionBudgetExceeded"});
     assert_eq!(turn_error(&err).as_deref(), Some("Session budget reached"));
+    let err = json!({"message": "", "codexErrorInfo": "bioPolicy"});
+    assert_eq!(turn_error(&err).as_deref(), Some("Blocked by usage policy"));
+    let err = json!({"message": "", "codexErrorInfo": "cyberPolicy"});
+    assert_eq!(turn_error(&err).as_deref(), Some("Blocked by usage policy"));
+    for (kind, scope) in [
+        ("apiKeySpendLimitExceeded", "API key"),
+        ("projectSpendLimitExceeded", "project"),
+        ("organizationSpendLimitExceeded", "organization"),
+    ] {
+        let err = json!({"message": "", "codexErrorInfo": kind});
+        let want = format!("API spend limit reached ({scope})");
+        assert_eq!(turn_error(&err).as_deref(), Some(want.as_str()));
+    }
+}
+
+#[test]
+fn bio_policy_failure_is_final_and_named() {
+    let mut d = started();
+    let events = feed(
+        &mut d,
+        json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": "t1", "status": "failed",
+        "error": {"message": "This request was flagged", "codexErrorInfo": "bioPolicy"}}}}),
+    );
+    assert!(events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.state == RunState::Error
+            && s.message.as_deref() == Some("Blocked by usage policy: This request was flagged"))));
+    assert_eq!(events.last(), Some(&Event::TurnCompleted));
+}
+
+#[test]
+fn cyber_policy_failure_is_final_and_named() {
+    let mut d = started();
+    let events = feed(
+        &mut d,
+        json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": "t1", "status": "failed",
+        "error": {"message": "This request was flagged", "codexErrorInfo": "cyberPolicy"}}}}),
+    );
+    assert!(events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.state == RunState::Error
+            && s.message.as_deref() == Some("Blocked by usage policy: This request was flagged"))));
+    assert_eq!(events.last(), Some(&Event::TurnCompleted));
+}
+
+#[test]
+fn spend_limit_error_is_final_and_names_its_scope() {
+    let mut d = started();
+    let events = feed(
+        &mut d,
+        json!({"method": "error", "params": {"threadId": THREAD, "turnId": "t1", "willRetry": false,
+        "error": {"message": "Spend limit exceeded", "codexErrorInfo": "projectSpendLimitExceeded"}}}),
+    );
+    assert!(events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.state == RunState::Error
+            && s.message.as_deref() == Some("API spend limit reached (project): Spend limit exceeded"))));
+    // The failed completion that follows keeps the error and its label.
+    let events = feed(
+        &mut d,
+        json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": "t1", "status": "failed",
+        "error": {"message": "Spend limit exceeded", "codexErrorInfo": "projectSpendLimitExceeded"}}}}),
+    );
+    assert!(!events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.state != RunState::Error)));
+    assert_eq!(events.last(), Some(&Event::TurnCompleted));
 }
 
 #[test]
@@ -674,6 +796,24 @@ fn rate_limits_become_quota() {
     assert_eq!(q.plan.as_deref(), Some("plus"));
     assert_eq!(q.windows[0].used_percent, Some(42.0));
     assert_eq!(q.windows[1].window_minutes, Some(10080));
+}
+
+#[test]
+fn account_updated_fills_the_quota_plan() {
+    let mut d = started();
+    feed(
+        &mut d,
+        json!({"method": "account/updated", "params": {"authMode": "chatgpt", "planType": "pro"}}),
+    );
+    let events = feed(
+        &mut d,
+        json!({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+        "primary": {"usedPercent": 1.0, "windowDurationMins": 300, "resetsAt": 1791652200}}}}),
+    );
+    let Event::Quota(q) = &events[0] else {
+        panic!("quota")
+    };
+    assert_eq!(q.plan.as_deref(), Some("pro"));
 }
 
 #[test]
@@ -955,6 +1095,7 @@ fn prompts_with_images_are_data_url_inputs() {
         &d.command(Command::Prompt {
             text: "what is this".into(),
             attachments: vec![png.clone()],
+            synthetic: false,
         })
         .unwrap(),
     );
@@ -975,6 +1116,7 @@ fn prompts_with_images_are_data_url_inputs() {
         &d.command(Command::Prompt {
             text: String::new(),
             attachments: vec![png],
+            synthetic: false,
         })
         .unwrap(),
     );

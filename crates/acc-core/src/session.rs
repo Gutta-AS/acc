@@ -24,6 +24,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,7 +35,7 @@ use crate::codex::{CodexConfig, CodexDriver};
 use crate::command::{Apply, Attachment, Command, CommandEntry, OptionDef, OptionId};
 use crate::detached::{SessionDir, Status, parse_log_start, parse_sandbox, parse_status, parse_stderr};
 use crate::driver::{Driver, DriverError};
-use crate::event::{Event, ItemId, ItemKind, PermissionOption, Quota, Usage};
+use crate::event::{Approval, ApprovedBy, Event, ItemId, ItemKind, PermissionOption, Quota, Usage};
 use crate::exec::Exec;
 use crate::harness::{Harness, LaunchSpec, Launcher};
 use crate::item::ItemDetail;
@@ -104,6 +105,12 @@ pub struct LaunchRequest {
     /// is the opinionated preset; `None` runs it unconfined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<Sandbox>,
+    /// With `sandbox`: a host that can't apply it (no `bwrap`, user
+    /// namespaces blocked, no `sandbox-exec`) fails the launch with
+    /// [`crate::detached::EXIT_NO_SANDBOX`] instead of starting the harness
+    /// unconfined. Kept in `spec.json` and carried over to relaunches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_sandbox: bool,
     /// Claude only: a tool call that would wait on a permission prompt is
     /// denied and the turn continues (`permissions.denyInsteadOfPrompting`),
     /// for sessions nobody is watching.
@@ -112,18 +119,21 @@ pub struct LaunchRequest {
     /// Instructions added to the harness's own system prompt for this
     /// session (always append, never replace). Claude and pi take it as
     /// `--append-system-prompt`, Codex as the thread's developer
-    /// instructions, ACP agents as `systemPrompt` when they advertise
-    /// `sessionCapabilities.systemPrompt` (a session that can't apply it
-    /// fails to open instead of running without it). Kept in `spec.json`
+    /// instructions, ACP agents as `systemPrompt` when they advertise it
+    /// and ahead of a new session's first prompt when they don't (with an
+    /// [`crate::Event::Notice`]). Kept in `spec.json`
     /// and carried over to relaunches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     /// MCP servers for this session only, next to the ones the harness has
     /// configured: Claude takes them as `--mcp-config`, Codex as `config`
     /// overrides of the thread (`mcp_servers.<name>`), ACP agents in
-    /// `mcpServers` when the session opens. pi has no MCP, so a session
-    /// with servers can't launch on it. Kept in `spec.json` and carried
-    /// over to relaunches.
+    /// `mcpServers` when the session opens, pi (0.99 and later) through an
+    /// extension that registers them (`-e`, see
+    /// [`crate::detached::PI_MCP_EXTENSION`]). HTTP servers fail the launch
+    /// on pi, and fail the session on an ACP agent that doesn't advertise
+    /// `mcpCapabilities.http`. Kept in `spec.json` and carried over to
+    /// relaunches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<SessionMcpServer>,
     /// Spend cap for this session, passed to the harness as its own launch
@@ -134,6 +144,23 @@ pub struct LaunchRequest {
     /// same unit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend_cap: Option<SpendCap>,
+    /// Snapshot the working tree at the edges of each turn (see
+    /// [`crate::checkpoint`]). Kept in `spec.json` and carried over to
+    /// relaunches and handoffs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkpoints: bool,
+    /// The account profile to run under (see `acc-accounts`): the harness
+    /// is pointed at `~/.acc/a/<harness>/<name>/` through its own config
+    /// directory variable ([`Harness::config_dir_env`]). `None` runs it
+    /// under its default login. Kept in `spec.json` and carried over to
+    /// revivals and relaunches; never a credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Set by [`Command::SwitchAccount`]'s relaunch only: Claude resumes a
+    /// session another account started (`--allow-account-switch`), which
+    /// it otherwise refuses. Not stored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_account_switch: bool,
 }
 
 /// A session's spend cap (see [`LaunchRequest::spend_cap`]).
@@ -166,50 +193,125 @@ impl SpendCap {
     }
 }
 
-/// A stdio MCP server for one session (see [`LaunchRequest::mcp_servers`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// An MCP server for one session (see [`LaunchRequest::mcp_servers`]):
+/// stdio (`command`, `args`, `env`) or streamable HTTP (`url`, `headers`),
+/// exactly one of `command` and `url`. In JSON the unused form's fields are
+/// left out: `{"name", "command", "args"?, "env"?}` or
+/// `{"name", "url", "headers"?}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMcpServer {
     /// 1-64 of `A-Z a-z 0-9 _ -`; the harness prefixes its tools with it.
     pub name: String,
+    /// The stdio server's program; empty for an HTTP server.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// The HTTP server's endpoint (`http://` or `https://`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Headers sent with every request to `url` (an `Authorization` token,
+    /// say). Claude reads them from a file only the user can read, never
+    /// from its command line.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
 }
 
 impl SessionMcpServer {
+    /// Whether this is an HTTP server (`url`) rather than a stdio one.
+    pub fn is_http(&self) -> bool {
+        self.url.is_some()
+    }
+
     fn valid(&self) -> bool {
-        (1..=64).contains(&self.name.len())
+        let name_ok = (1..=64).contains(&self.name.len())
             && self
                 .name
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            && !self.command.trim().is_empty()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let form_ok = match &self.url {
+            None => !self.command.trim().is_empty() && self.headers.is_empty(),
+            Some(url) => {
+                self.command.is_empty()
+                    && self.args.is_empty()
+                    && self.env.is_empty()
+                    && (url.starts_with("http://") || url.starts_with("https://"))
+                    && !url.contains(char::is_whitespace)
+            }
+        };
+        name_ok && form_ok
     }
 
-    /// The `{command, args, env}` object Claude and Codex configs take.
+    /// The `mcpServers` entry Claude's config takes: `{command, args, env}`,
+    /// or `{type: "http", url, headers}`.
     pub fn config(&self) -> serde_json::Value {
-        serde_json::json!({ "command": self.command, "args": self.args, "env": self.env })
+        match &self.url {
+            Some(url) => serde_json::json!({ "type": "http", "url": url, "headers": self.headers }),
+            None => serde_json::json!({ "command": self.command, "args": self.args, "env": self.env }),
+        }
     }
 
-    /// The ACP `McpServer` (stdio): env as `{name, value}` pairs.
+    /// The `mcp_servers.<name>` table Codex's config takes: `{command, args,
+    /// env}`, or `{url, http_headers}`.
+    pub fn codex_config(&self) -> serde_json::Value {
+        match &self.url {
+            Some(url) => serde_json::json!({ "url": url, "http_headers": self.headers }),
+            None => self.config(),
+        }
+    }
+
+    /// The ACP `McpServer`: stdio with env as `{name, value}` pairs, or
+    /// `http` with headers the same way.
     pub fn acp(&self) -> serde_json::Value {
-        let env: Vec<_> = self
-            .env
-            .iter()
-            .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
-            .collect();
-        serde_json::json!({ "name": self.name, "command": self.command, "args": self.args, "env": env })
+        let pairs = |m: &BTreeMap<String, String>| -> Vec<serde_json::Value> {
+            m.iter()
+                .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+                .collect()
+        };
+        match &self.url {
+            Some(url) => serde_json::json!({
+                "type": "http", "name": self.name, "url": url, "headers": pairs(&self.headers),
+            }),
+            None => serde_json::json!({
+                "name": self.name, "command": self.command, "args": self.args, "env": pairs(&self.env),
+            }),
+        }
     }
 }
 
-/// Claude's `--mcp-config=<json>` for these servers. One argument, since
-/// the flag takes several values and would swallow the next one.
-fn claude_mcp_config(servers: &[SessionMcpServer]) -> String {
+/// Whether `harness` may take session MCP servers over HTTP. Claude and
+/// Codex always do. ACP agents do when they advertise
+/// `mcpCapabilities.http`, which only `initialize` tells, so the ACP driver
+/// checks it there and fails the session instead of opening it without the
+/// server. pi's extension takes stdio ones only, so for pi an HTTP server
+/// fails the launch rather than being dropped.
+fn takes_http_mcp(harness: Harness) -> bool {
+    harness != Harness::Pi
+}
+
+/// Claude's config for these servers (`{"mcpServers": {...}}`), which the
+/// launch writes to the session's `mcp.json`, readable by the user only.
+fn claude_mcp_json(servers: &[SessionMcpServer]) -> String {
     let map: serde_json::Map<String, serde_json::Value> =
         servers.iter().map(|s| (s.name.clone(), s.config())).collect();
-    format!("--mcp-config={}", serde_json::json!({ "mcpServers": map }))
+    serde_json::json!({ "mcpServers": map }).to_string()
+}
+
+/// pi's arguments and environment for these servers: the extension that
+/// registers them ([`crate::detached::PI_MCP_EXTENSION`], which the launch
+/// script writes) and the servers as `mcpServers` entries for it.
+fn pi_mcp_launch(servers: &[SessionMcpServer]) -> ([String; 2], (String, String)) {
+    let map: serde_json::Map<String, serde_json::Value> =
+        servers.iter().map(|s| (s.name.clone(), s.config())).collect();
+    (
+        ["-e".to_owned(), crate::detached::PI_MCP_EXTENSION.to_owned()],
+        (
+            crate::detached::PI_MCP_ENV.to_owned(),
+            serde_json::Value::Object(map).to_string(),
+        ),
+    )
 }
 
 /// Everything another client needs to attach; stored as `spec.json`.
@@ -248,6 +350,9 @@ pub struct SessionSpec {
     /// for this harness are in `launch.sandbox`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<Sandbox>,
+    /// See [`LaunchRequest::require_sandbox`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_sandbox: bool,
     /// See [`LaunchRequest::deny_instead_of_prompting`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deny_instead_of_prompting: bool,
@@ -260,6 +365,12 @@ pub struct SessionSpec {
     /// See [`LaunchRequest::spend_cap`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend_cap: Option<SpendCap>,
+    /// See [`LaunchRequest::checkpoints`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkpoints: bool,
+    /// See [`LaunchRequest::account`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl SessionSpec {
@@ -285,10 +396,13 @@ impl SessionSpec {
             launcher: None,
             worktree: None,
             sandbox: None,
+            require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
             mcp_servers: Vec::new(),
             spend_cap: None,
+            checkpoints: false,
+            account: None,
         }
     }
 
@@ -298,6 +412,33 @@ impl SessionSpec {
 
     pub fn from_json(json: &str) -> Option<Self> {
         serde_json::from_str(json).ok()
+    }
+
+    /// Takes what `event` tells about the session: the harness's session id
+    /// and model from [`Event::SessionStarted`] (the model only when none
+    /// was chosen), the title from [`Event::TitleChanged`]. Returns `true`
+    /// if the spec changed and `spec.json` should be written again, so a
+    /// later revive resumes the harness's own session.
+    pub fn record(&mut self, event: &Event) -> bool {
+        match event {
+            Event::SessionStarted { native_id, model, .. } => {
+                let mut changed = false;
+                if self.native_id.as_deref() != Some(native_id.as_str()) {
+                    self.native_id = Some(native_id.clone());
+                    changed = true;
+                }
+                if self.model.is_none() && model.is_some() {
+                    self.model.clone_from(model);
+                    changed = true;
+                }
+                changed
+            }
+            Event::TitleChanged { title } if self.title.as_deref() != Some(title.as_str()) => {
+                self.title = Some(title.clone());
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -313,6 +454,9 @@ pub struct Permission {
     pub detail: Option<ItemDetail>,
     /// The harness's own tool input or request parameters.
     pub native: Value,
+    /// Who the harness says decides it (see [`Event::PermissionRequested`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Approval>,
 }
 
 /// One event with what it changed in the transcript.
@@ -348,12 +492,22 @@ pub enum SessionError {
     NoHarness,
     #[error("invalid worktree name {0:?}")]
     InvalidWorktree(String),
+    #[error("invalid account profile name {0:?}")]
+    InvalidAccount(String),
     #[error("the session has no worktree")]
     NoWorktree,
+    #[error("the session takes no checkpoints")]
+    NoCheckpoints,
     #[error("invalid spend cap: the amount must be a number above zero")]
     InvalidSpendCap,
-    #[error("invalid MCP server {0:?}: a name of 1-64 of A-Z a-z 0-9 _ - and a command")]
+    #[error(
+        "invalid MCP server {0:?}: a name of 1-64 of A-Z a-z 0-9 _ - and either a command \
+         (with args and env) or an http(s) url (with headers)"
+    )]
     InvalidMcpServer(String),
+    /// [`LaunchRequest::require_sandbox`] without a [`LaunchRequest::sandbox`].
+    #[error("require_sandbox needs a sandbox to require")]
+    NoSandbox,
     /// [`Session::revive`] needs the harness's own session id, and this
     /// session stopped before the harness reported one.
     #[error("session {0} can't be recovered: its harness never reported a session id")]
@@ -399,6 +553,12 @@ pub struct Session {
     handshaken: bool,
     /// What the host's sandbox applied, once a launch or status said.
     sandbox: Option<Applied>,
+    /// When the log last grew, for [`Session::tick`]. Not kept in a
+    /// snapshot: a restored session waits for new output first.
+    last_output_ms: Option<u64>,
+    /// The next write carries a prompt: [`Session::input_exec`] takes a
+    /// checkpoint before it.
+    prompt_due: AtomicBool,
 }
 
 /// What [`Session::snapshot`] writes; borrowed on the way out.
@@ -439,7 +599,12 @@ impl std::fmt::Debug for Session {
 /// Separates the status line from the history in [`Session::status_exec`].
 const HISTORY_MARK: &str = "--acc-history--";
 
-fn driver_for(spec: &SessionSpec, attach: bool, tag: &str) -> Box<dyn Driver> {
+/// The driver for `spec`, configured with everything it was launched with
+/// (model, permission, persona, system prompt, MCP servers, denying instead
+/// of prompting). With `attach` it adopts a process another client already
+/// started from its traffic instead of opening a session. `tag` is this
+/// client's request-id tag (`[A-Za-z0-9_-]`).
+pub fn driver_for(spec: &SessionSpec, attach: bool, tag: &str) -> Box<dyn Driver> {
     let resume = if attach { None } else { spec.resume.clone() };
     match spec.harness {
         Harness::Claude => Box::new(ClaudeDriver::new(ClaudeConfig {
@@ -508,7 +673,7 @@ fn restore_driver(harness: Harness, state: Value) -> Result<Box<dyn Driver>, ser
 }
 
 /// Whether the harness takes a prompt before it reports its session.
-fn prompt_before_session(h: Harness) -> bool {
+pub(crate) fn prompt_before_session(h: Harness) -> bool {
     matches!(h, Harness::Claude | Harness::Pi)
 }
 
@@ -534,14 +699,36 @@ impl Session {
         {
             return Err(SessionError::InvalidWorktree(name.to_owned()));
         }
+        // The profile's directory and the variable that selects it.
+        let profile = match req.account.as_deref() {
+            None => None,
+            Some(name) if !crate::harness::valid_profile_name(name) => {
+                return Err(SessionError::InvalidAccount(name.to_owned()));
+            }
+            Some(name) => {
+                let (Some(var), Some(dir)) = (
+                    harness.config_dir_env(),
+                    crate::harness::profile_dir(harness, name),
+                ) else {
+                    return Err(SessionError::Driver(DriverError::Unsupported {
+                        harness,
+                        what: "account profiles",
+                    }));
+                };
+                Some((var, dir))
+            }
+        };
         if let Some(bad) = req.mcp_servers.iter().find(|s| !s.valid()) {
             return Err(SessionError::InvalidMcpServer(bad.name.clone()));
         }
-        if harness == Harness::Pi && !req.mcp_servers.is_empty() {
+        if req.mcp_servers.iter().any(SessionMcpServer::is_http) && !takes_http_mcp(harness) {
             return Err(SessionError::Driver(DriverError::Unsupported {
                 harness,
-                what: "MCP servers (pi has no MCP)",
+                what: "session MCP servers over HTTP (give it a stdio server)",
             }));
+        }
+        if req.require_sandbox && req.sandbox.is_none() {
+            return Err(SessionError::NoSandbox);
         }
         if let Some(cap) = &req.spend_cap {
             if !(cap.amount.is_finite() && cap.amount > 0.0) {
@@ -579,10 +766,13 @@ impl Session {
             launcher: req.launcher.clone(),
             worktree: req.worktree.clone(),
             sandbox: req.sandbox.clone(),
+            require_sandbox: req.require_sandbox,
             deny_instead_of_prompting: req.deny_instead_of_prompting,
             system_prompt: req.system_prompt.clone().filter(|p| !p.trim().is_empty()),
             mcp_servers: req.mcp_servers.clone(),
             spend_cap: req.spend_cap,
+            checkpoints: req.checkpoints,
+            account: req.account.clone(),
         };
         let mut driver = driver_for(&spec, false, client_tag);
         spec.launch = match harness {
@@ -602,23 +792,59 @@ impl Session {
                 .args
                 .extend(["--append-system-prompt".to_owned(), prompt.clone()]);
         }
-        if harness == Harness::Claude && !spec.mcp_servers.is_empty() {
-            spec.launch.args.push(claude_mcp_config(&spec.mcp_servers));
+        // A file in the session directory, written from the launch's stdin,
+        // so neither headers nor env values show on a command line.
+        let mcp_json = (harness == Harness::Claude && !spec.mcp_servers.is_empty()).then(|| {
+            spec.launch
+                .args
+                .push(format!("--mcp-config={}", dir.mcp_config_path()));
+            claude_mcp_json(&spec.mcp_servers)
+        });
+        if harness == Harness::Pi && !spec.mcp_servers.is_empty() {
+            let (args, env) = pi_mcp_launch(&spec.mcp_servers);
+            spec.launch.args.extend(args);
+            spec.launch.env.push(env);
         }
         if let Some(flag) = spec.spend_cap.and_then(|c| c.flag(harness)) {
             spec.launch.args.push(flag);
+        }
+        if let (Harness::Claude, true, Some(_)) = (harness, req.allow_account_switch, &spec.resume) {
+            spec.launch.args.push("--allow-account-switch".to_owned());
+        }
+        if let Some((var, dir)) = &profile {
+            spec.launch.env.push(((*var).to_owned(), dir.clone()));
         }
         if let Some(launcher) = &spec.launcher {
             spec.launch = launcher.wrap(spec.launch);
         }
         // Outermost, so a launcher's prefix (`nice`, `env`) runs inside it.
-        spec.launch.sandbox = spec.sandbox.as_ref().map(|s| crate::sandbox::rules(harness, s));
-        let exec = Exec::new(dir.launch_script_with_spec(&spec.launch, &spec.cwd, Some(&spec.to_json())));
+        spec.launch.sandbox = spec.sandbox.as_ref().map(|s| {
+            let mut rules = crate::sandbox::Rules {
+                required: spec.require_sandbox,
+                ..crate::sandbox::rules(harness, s)
+            };
+            // The profile holds the login the harness refreshes.
+            if let Some((_, dir)) = &profile {
+                rules.write.push(dir.clone());
+            }
+            rules
+        });
+        let mut exec = dir.launch_exec(
+            &spec.launch,
+            &spec.cwd,
+            Some(&spec.to_json()),
+            mcp_json.as_deref(),
+        );
+        if spec.checkpoints {
+            exec.script
+                .push_str(&crate::checkpoint::follower_script(&dir, &spec.cwd, harness));
+        }
         let mut transmit = driver.handshake();
         let has_text = req.prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
         let mut pending_prompt = (has_text || !req.attachments.is_empty()).then(|| Command::Prompt {
             text: req.prompt.unwrap_or_default(),
             attachments: req.attachments,
+            synthetic: false,
         });
         if harness == Harness::Pi
             && let Some(model) = &spec.model
@@ -628,9 +854,11 @@ impl Session {
                 value: model.clone(),
             })?);
         }
+        let mut prompt_due = false;
         if prompt_before_session(harness)
             && let Some(prompt) = pending_prompt.take()
         {
+            prompt_due = true;
             transmit.extend(driver.command(prompt)?);
         }
         let session = Self {
@@ -655,6 +883,8 @@ impl Session {
             exited: false,
             handshaken: true,
             sandbox: None,
+            last_output_ms: None,
+            prompt_due: AtomicBool::new(prompt_due),
             spec,
         };
         Ok((session, exec))
@@ -695,10 +925,14 @@ impl Session {
             launcher: spec.launcher.clone(),
             worktree: spec.worktree.clone(),
             sandbox: spec.sandbox.clone(),
+            require_sandbox: spec.require_sandbox,
             deny_instead_of_prompting: spec.deny_instead_of_prompting,
             system_prompt: spec.system_prompt.clone(),
             mcp_servers: spec.mcp_servers.clone(),
             spend_cap: spec.spend_cap,
+            checkpoints: spec.checkpoints,
+            account: spec.account.clone(),
+            allow_account_switch: false,
         };
         // The same session: snapshots taken before still match it.
         Self::launch(req, &spec.id, client_tag, spec.created_ms)
@@ -732,6 +966,8 @@ impl Session {
             exited: false,
             handshaken: false,
             sandbox: None,
+            last_output_ms: None,
+            prompt_due: AtomicBool::new(false),
             spec,
         })
     }
@@ -814,6 +1050,8 @@ impl Session {
             exited: snap.exited,
             handshaken: snap.handshaken,
             sandbox: None,
+            last_output_ms: None,
+            prompt_due: AtomicBool::new(false),
             spec,
         })
     }
@@ -842,8 +1080,81 @@ impl Session {
     }
 
     /// Writes `bytes` to the harness (typically [`Session::take_transmit`]).
+    /// With checkpoints on, the first write after a prompt command snapshots
+    /// the working tree before it writes.
     pub fn input_exec(&self, bytes: Vec<u8>) -> Exec {
-        Exec::with_stdin(self.dir.input_script(), bytes)
+        let script = self.dir.input_script();
+        if self.spec.checkpoints && !bytes.is_empty() && self.prompt_due.swap(false, Ordering::Relaxed) {
+            let start = crate::checkpoint::create_script(
+                &self.dir,
+                &self.spec.cwd,
+                crate::checkpoint::CheckpointKind::Start,
+            );
+            return Exec::with_stdin(format!("{start}{script}"), bytes);
+        }
+        Exec::with_stdin(script, bytes)
+    }
+
+    /// Prints the session's checkpoints; parse them with
+    /// [`crate::checkpoint::parse_checkpoints`].
+    pub fn checkpoint_list_exec(&self) -> Result<Exec, SessionError> {
+        self.checkpoints()?;
+        Ok(Exec::new(crate::checkpoint::list_script(&self.dir)))
+    }
+
+    /// Prints what changed from checkpoint `from` to `to` (to the files as
+    /// they are now when `None`) as a `git diff`.
+    pub fn checkpoint_diff_exec(&self, from: u32, to: Option<u32>) -> Result<Exec, SessionError> {
+        self.checkpoints()?;
+        Ok(Exec::new(crate::checkpoint::diff_script(
+            &self.dir,
+            &self.spec.cwd,
+            from,
+            to,
+        )))
+    }
+
+    /// Puts the files back to checkpoint `seq`; parse the output with
+    /// [`crate::checkpoint::parse_restore`]. Only while no turn runs.
+    pub fn checkpoint_restore_exec(&self, seq: u32) -> Result<Exec, SessionError> {
+        self.checkpoints()?;
+        Ok(Exec::new(crate::checkpoint::restore_script(
+            &self.dir,
+            &self.spec.cwd,
+            seq,
+        )))
+    }
+
+    /// Keeps the last `keep` checkpoints (0 removes them all).
+    pub fn checkpoint_prune_exec(&self, keep: u32) -> Result<Exec, SessionError> {
+        self.checkpoints()?;
+        Ok(Exec::new(crate::checkpoint::prune_script(
+            &self.dir,
+            &self.spec.cwd,
+            keep,
+        )))
+    }
+
+    fn checkpoints(&self) -> Result<(), SessionError> {
+        if self.spec.checkpoints {
+            Ok(())
+        } else {
+            Err(SessionError::NoCheckpoints)
+        }
+    }
+
+    /// [`Session::kill_exec`]'s script, with the checkpoints removed too
+    /// (while the working tree is still there to find them from).
+    fn kill_and_prune(&self) -> String {
+        let kill = self.dir.kill_script(2_000);
+        if !self.spec.checkpoints {
+            return kill;
+        }
+        format!(
+            "{}{kill}{}",
+            crate::checkpoint::unfollow_script(&self.dir),
+            crate::checkpoint::prune_script(&self.dir, &self.spec.cwd, 0)
+        )
     }
 
     /// Starts a follower on the host that records approvals, finished turns,
@@ -866,11 +1177,7 @@ impl Session {
 
     /// Stops the harness if it still runs, then deletes the session.
     pub fn remove_exec(&self) -> Exec {
-        Exec::new(format!(
-            "{}{}",
-            self.dir.kill_script(2_000),
-            self.dir.remove_script()
-        ))
+        Exec::new(format!("{}{}", self.kill_and_prune(), self.dir.remove_script()))
     }
 
     /// Prints what the session changed in its worktree as a `git diff`;
@@ -894,7 +1201,7 @@ impl Session {
     pub fn worktree_discard_exec(&self) -> Result<Exec, SessionError> {
         Ok(Exec::new(format!(
             "{}{}",
-            self.dir.kill_script(2_000),
+            self.kill_and_prune(),
             crate::worktree::discard_script(self.worktree()?)
         )))
     }
@@ -1007,6 +1314,9 @@ impl Session {
     /// Feeds bytes from the log, which must start at [`Session::offset`].
     pub fn feed(&mut self, bytes: &[u8], now_ms: u64) -> Vec<Update> {
         let mut out = self.take_updates(now_ms);
+        if !bytes.is_empty() {
+            self.last_output_ms = Some(now_ms);
+        }
         let until = self.replay_until.unwrap_or(u64::MAX);
         let split = if self.offset < until {
             (until - self.offset).min(bytes.len() as u64) as usize
@@ -1015,9 +1325,7 @@ impl Session {
         };
         let (old, new) = bytes.split_at(split);
         if !old.is_empty() {
-            self.offset += old.len() as u64;
-            let events = self.driver.on_output(old);
-            self.apply(events, true, now_ms, &mut out);
+            self.read_log(old, true, now_ms, &mut out);
             // Replies to requests that were answered long ago must not be sent again.
             let _ = self.driver.poll_transmit();
             if self.offset >= until && self.replay_until.is_some() {
@@ -1025,13 +1333,51 @@ impl Session {
             }
         }
         if !new.is_empty() {
-            self.offset += new.len() as u64;
-            let events = self.driver.on_output(new);
-            self.apply(events, false, now_ms, &mut out);
+            self.read_log(new, false, now_ms, &mut out);
             let t = self.driver.poll_transmit();
             self.transmit.extend(t);
         }
         out.extend(self.take_updates(now_ms));
+        self.police(&mut out);
+        out
+    }
+
+    /// Hands the driver log bytes line by line, so every item knows where in
+    /// the log it began.
+    fn read_log(&mut self, bytes: &[u8], replay: bool, now_ms: u64, out: &mut Vec<Update>) {
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            self.offset += line.len() as u64;
+            let events = self.driver.on_output(line);
+            self.transcript.set_log_offset(Some(self.offset));
+            self.apply(events, replay, now_ms, out);
+        }
+        self.transcript.set_log_offset(None);
+    }
+
+    /// When to call [`Session::tick`] next (milliseconds since the Unix
+    /// epoch): the driver waits for the harness to fall silent, such as to
+    /// end a turn background work woke without a prompt. `None` while
+    /// nothing waits; ask again after every [`Session::feed`] and
+    /// [`Session::command`].
+    pub fn next_tick_ms(&self) -> Option<u64> {
+        if self.exited || self.replay_until.is_none_or(|until| self.offset < until) {
+            return None;
+        }
+        let quiet = self.driver.quiet_after_ms()?;
+        Some(self.last_output_ms?.saturating_add(quiet))
+    }
+
+    /// Lets the session act on the time: once the log has been silent long
+    /// enough (see [`Session::next_tick_ms`]), returns what that silence
+    /// means, such as the woken turn completing. Cheap; calling it early or
+    /// when nothing waits returns nothing.
+    pub fn tick(&mut self, now_ms: u64) -> Vec<Update> {
+        let mut out = Vec::new();
+        if self.next_tick_ms().is_none_or(|at| now_ms < at) {
+            return out;
+        }
+        let events = self.driver.on_quiet();
+        self.apply(events, false, now_ms, &mut out);
         self.police(&mut out);
         out
     }
@@ -1043,7 +1389,11 @@ impl Session {
     pub fn take_updates(&mut self, now_ms: u64) -> Vec<Update> {
         let mut out = Vec::new();
         let events = self.driver.take_events();
+        // A prompt just sent shows before the log echoes it.
+        self.transcript
+            .set_log_offset((!self.is_replaying()).then_some(self.offset));
         self.apply(events, false, now_ms, &mut out);
+        self.transcript.set_log_offset(None);
         out
     }
 
@@ -1056,14 +1406,21 @@ impl Session {
             Command::Handoff { harness, prompt } => {
                 return Ok(Outbound::Relaunch(self.handoff(*harness, prompt.as_deref())?));
             }
+            Command::SwitchAccount { account } => {
+                return Ok(Outbound::Relaunch(self.switch_account(account.clone())?));
+            }
             Command::SetOption { id, value } => {
                 let restart = self
                     .driver
                     .options()
                     .iter()
                     .any(|o| o.id == *id && o.apply == Apply::Restart);
-                if restart && *id == OptionId::Model {
-                    return Ok(Outbound::Relaunch(self.relaunch(false, Some(value.clone()))));
+                // Options the harness only takes at spawn (Cursor's model,
+                // Cursor and opencode permissions) mean a relaunch.
+                if restart && matches!(id, OptionId::Model | OptionId::Permission) {
+                    return Ok(Outbound::Relaunch(
+                        self.relaunch(false, Some((*id, value.clone()))),
+                    ));
                 }
             }
             Command::AnswerPermission { request_id, .. } => {
@@ -1074,15 +1431,28 @@ impl Session {
             }
             _ => {}
         }
-        Ok(Outbound::Send(self.driver.command(cmd)?))
+        let prompt = matches!(cmd, Command::Prompt { .. });
+        let bytes = self.driver.command(cmd)?;
+        if prompt {
+            self.prompt_due.store(true, Ordering::Relaxed);
+        }
+        Ok(Outbound::Send(bytes))
     }
 
-    fn relaunch(&self, fork: bool, model: Option<String>) -> LaunchRequest {
+    /// A relaunch of this session, with `set` (a model or permission)
+    /// replacing what it was launched with.
+    fn relaunch(&self, fork: bool, set: Option<(OptionId, String)>) -> LaunchRequest {
+        let (mut model, mut permission) = (None, None);
+        match set {
+            Some((OptionId::Model, v)) => model = Some(v),
+            Some((OptionId::Permission, v)) => permission = Some(v),
+            _ => {}
+        }
         LaunchRequest {
             harness: Some(self.spec.harness),
             cwd: self.spec.cwd.clone(),
             model: model.or_else(|| self.spec.model.clone()),
-            permission: self.spec.permission.clone(),
+            permission: permission.or_else(|| self.spec.permission.clone()),
             agent: self.spec.agent.clone(),
             resume: self.spec.native_id.clone().or_else(|| self.spec.resume.clone()),
             fork,
@@ -1095,10 +1465,38 @@ impl Session {
             launcher: self.spec.launcher.clone(),
             worktree: self.spec.worktree.clone(),
             sandbox: self.spec.sandbox.clone(),
+            require_sandbox: self.spec.require_sandbox,
             deny_instead_of_prompting: self.spec.deny_instead_of_prompting,
             system_prompt: self.spec.system_prompt.clone(),
             mcp_servers: self.spec.mcp_servers.clone(),
             spend_cap: self.spec.spend_cap,
+            checkpoints: self.spec.checkpoints,
+            account: self.spec.account.clone(),
+            allow_account_switch: false,
+        }
+    }
+
+    /// A new session of the same harness, model and settings on the same
+    /// directory (and worktree), whose first prompt is this conversation so
+    /// far followed by `next`. For a session that can't be resumed, such as
+    /// after a [`Session::revive`] whose harness reports
+    /// [`DriverError::SessionNotFound`] (see [`Session::failure`]). Call it
+    /// on the session that holds the conversation: the revived one starts
+    /// reading after the earlier run, so ask the session that followed that
+    /// run (or was restored from its snapshot). `replaces_parent` is set:
+    /// stop the revived run before launching.
+    pub fn fresh_start(&self, next: Option<&str>) -> LaunchRequest {
+        let prompt = crate::handoff::primer(
+            &self.transcript,
+            self.spec.harness,
+            &self.spec.cwd,
+            next,
+            crate::handoff::PRIMER_CHARS,
+        );
+        LaunchRequest {
+            resume: None,
+            prompt: Some(prompt),
+            ..self.relaunch(false, None)
         }
     }
 
@@ -1130,16 +1528,56 @@ impl Session {
             // rules for the new harness.
             launcher: self.spec.launcher.clone(),
             sandbox: self.spec.sandbox.clone(),
+            require_sandbox: self.spec.require_sandbox,
             system_prompt: self.spec.system_prompt.clone(),
-            // Unless the new harness can't take them.
-            mcp_servers: if to == Harness::Pi {
-                Vec::new()
-            } else {
-                self.spec.mcp_servers.clone()
-            },
+            mcp_servers: self.spec.mcp_servers.clone(),
             // Unless the new harness doesn't count in that unit.
             spend_cap: self.spec.spend_cap.filter(|c| c.flag(to).is_some()),
+            checkpoints: self.spec.checkpoints,
             ..LaunchRequest::default()
+        })
+    }
+
+    /// The same conversation under another account profile (`None`: the
+    /// default login), replacing this session. Claude, Codex and pi resume
+    /// their own session there, since a profile shares the default home's
+    /// sessions (`acc-accounts` links them in); Claude is told to allow the
+    /// account switch. The ACP agents keep sessions per config directory
+    /// as far as is known, so they start a new session primed with the
+    /// conversation so far (see [`crate::handoff`]).
+    fn switch_account(&self, account: Option<String>) -> Result<LaunchRequest, SessionError> {
+        let harness = self.spec.harness;
+        if harness.config_dir_env().is_none() {
+            return Err(SessionError::Driver(DriverError::Unsupported {
+                harness,
+                what: "account profiles",
+            }));
+        }
+        if let Some(name) = account
+            .as_deref()
+            .filter(|n| !crate::harness::valid_profile_name(n))
+        {
+            return Err(SessionError::InvalidAccount(name.to_owned()));
+        }
+        if harness.native_acp() {
+            let prompt = crate::handoff::primer(
+                &self.transcript,
+                harness,
+                &self.spec.cwd,
+                None,
+                crate::handoff::PRIMER_CHARS,
+            );
+            return Ok(LaunchRequest {
+                resume: None,
+                prompt: Some(prompt),
+                account,
+                ..self.relaunch(false, None)
+            });
+        }
+        Ok(LaunchRequest {
+            account,
+            allow_account_switch: harness == Harness::Claude,
+            ..self.relaunch(false, None)
         })
     }
 
@@ -1165,6 +1603,16 @@ impl Session {
     /// Bytes of the log consumed so far; follow the log from here.
     pub fn offset(&self) -> u64 {
         self.offset
+    }
+
+    /// Why the session can't go on, when retrying won't help:
+    /// [`DriverError::SessionNotFound`] when the harness doesn't have the
+    /// session that [`Session::revive`] (or a launch with `resume`) asked
+    /// for, or answers a prompt or option change as if it had lost it. The
+    /// state is [`RunState::Error`] by then; start afresh with
+    /// [`Session::fresh_start`].
+    pub fn failure(&self) -> Option<DriverError> {
+        self.driver.failure()
     }
 
     pub fn is_replaying(&self) -> bool {
@@ -1202,6 +1650,7 @@ impl Session {
             buckets: self.spending.buckets(),
             quota: self.quota.clone(),
             quota_at_ms: self.quota_at_ms,
+            profile: self.spec.account.clone(),
         }
     }
 
@@ -1253,10 +1702,17 @@ impl Session {
                 continue;
             };
             if let Some(option) = crate::policy::option_for(decision, &p.options) {
-                answers.push((p.request_id.clone(), option.id.clone(), decision, p.title.clone()));
+                answers.push((
+                    p.request_id.clone(),
+                    option.id.clone(),
+                    decision,
+                    p.title.clone(),
+                    p.item_id.clone(),
+                    p.approval.clone(),
+                ));
             }
         }
-        for (request_id, option_id, decision, title) in answers {
+        for (request_id, option_id, decision, title, item_id, review) in answers {
             self.policed.push(request_id.clone());
             let cmd = Command::AnswerPermission {
                 request_id: request_id.clone(),
@@ -1266,10 +1722,28 @@ impl Session {
                 Ok(bytes) => {
                     self.transmit.extend(bytes);
                     self.permissions.retain(|p| p.request_id != request_id);
-                    match decision {
-                        Decision::Allow => format!("Allowed by policy: {title}"),
-                        Decision::Deny => format!("Denied by policy: {title}"),
+                    // The policy approved what the harness escalated.
+                    if decision == Decision::Allow
+                        && let Some(id) = item_id
+                    {
+                        let approval = Approval {
+                            approved_by: ApprovedBy::Policy,
+                            trigger: None,
+                            mode: review.as_ref().and_then(|r| r.mode.clone()),
+                        };
+                        let event = Event::ItemApproval { id, approval };
+                        let item = self.transcript.apply(&event);
+                        out.push(Update {
+                            event,
+                            item,
+                            replay: false,
+                        });
                     }
+                    let verb = match decision {
+                        Decision::Allow => "Allowed",
+                        Decision::Deny => "Denied",
+                    };
+                    format!("{verb} by policy: {title}{}", escalation(review.as_ref()))
                 }
                 Err(e) => format!("Couldn't answer by policy ({title}): {e}"),
             };
@@ -1308,6 +1782,7 @@ impl Session {
         self.pending_prompt = None;
         self.exited = false;
         self.handshaken = false;
+        self.last_output_ms = None;
     }
 
     /// The harness exited with `code`; `stderr` is the last line it wrote
@@ -1371,7 +1846,10 @@ impl Session {
                     }
                     if !replay && let Some(prompt) = self.pending_prompt.take() {
                         match self.driver.command(prompt) {
-                            Ok(bytes) => self.transmit.extend(bytes),
+                            Ok(bytes) => {
+                                self.prompt_due.store(true, Ordering::Relaxed);
+                                self.transmit.extend(bytes);
+                            }
                             Err(e) => out.push(Update {
                                 event: Event::Notice {
                                     message: format!("Couldn't send the first prompt: {e}"),
@@ -1399,6 +1877,7 @@ impl Session {
                     item_id,
                     detail,
                     native,
+                    approval,
                 } => {
                     self.permissions.retain(|p| p.request_id != *request_id);
                     self.permissions.push(Permission {
@@ -1409,6 +1888,7 @@ impl Session {
                         item_id: item_id.clone(),
                         detail: detail.clone(),
                         native: native.clone(),
+                        approval: approval.clone(),
                     });
                 }
                 Event::PermissionResolved { request_id } => {
@@ -1434,6 +1914,22 @@ impl Session {
             }
             out.push(Update { event, item, replay });
         }
+    }
+}
+
+/// What the harness's own review said about a request ACC's policy
+/// answered, for the policy's notice: ` (escalated by the agent: <trigger>)`.
+fn escalation(review: Option<&Approval>) -> String {
+    match review {
+        Some(Approval {
+            approved_by: ApprovedBy::User,
+            trigger,
+            ..
+        }) => match trigger {
+            Some(t) => format!(" (escalated by the agent: {t})"),
+            None => " (escalated by the agent)".to_owned(),
+        },
+        _ => String::new(),
     }
 }
 
@@ -1532,6 +2028,41 @@ mod tests {
         (a, ups)
     }
 
+    /// opencode 2.3.2: after `end_turn`, a finished background shell wakes
+    /// a turn nothing replies to; silence ends it, measured from the last
+    /// bytes fed and only once the replay has caught up.
+    #[test]
+    fn a_woken_turn_ends_on_tick_after_silence() {
+        use crate::acp::WOKEN_TURN_QUIET_MS as QUIET;
+        let log = include_str!("../tests/fixtures/acp/opencode-2.3.2-background.out.ndjson");
+        let (s, _) = Session::launch(req(Harness::Opencode), "s1", "first", 1).unwrap();
+        let mut a = Session::attach(s.spec().clone(), "second").unwrap();
+        let _ = a.on_status(&format!("alive 7 {}", log.len()), 2);
+        let (head, tail) = log.split_at(log.len() / 2);
+        a.feed(head.as_bytes(), 3);
+        assert_eq!(a.next_tick_ms(), None, "still replaying");
+        a.feed(tail.as_bytes(), 5);
+        assert_eq!(
+            a.state().map(|s| &s.state),
+            Some(&RunState::Working { progress: None })
+        );
+        assert_eq!(a.next_tick_ms(), Some(5 + QUIET));
+        assert!(a.tick(4 + QUIET).is_empty());
+        let ups = a.tick(5 + QUIET);
+        assert!(
+            ups.iter().any(|u| matches!(u.event, Event::TurnCompleted)),
+            "{ups:?}"
+        );
+        assert_eq!(a.state().map(|s| &s.state), Some(&RunState::Done));
+        assert_eq!(a.next_tick_ms(), None);
+        assert!(
+            a.transcript()
+                .items()
+                .iter()
+                .all(|i| i.status != crate::transcript::ItemStatus::Running)
+        );
+    }
+
     #[test]
     fn codex_permission_splits_into_policy_or_profile() {
         assert_eq!(codex_permission_split(None), (None, None));
@@ -1621,6 +2152,7 @@ mod tests {
             command: "sh".into(),
             args: vec!["/h/.acc-ui/server-1.sh".into()],
             env: BTreeMap::from([("ACC_UI_SESSION".into(), "s1".into())]),
+            ..SessionMcpServer::default()
         }
     }
 
@@ -1631,7 +2163,7 @@ mod tests {
             r.mcp_servers = vec![mcp_server()];
             Session::launch(r, "mcp1", "t", 0)
         };
-        let (s, _) = with(Harness::Claude).unwrap();
+        let (s, exec) = with(Harness::Claude).unwrap();
         let arg = s
             .spec()
             .launch
@@ -1639,7 +2171,9 @@ mod tests {
             .iter()
             .find_map(|a| a.strip_prefix("--mcp-config="))
             .unwrap();
-        let config: serde_json::Value = serde_json::from_str(arg).unwrap();
+        assert_eq!(arg, "~/.acc/s/mcp1/mcp.json");
+        let stdin = String::from_utf8(exec.stdin).unwrap();
+        let config: serde_json::Value = serde_json::from_str(stdin.split_once('\n').unwrap().1).unwrap();
         assert_eq!(
             config,
             serde_json::json!({"mcpServers": {"acc_ui": {"command": "sh",
@@ -1662,17 +2196,27 @@ mod tests {
         let (s, _) = with(Harness::Opencode).unwrap();
         let spec = SessionSpec::from_json(&s.spec().to_json()).unwrap();
         assert_eq!(spec.mcp_servers, [mcp_server()]);
-        // A handoff to pi leaves them behind instead of failing.
-        assert!(s.handoff(Harness::Pi, None).unwrap().mcp_servers.is_empty());
-        assert_eq!(
-            s.handoff(Harness::Claude, None).unwrap().mcp_servers,
-            [mcp_server()]
-        );
+        for to in [Harness::Pi, Harness::Claude] {
+            assert_eq!(s.handoff(to, None).unwrap().mcp_servers, [mcp_server()]);
+        }
 
-        assert!(matches!(
-            with(Harness::Pi),
-            Err(SessionError::Driver(DriverError::Unsupported { .. }))
-        ));
+        // pi loads ACC's extension, which registers them from the env.
+        let (s, exec) = with(Harness::Pi).unwrap();
+        let launch = &s.spec().launch;
+        let e = launch.args.iter().position(|a| a == "-e").unwrap();
+        assert_eq!(launch.args[e + 1], crate::detached::PI_MCP_EXTENSION);
+        let (_, servers) = launch
+            .env
+            .iter()
+            .find(|(k, _)| k == crate::detached::PI_MCP_ENV)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(servers).unwrap(),
+            serde_json::json!({"acc_ui": {"command": "sh",
+                "args": ["/h/.acc-ui/server-1.sh"], "env": {"ACC_UI_SESSION": "s1"}}})
+        );
+        assert!(exec.script.contains("session-mcp.ts"), "{}", exec.script);
+        assert_eq!(s.relaunch(false, None).mcp_servers, [mcp_server()]);
         for bad in ["", "a.b", "has space"] {
             let mut r = req(Harness::Claude);
             r.mcp_servers = vec![SessionMcpServer {
@@ -1688,6 +2232,211 @@ mod tests {
         let (s, _) = Session::launch(req(Harness::Claude), "mcp3", "t", 0).unwrap();
         assert!(!s.spec().launch.args.iter().any(|a| a.starts_with("--mcp-config")));
         assert!(!s.spec().to_json().contains("mcp_servers"));
+        let (s, exec) = Session::launch(req(Harness::Pi), "mcp4", "t", 0).unwrap();
+        assert!(!s.spec().launch.args.iter().any(|a| a == "-e"));
+        assert!(
+            s.spec()
+                .launch
+                .env
+                .iter()
+                .all(|(k, _)| k != crate::detached::PI_MCP_ENV)
+        );
+        assert!(!exec.script.contains("session-mcp.ts"));
+    }
+
+    fn http_server() -> SessionMcpServer {
+        SessionMcpServer {
+            name: "planui".into(),
+            url: Some("https://planui.example/mcp".into()),
+            headers: BTreeMap::from([("Authorization".into(), "Bearer s3cret-token".into())]),
+            ..SessionMcpServer::default()
+        }
+    }
+
+    #[test]
+    fn http_mcp_servers_take_either_shape_and_one_form_only() {
+        let http: SessionMcpServer = serde_json::from_str(
+            r#"{"name":"planui","url":"https://planui.example/mcp","headers":{"Authorization":"Bearer s3cret-token"}}"#,
+        )
+        .unwrap();
+        assert_eq!(http, http_server());
+        assert_eq!(
+            serde_json::to_value(&http).unwrap(),
+            serde_json::json!({"name": "planui", "url": "https://planui.example/mcp",
+                "headers": {"Authorization": "Bearer s3cret-token"}})
+        );
+        let stdio: SessionMcpServer = serde_json::from_str(r#"{"name":"acc_ui","command":"sh"}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(&stdio).unwrap(),
+            serde_json::json!({"name": "acc_ui", "command": "sh"})
+        );
+        assert_eq!(
+            http.config(),
+            serde_json::json!({"type": "http", "url": "https://planui.example/mcp",
+                "headers": {"Authorization": "Bearer s3cret-token"}})
+        );
+        assert_eq!(
+            http.codex_config(),
+            serde_json::json!({"url": "https://planui.example/mcp",
+                "http_headers": {"Authorization": "Bearer s3cret-token"}})
+        );
+        let launch = |server: SessionMcpServer| {
+            let mut r = req(Harness::Claude);
+            r.mcp_servers = vec![server];
+            Session::launch(r, "mcp5", "t", 0).map(drop)
+        };
+        for bad in [
+            // Both forms, neither, a URL that isn't HTTP, headers on stdio.
+            SessionMcpServer {
+                command: "sh".into(),
+                ..http_server()
+            },
+            SessionMcpServer {
+                name: "x".into(),
+                ..SessionMcpServer::default()
+            },
+            SessionMcpServer {
+                url: Some("file:///etc/passwd".into()),
+                ..http_server()
+            },
+            SessionMcpServer {
+                url: None,
+                command: "sh".into(),
+                ..http_server()
+            },
+        ] {
+            assert!(
+                matches!(launch(bad.clone()), Err(SessionError::InvalidMcpServer(_))),
+                "{bad:?}"
+            );
+        }
+        // pi can't take HTTP, so it fails the launch instead of dropping it.
+        // ACP agents launch; their driver checks `mcpCapabilities.http`.
+        for h in [
+            Harness::Copilot,
+            Harness::Cursor,
+            Harness::Opencode,
+            Harness::Antigravity,
+        ] {
+            let mut r = req(h);
+            r.mcp_servers = vec![http_server()];
+            assert!(Session::launch(r, "mcp6", "t", 0).is_ok(), "{h:?}");
+        }
+        let mut r = req(Harness::Pi);
+        r.mcp_servers = vec![http_server()];
+        assert!(matches!(
+            Session::launch(r, "mcp6", "t", 0),
+            Err(SessionError::Driver(DriverError::Unsupported { .. }))
+        ));
+        let mut r = req(Harness::Codex);
+        r.mcp_servers = vec![http_server()];
+        let (mut s, _) = Session::launch(r, "mcp7", "t", 0).unwrap();
+        let t = String::from_utf8(s.take_transmit()).unwrap();
+        assert!(t.contains(r#""mcp_servers.planui":{"http_headers""#), "{t}");
+    }
+
+    #[test]
+    fn claude_reads_mcp_servers_from_a_private_file_not_its_command_line() {
+        let mut r = req(Harness::Claude);
+        r.mcp_servers = vec![http_server(), mcp_server()];
+        let (s, exec) = Session::launch(r, "mcpf", "t", 0).unwrap();
+        let args = &s.spec().launch.args;
+        assert!(
+            args.contains(&"--mcp-config=~/.acc/s/mcpf/mcp.json".to_owned()),
+            "{args:?}"
+        );
+        // No header or env value on the command line, in the script, or
+        // anywhere but the launch's stdin.
+        for secret in ["s3cret-token", "ACC_UI_SESSION"] {
+            assert!(!args.iter().any(|a| a.contains(secret)), "{args:?}");
+            assert!(!exec.script.contains(secret), "{}", exec.script);
+        }
+        let stdin = String::from_utf8(exec.stdin.clone()).unwrap();
+        let (spec_line, config) = stdin.split_once('\n').unwrap();
+        assert_eq!(SessionSpec::from_json(spec_line).as_ref(), Some(s.spec()));
+        let config: serde_json::Value = serde_json::from_str(config).unwrap();
+        assert_eq!(config["mcpServers"]["planui"]["type"], "http");
+        assert_eq!(
+            config["mcpServers"]["planui"]["headers"]["Authorization"],
+            "Bearer s3cret-token"
+        );
+        assert!(
+            exec.script
+                .contains("--mcp-config=\"$HOME\"/.acc/s/mcpf/mcp.json")
+        );
+    }
+
+    #[test]
+    fn require_sandbox_needs_a_sandbox_and_is_kept() {
+        let mut r = req(Harness::Claude);
+        r.require_sandbox = true;
+        assert!(matches!(
+            Session::launch(r.clone(), "rs1", "t", 0),
+            Err(SessionError::NoSandbox)
+        ));
+        r.sandbox = Some(Sandbox::default());
+        let (s, exec) = Session::launch(r, "rs1", "t", 0).unwrap();
+        assert!(s.spec().launch.sandbox.as_ref().unwrap().required);
+        assert!(exec.script.contains("echo 7 >"), "{}", exec.script);
+        let spec = SessionSpec::from_json(&s.spec().to_json()).unwrap();
+        assert!(spec.require_sandbox);
+        assert!(s.relaunch(false, None).require_sandbox);
+        assert!(s.handoff(Harness::Codex, None).unwrap().require_sandbox);
+        let (plain, _) = Session::launch(req(Harness::Claude), "rs2", "t", 0).unwrap();
+        assert!(!plain.spec().to_json().contains("require_sandbox"));
+    }
+
+    #[test]
+    fn checkpoints_follow_the_session_and_precede_prompts() {
+        let mut r = req(Harness::Claude);
+        r.prompt = None;
+        let (plain, exec) = Session::launch(r.clone(), "cp1", "t", 0).unwrap();
+        assert!(!exec.script.contains("acc-checkpoints"));
+        assert!(!plain.spec().to_json().contains("checkpoints"));
+        assert!(!plain.remove_exec().script.contains("refs/acc/cp"));
+
+        r.checkpoints = true;
+        let (mut s, exec) = Session::launch(r, "cp1", "t", 0).unwrap();
+        assert!(exec.script.contains("acc-checkpoints"));
+        let spec = SessionSpec::from_json(&s.spec().to_json()).unwrap();
+        assert!(spec.checkpoints);
+        assert!(s.relaunch(true, None).checkpoints);
+        assert!(s.handoff(Harness::Codex, None).unwrap().checkpoints);
+        assert!(s.remove_exec().script.contains("refs/acc/cp"));
+
+        // Only the write that carries the prompt takes one.
+        let takes = |s: &Session| {
+            s.input_exec(b"x".to_vec())
+                .script
+                .contains("acc_mark start input")
+        };
+        assert!(!takes(&s), "the handshake");
+        s.command(Command::Prompt {
+            text: "go".into(),
+            attachments: Vec::new(),
+            synthetic: false,
+        })
+        .unwrap();
+        assert!(takes(&s));
+        assert!(!takes(&s));
+        s.command(Command::Interrupt).unwrap();
+        assert!(!takes(&s));
+    }
+
+    #[test]
+    fn items_know_where_in_the_log_they_began() {
+        // One big chunk, as a replay is fed: every item still has its line.
+        let (a, _) = attached(Harness::Claude, CLAUDE_HI, false);
+        let items = a.transcript().items();
+        assert!(!items.is_empty());
+        for i in items {
+            let end = i.log_offset.expect("from the log") as usize;
+            assert_eq!(CLAUDE_HI.as_bytes()[end - 1], b'\n', "{}", i.id);
+        }
+        assert!(items.windows(2).all(|w| w[0].log_offset <= w[1].log_offset));
+        let snap = a.snapshot().unwrap();
+        let b = Session::restore(&snap, a.spec().clone()).unwrap();
+        assert_eq!(b.transcript().items(), items);
     }
 
     #[test]
@@ -1958,6 +2707,37 @@ mod tests {
     }
 
     #[test]
+    fn a_spec_records_the_session_id_model_and_title_once() {
+        let mut spec = SessionSpec::new("s", Harness::Claude, "/tmp", Harness::Claude.launch(None), 0);
+        let started = Event::SessionStarted {
+            harness: Harness::Claude,
+            native_id: "abc".into(),
+            model: Some("m1".into()),
+        };
+        assert!(spec.record(&started));
+        assert!(!spec.record(&started), "nothing new");
+        assert_eq!(
+            (spec.native_id.as_deref(), spec.model.as_deref()),
+            (Some("abc"), Some("m1"))
+        );
+        // A chosen model is kept.
+        let other = Event::SessionStarted {
+            harness: Harness::Claude,
+            native_id: "abc".into(),
+            model: Some("m2".into()),
+        };
+        assert!(!spec.record(&other));
+        assert_eq!(spec.model.as_deref(), Some("m1"));
+        let titled = Event::TitleChanged {
+            title: "Fix it".into(),
+        };
+        assert!(spec.record(&titled));
+        assert!(!spec.record(&titled));
+        assert_eq!(spec.title.as_deref(), Some("Fix it"));
+        assert!(!spec.record(&Event::TurnCompleted));
+    }
+
+    #[test]
     fn claude_fork_is_a_relaunch_from_the_native_id() {
         let (mut a, _) = attached(Harness::Claude, CLAUDE_HI, true);
         let Ok(Outbound::Relaunch(r)) = a.command(Command::Fork) else {
@@ -2008,6 +2788,11 @@ mod tests {
             exec.script
         );
         assert!(exec.script.contains("acceptEdits"), "{}", exec.script);
+        assert!(
+            exec.script.contains("CLAUDE_CODE_DISABLE_DEFERRED_TOOL_RESUME"),
+            "a revived session must not run a deferred tool call: {}",
+            exec.script
+        );
 
         s.on_launched(&format!("42\nL {}\n", CLAUDE_HI.len()));
         assert_eq!(
@@ -2024,6 +2809,100 @@ mod tests {
     }
 
     #[test]
+    fn an_account_profile_runs_the_harness_under_its_directory() {
+        let launch = |h: Harness, account: &str| {
+            Session::launch(
+                LaunchRequest {
+                    account: Some(account.into()),
+                    sandbox: Some(Sandbox::default()),
+                    ..req(h)
+                },
+                "s1",
+                "a",
+                1,
+            )
+        };
+        let (s, exec) = launch(Harness::Claude, "work").unwrap();
+        let dir = "~/.acc/a/claude-code/work".to_owned();
+        assert!(
+            s.spec()
+                .launch
+                .env
+                .contains(&("CLAUDE_CONFIG_DIR".into(), dir.clone()))
+        );
+        assert!(s.spec().launch.sandbox.as_ref().unwrap().write.contains(&dir));
+        assert!(
+            exec.script
+                .contains("CLAUDE_CONFIG_DIR=\"$HOME\"/.acc/a/claude-code/work")
+        );
+        assert_eq!(s.spec().account.as_deref(), Some("work"));
+        assert!(matches!(
+            launch(Harness::Claude, "../x"),
+            Err(SessionError::InvalidAccount(_))
+        ));
+        assert!(matches!(
+            launch(Harness::Antigravity, "work"),
+            Err(SessionError::Driver(DriverError::Unsupported { .. }))
+        ));
+
+        // Revivals keep it.
+        let mut spec = s.spec().clone();
+        spec.native_id = Some("abc".into());
+        let (again, _) = Session::revive(&spec, "b").unwrap();
+        assert_eq!(again.spec().account.as_deref(), Some("work"));
+        assert!(
+            !again
+                .spec()
+                .launch
+                .args
+                .iter()
+                .any(|a| a == "--allow-account-switch")
+        );
+    }
+
+    #[test]
+    fn switching_accounts_resumes_or_primes() {
+        let (mut s, _) = Session::launch(req(Harness::Claude), "s1", "a", 1).unwrap();
+        s.spec.native_id = Some("abc".into());
+        let Ok(Outbound::Relaunch(r)) = s.command(Command::SwitchAccount {
+            account: Some("work".into()),
+        }) else {
+            panic!("relaunch")
+        };
+        assert_eq!(
+            (r.account.as_deref(), r.resume.as_deref()),
+            (Some("work"), Some("abc"))
+        );
+        assert!(r.replaces_parent && r.allow_account_switch);
+        let (next, _) = Session::launch(r, "s2", "a", 2).unwrap();
+        assert!(
+            next.spec()
+                .launch
+                .args
+                .iter()
+                .any(|a| a == "--allow-account-switch")
+        );
+        // Back to the default login.
+        let Ok(Outbound::Relaunch(r)) = s.command(Command::SwitchAccount { account: None }) else {
+            panic!("relaunch")
+        };
+        assert_eq!(r.account, None);
+
+        // ACP agents start over, primed with the conversation.
+        let (mut s, _) = Session::launch(req(Harness::Copilot), "s3", "a", 1).unwrap();
+        let Ok(Outbound::Relaunch(r)) = s.command(Command::SwitchAccount {
+            account: Some("work".into()),
+        }) else {
+            panic!("relaunch")
+        };
+        assert_eq!(r.resume, None);
+        assert!(r.prompt.is_some() && !r.allow_account_switch);
+
+        let (mut s, _) = Session::launch(req(Harness::Antigravity), "s4", "a", 1).unwrap();
+        assert!(s.command(Command::SwitchAccount { account: None }).is_err());
+    }
+
+    #[test]
     fn revive_resumes_acp_in_protocol() {
         let (s, _) = Session::launch(req(Harness::Cursor), "s1", "a", 1).unwrap();
         let mut spec = s.spec().clone();
@@ -2031,6 +2910,77 @@ mod tests {
         let (s, _) = Session::revive(&spec, "b").unwrap();
         assert_eq!(s.spec().resume.as_deref(), Some("abc"));
         assert_eq!(s.spec().launch, spec.launch, "no resume flag on the command line");
+    }
+
+    #[test]
+    fn spawn_flag_permissions_relaunch_with_the_new_value() {
+        for (h, value) in [(Harness::Cursor, "yolo"), (Harness::Opencode, "auto")] {
+            let mut r = req(h);
+            r.model = Some("m1".into());
+            let (mut s, _) = Session::launch(r, "s1", "a", 1).unwrap();
+            let Ok(Outbound::Relaunch(again)) = s.command(Command::SetOption {
+                id: OptionId::Permission,
+                value: value.into(),
+            }) else {
+                panic!("{h:?}: a spawn-flag permission relaunches")
+            };
+            assert_eq!(again.permission.as_deref(), Some(value), "{h:?}");
+            assert_eq!(again.model.as_deref(), Some("m1"), "{h:?}: the model stays");
+            assert!(again.replaces_parent && !again.fork, "{h:?}");
+        }
+        let (mut s, _) = Session::launch(req(Harness::Cursor), "s1", "a", 1).unwrap();
+        let Ok(Outbound::Relaunch(again)) = s.command(Command::SetOption {
+            id: OptionId::Model,
+            value: "m2".into(),
+        }) else {
+            panic!("a Cursor model change relaunches")
+        };
+        assert_eq!(again.model.as_deref(), Some("m2"));
+    }
+
+    #[test]
+    fn a_revive_the_harness_has_lost_starts_afresh_with_the_conversation() {
+        let (mut first, _) = Session::launch(req(Harness::Antigravity), "s1", "a", 1).unwrap();
+        let mut spec = first.spec().clone();
+        spec.native_id = Some("lost".into());
+        // The conversation the earlier run had, as its client saw it.
+        first.feed(
+            br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"lost","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done so far"}}}}"#,
+            2,
+        );
+        first.feed(b"\n", 2);
+
+        let (mut s, _) = Session::revive(&spec, "b").unwrap();
+        s.on_launched("42\nL 0\n");
+        let ids: Vec<Value> = String::from_utf8(s.take_transmit())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].clone())
+            .collect();
+        let init = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}"#,
+            ids[0]
+        );
+        s.feed(format!("{init}\n").as_bytes(), 3);
+        let load: Value = serde_json::from_slice(&s.take_transmit()).unwrap();
+        assert_eq!(load["method"], "session/load");
+        assert_eq!(s.failure(), None);
+        let gone = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32002,"message":"Resource not found"}}}}"#,
+            load["id"]
+        );
+        s.feed(format!("{gone}\n").as_bytes(), 4);
+        assert_eq!(s.state().map(|st| st.state.clone()), Some(RunState::Error));
+        assert_eq!(s.failure(), Some(DriverError::SessionNotFound("lost".into())));
+
+        let r = first.fresh_start(Some("go on"));
+        assert_eq!(r.harness, Some(Harness::Antigravity));
+        assert!(r.resume.is_none() && !r.fork && r.replaces_parent);
+        assert_eq!(r.parent.as_deref(), Some("s1"));
+        assert_eq!(r.model, first.spec().model);
+        let prompt = r.prompt.unwrap();
+        assert!(prompt.contains("done so far"), "{prompt}");
+        assert!(prompt.ends_with("go on"), "{prompt}");
     }
 
     #[test]
@@ -2195,6 +3145,7 @@ mod tests {
         ));
         let (plain, _) = Session::launch(req(Harness::Claude), "s0", "t", 1).unwrap();
         assert_eq!(plain.worktree_diff_exec(), Err(SessionError::NoWorktree));
+        assert_eq!(plain.checkpoint_list_exec(), Err(SessionError::NoCheckpoints));
 
         r.worktree = Some("s1".into());
         let (mut s, _) = Session::launch(r, "s1", "t", 1).unwrap();
@@ -2353,6 +3304,67 @@ mod tests {
         };
         c.set_policy(Some(only_git));
         assert_eq!(c.permissions().len(), 1);
+    }
+
+    /// agy 1.5.25 escalating a shell call in `accept-edits`: the item and
+    /// the request say a person decides; once ACC's policy answers, the
+    /// item says the policy did, and the policy's notice says why it asked.
+    #[test]
+    fn agent_escalations_reach_the_item_and_the_policy_log() {
+        use crate::policy::{Decision, Rule};
+        let log = include_str!("../tests/fixtures/acp/antigravity-1.5.25-autoreview.out.ndjson");
+        let tool = "call_5838864953937064373";
+        let escalated = Approval {
+            approved_by: ApprovedBy::User,
+            trigger: Some("default_fallback".into()),
+            mode: Some("accept-edits".into()),
+        };
+        let (a, _) = attached(Harness::Antigravity, log, true);
+        let item = a.transcript().get(tool).unwrap();
+        assert_eq!(item.approval.as_ref(), Some(&escalated));
+
+        // Up to the request, still waiting.
+        let open: String = log
+            .split_inclusive('\n')
+            .scan(false, |asked, l| {
+                let take = !*asked;
+                *asked |= l.contains("session/request_permission");
+                take.then(|| l.to_owned())
+            })
+            .collect();
+        let (mut b, _) = attached(Harness::Antigravity, &open, true);
+        assert_eq!(b.permissions().len(), 1);
+        assert_eq!(b.permissions()[0].approval.as_ref(), Some(&escalated));
+        let allow_all = Policy {
+            rules: vec![Rule {
+                decision: Decision::Allow,
+                tool: None,
+                path: None,
+                command: None,
+            }],
+        };
+        let ups = b.set_policy(Some(allow_all));
+        assert!(b.permissions().is_empty());
+        let notice = ups.iter().find_map(|u| match &u.event {
+            Event::Notice { message } => Some(message.as_str()),
+            _ => None,
+        });
+        assert_eq!(
+            notice,
+            Some("Allowed by policy: touch c.txt (escalated by the agent: default_fallback)")
+        );
+        assert!(
+            ups.iter()
+                .any(|u| matches!(&u.item, Some(ItemChange::Updated { id }) if id == tool))
+        );
+        let by_policy = Approval {
+            approved_by: ApprovedBy::Policy,
+            trigger: None,
+            mode: Some("accept-edits".into()),
+        };
+        assert_eq!(b.transcript().get(tool).unwrap().approval, Some(by_policy));
+        let sent = String::from_utf8(b.take_transmit()).unwrap();
+        assert!(sent.contains("\"optionId\":\"allow\""), "{sent}");
     }
 
     #[test]

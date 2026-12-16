@@ -33,7 +33,7 @@ mod session;
 
 pub use detached::{Detached, Read, Retry, list};
 pub use error::Error;
-pub use host::{AgentSocket, Auth, Host, HostKeyCheck, Output, SshConfig, Stream, StreamMsg};
+pub use host::{AgentSocket, Auth, Host, HostKeyCheck, Output, Proxy, SshConfig, Stream, StreamMsg};
 pub use keys::{KeyPair, generate_key};
 #[cfg(feature = "drivers")]
 pub use session::Session;
@@ -44,6 +44,6 @@ pub use acc_core::detached::{Listing, Status};
 #[cfg(feature = "drivers")]
 pub use acc_core::live::{Opening, SessionConfig};
 #[cfg(feature = "drivers")]
-pub use acc_core::session::SessionSpec;
+pub use acc_core::session::{LaunchRequest, SessionSpec};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

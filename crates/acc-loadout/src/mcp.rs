@@ -13,6 +13,7 @@
 //! | Copilot | `~/.copilot/mcp-config.json` | `mcpServers`, `type: local/http/sse`, `tools` |
 //! | opencode | `opencode.json(c)` | `mcp`, `type: local/remote`, `command` as an array, `enabled` |
 //! | pi | `~/.pi/agent/mcp.json`, `.pi/mcp.json` | `mcpServers`, `url` for HTTP (no SSE), `enabled` |
+//! | Antigravity | `~/.gemini/config/mcp_config.json` | `mcpServers`, `serverUrl` for HTTP (no SSE), `disabled` |
 
 use acc_core::harness::Harness;
 use serde::{Deserialize, Serialize};
@@ -109,17 +110,31 @@ enum Dialect {
     Opencode,
     /// pi: `url` means streamable HTTP, `enabled: false`; no SSE.
     Pi,
+    /// Antigravity: `serverUrl` means streamable HTTP (what `agy mcp add`
+    /// writes; `url` is read too), `disabled: true`; no SSE.
+    Antigravity,
 }
 
-fn dialect(harness: Harness) -> Option<(Dialect, &'static str)> {
-    Some(match harness {
-        Harness::Claude => (Dialect::Typed, "mcpServers"),
-        Harness::Cursor => (Dialect::Url, "mcpServers"),
-        Harness::Copilot => (Dialect::Copilot, "mcpServers"),
-        Harness::Opencode => (Dialect::Opencode, "mcp"),
-        Harness::Pi => (Dialect::Pi, "mcpServers"),
-        // Antigravity's MCP config location isn't known to ACC.
-        Harness::Codex | Harness::Antigravity => return None,
+/// How `harness`'s MCP config file is written.
+enum Format {
+    /// JSON(C), servers under the key.
+    Json(Dialect, &'static str),
+    /// Codex's `config.toml`, `[mcp_servers.<name>]`.
+    CodexToml,
+}
+
+/// Every harness is named, so a new one can't fall into another's format.
+/// A harness with no MCP config ACC can write would return
+/// [`LoadoutError::Unsupported`] here.
+fn format(harness: Harness) -> Result<Format, LoadoutError> {
+    Ok(match harness {
+        Harness::Claude => Format::Json(Dialect::Typed, "mcpServers"),
+        Harness::Codex => Format::CodexToml,
+        Harness::Cursor => Format::Json(Dialect::Url, "mcpServers"),
+        Harness::Copilot => Format::Json(Dialect::Copilot, "mcpServers"),
+        Harness::Opencode => Format::Json(Dialect::Opencode, "mcp"),
+        Harness::Pi => Format::Json(Dialect::Pi, "mcpServers"),
+        Harness::Antigravity => Format::Json(Dialect::Antigravity, "mcpServers"),
     })
 }
 
@@ -207,7 +222,7 @@ fn encode_json(d: Dialect, server: &McpServer) -> Result<Json, LoadoutError> {
             match d {
                 Dialect::Typed => put("type", Json::str("stdio")),
                 Dialect::Copilot | Dialect::Opencode => put("type", Json::str("local")),
-                Dialect::Url | Dialect::Pi => {}
+                Dialect::Url | Dialect::Pi | Dialect::Antigravity => {}
             }
             if d == Dialect::Opencode {
                 let mut parts = vec![command.as_str()];
@@ -239,8 +254,22 @@ fn encode_json(d: Dialect, server: &McpServer) -> Result<Json, LoadoutError> {
                         return Err(LoadoutError::Unsupported("pi takes no SSE servers".into()));
                     }
                 }
+                Dialect::Antigravity => {
+                    if sse {
+                        return Err(LoadoutError::Unsupported(
+                            "Antigravity takes no SSE servers".into(),
+                        ));
+                    }
+                }
             }
-            put("url", Json::str(url));
+            put(
+                if d == Dialect::Antigravity {
+                    "serverUrl"
+                } else {
+                    "url"
+                },
+                Json::str(url),
+            );
             if !headers.is_empty() {
                 put("headers", Json::string_map(headers));
             }
@@ -258,7 +287,7 @@ fn encode_json(d: Dialect, server: &McpServer) -> Result<Json, LoadoutError> {
                 put("enabled", Json::Bool(false));
             }
         }
-        Dialect::Url => {
+        Dialect::Url | Dialect::Antigravity => {
             if !server.enabled {
                 put("disabled", Json::Bool(true));
             }
@@ -288,8 +317,9 @@ fn json_doc(text: &str) -> Result<json::Document, LoadoutError> {
 
 /// The servers in `harness`'s config `text` (from [`read_script`]).
 pub fn servers(harness: Harness, text: &str) -> Result<Vec<McpServer>, LoadoutError> {
-    let Some((d, key)) = dialect(harness) else {
-        return Ok(codex_servers(text));
+    let (d, key) = match format(harness)? {
+        Format::Json(d, key) => (d, key),
+        Format::CodexToml => return Ok(codex_servers(text)),
     };
     let doc = json_doc(text)?;
     let Some(container) = doc.get(&[key]) else {
@@ -309,8 +339,9 @@ pub fn upsert(harness: Harness, text: &str, server: &McpServer) -> Result<String
     if !super::valid_entry_name(&server.name) {
         return Err(LoadoutError::InvalidName(server.name.clone()));
     }
-    let Some((d, key)) = dialect(harness) else {
-        return codex_upsert(text, server);
+    let (d, key) = match format(harness)? {
+        Format::Json(d, key) => (d, key),
+        Format::CodexToml => return codex_upsert(text, server),
     };
     let mut doc = json_doc(text)?;
     if doc.get(&[key]).is_some_and(|v| v.as_object().is_none()) {
@@ -324,10 +355,13 @@ pub fn upsert(harness: Harness, text: &str, server: &McpServer) -> Result<String
 
 /// `text` without the server `name` (unchanged when it isn't there).
 pub fn remove(harness: Harness, text: &str, name: &str) -> Result<String, LoadoutError> {
-    let Some((_, key)) = dialect(harness) else {
-        let mut doc = toml::Document::parse(text);
-        doc.remove_table(&format!("mcp_servers.{name}"));
-        return Ok(doc.text());
+    let key = match format(harness)? {
+        Format::Json(_, key) => key,
+        Format::CodexToml => {
+            let mut doc = toml::Document::parse(text);
+            doc.remove_table(&format!("mcp_servers.{name}"));
+            return Ok(doc.text());
+        }
     };
     let mut doc = json_doc(text)?;
     doc.remove(&[key, name])
@@ -485,6 +519,7 @@ mod tests {
             Harness::Copilot,
             Harness::Opencode,
             Harness::Pi,
+            Harness::Antigravity,
         ] {
             let text = "{\n  // mine\n  \"theme\": \"dark\"\n}\n";
             let a = upsert(h, text, &stdio("a")).unwrap();
@@ -515,6 +550,38 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_reads_what_agy_writes() {
+        // `agy mcp add` / `agy mcp disable` (1.5.30) output.
+        let text = r#"{
+  "mcpServers": {
+    "h1": {
+      "disabled": false,
+      "serverUrl": "https://x/mcp"
+    },
+    "s1": {
+      "args": [
+        "hi"
+      ],
+      "command": "echo",
+      "disabled": true
+    }
+  }
+}
+"#;
+        let got = servers(Harness::Antigravity, text).unwrap();
+        assert_eq!(got[0].portable(), http("h1"));
+        assert!(!got[1].enabled);
+        let b = upsert(Harness::Antigravity, text, &http("b")).unwrap();
+        assert!(
+            b.contains("\"serverUrl\": \"https://x/mcp\"") && !b.contains("\"url\""),
+            "{b}"
+        );
+        let on = set_enabled(Harness::Antigravity, text, "s1", true).unwrap();
+        assert!(servers(Harness::Antigravity, &on).unwrap()[1].enabled);
+        assert!(read_script(Harness::Antigravity, &Scope::Project { dir: "/w".into() }).is_none());
+    }
+
+    #[test]
     fn spellings() {
         let claude = upsert(Harness::Claude, "", &http("b")).unwrap();
         assert!(claude.contains("\"type\": \"http\""));
@@ -538,6 +605,10 @@ mod tests {
         };
         assert!(matches!(
             upsert(Harness::Pi, "", &sse),
+            Err(LoadoutError::Unsupported(_))
+        ));
+        assert!(matches!(
+            upsert(Harness::Antigravity, "", &sse),
             Err(LoadoutError::Unsupported(_))
         ));
         let claude_sse = upsert(Harness::Claude, "", &sse).unwrap();

@@ -103,10 +103,12 @@ impl ToolKind {
         let t = tool.to_ascii_lowercase();
         match t.as_str() {
             "bash" | "shell" | "execute" | "exec_command" | "local_shell" | "run_terminal_cmd"
-            | "terminal" | "commandexecution" => ToolKind::Shell,
+            | "terminal" | "commandexecution" | "run_command" => ToolKind::Shell,
             "edit" | "write" | "multiedit" | "notebookedit" | "apply_patch" | "patch" | "filechange"
-            | "delete" | "move" => ToolKind::Edit,
-            "read" | "glob" | "grep" | "ls" | "view" | "search" | "find" | "list" => ToolKind::Read,
+            | "delete" | "move" | "write_file" | "edit_file" => ToolKind::Edit,
+            "read" | "glob" | "grep" | "ls" | "view" | "search" | "find" | "list" | "read_file" => {
+                ToolKind::Read
+            }
             "webfetch" | "fetch" | "websearch" | "web_search" => ToolKind::Fetch,
             _ if t.starts_with("mcp") => ToolKind::Mcp,
             _ => ToolKind::Other,
@@ -472,9 +474,11 @@ fn content_text(v: &Value) -> Option<String> {
 fn subject(input: &Value) -> String {
     for key in [
         "command",
+        "CommandLine",
         "file_path",
         "path",
         "filePath",
+        "Path",
         "pattern",
         "url",
         "query",
@@ -530,7 +534,8 @@ fn tool_of(name: &str, kind: ToolKind, input: &Value, output: Option<String>) ->
 /// The files a tool's arguments name.
 fn input_paths(input: &Value) -> Vec<String> {
     let mut paths = Vec::new();
-    for key in ["file_path", "path", "filePath", "notebook_path"] {
+    // `Path`: Antigravity's `read_file`, `write_file` and `edit_file`.
+    for key in ["file_path", "path", "filePath", "notebook_path", "Path"] {
         if let Some(p) = str_at(input, key) {
             push_path(&mut paths, p);
         }
@@ -958,7 +963,9 @@ fn pi(kind: ItemKind, ext: &Value, text: &str) -> ItemDetail {
 /// Whether an ACP tool call runs another agent: opencode's `task` (input
 /// `subagent_type`/`agent`, `description`, `prompt`; `name` `subagent` or
 /// `task` from 2.2), and agents that name the tool `subagent`, `task` or
-/// `Task` with an agent and a prompt, and Cursor's `_toolName: "task"` input.
+/// `Task` with an agent and a prompt, Cursor's `_toolName: "task"` input, and
+/// Antigravity's `invoke_subagent` (input `Prompt`, `Role`, `TypeName`) and
+/// `run_workflow` (input `Description`, `Script`: agents a script starts).
 pub(crate) fn acp_is_subagent(update: &Value) -> bool {
     let input = update.get("rawInput").unwrap_or(&Value::Null);
     let title = str_at(update, "title").unwrap_or_default();
@@ -967,8 +974,10 @@ pub(crate) fn acp_is_subagent(update: &Value) -> bool {
     // Cursor 2026.11 titles the call "Task: <description>" and names the tool
     // in the input.
     let input_tool = str_at(input, "_toolName").map(str::to_ascii_lowercase);
-    matches!(tool.as_deref(), Some("subagent" | "task"))
-        || matches!(input_tool.as_deref(), Some("subagent" | "task"))
+    matches!(
+        tool.as_deref(),
+        Some("subagent" | "task" | "invoke_subagent" | "run_workflow")
+    ) || matches!(input_tool.as_deref(), Some("subagent" | "task"))
         || (named("subagent_type") && (named("prompt") || named("description")))
         || (named("agent") && (named("task") || named("prompt")))
         || matches!(title, "task" | "Task" | "subagent" | "Subagent" | "Agent")
@@ -1005,10 +1014,15 @@ fn acp_task_output(text: &str) -> (Option<String>, Option<String>) {
     (child, (!report.is_empty()).then(|| report.to_owned()))
 }
 
+/// A subagent over ACP: its tool call, and the child session's record
+/// under `subagent` when the agent announced it with `subagent_update`
+/// (schema 1.34: `sessionId`, `title`, `description`, `state`, and the
+/// `prompt` and `report` acc took from session-directed messages).
 fn acp_subagent(name: &str, ext: &Value, output: Option<String>, text: &str) -> ItemDetail {
     let null = Value::Null;
     let input = ext.get("rawInput").unwrap_or(&null);
     let raw_out = ext.get("rawOutput").unwrap_or(&null);
+    let sub = ext.get("subagent").unwrap_or(&null);
     let (child_in_text, report) = output.as_deref().map(acp_task_output).unwrap_or_default();
     let child = raw_out
         .pointer("/metadata/sessionID")
@@ -1016,25 +1030,88 @@ fn acp_subagent(name: &str, ext: &Value, output: Option<String>, text: &str) -> 
         .or_else(|| raw_out.get("sessionId"))
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .or(child_in_text);
+        .or(child_in_text)
+        .or_else(|| owned(sub, "sessionId"));
     let title = owned(ext, "title").filter(|t| !t.is_empty());
+    let label = owned(sub, "title").filter(|t| !t.is_empty());
+    // The child's work state; an idle child says why it stopped, unless it
+    // simply finished.
+    let state = sub.get("state").unwrap_or(&null);
+    let sub_status = match (str_at(state, "state"), str_at(state, "stopReason")) {
+        (Some("idle"), Some(reason)) if reason != "end_turn" => Some(reason.to_owned()),
+        (Some(s), _) => Some(s.to_owned()),
+        _ => None,
+    };
+    let failure = state
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let report = report
+        .or_else(|| owned(sub, "report").filter(|r| !r.is_empty()))
+        .or_else(|| (!text.is_empty()).then(|| text.to_owned()))
+        .or(failure);
+    // A child with no tool call to run under is its announcement's.
+    let tool = if ext.get("toolCallId").is_none() && !sub.is_null() {
+        "subagent_update"
+    } else {
+        name
+    };
     ItemDetail::Subagent {
-        tool: name.to_owned(),
-        agent: owned(input, "subagent_type").or_else(|| owned(input, "agent")),
-        description: owned(input, "description").or(title).unwrap_or_default(),
-        prompt: owned(input, "prompt").or_else(|| owned(input, "task")),
+        tool: tool.to_owned(),
+        agent: owned(input, "subagent_type")
+            .or_else(|| owned(input, "agent"))
+            .or_else(|| owned(input, "Role"))
+            .or_else(|| owned(input, "TypeName"))
+            .or_else(|| label.clone()),
+        description: owned(input, "description")
+            .or_else(|| owned(input, "Description"))
+            .or_else(|| owned(sub, "description").filter(|d| !d.is_empty()))
+            .or(title)
+            .or(label)
+            .unwrap_or_default(),
+        prompt: owned(input, "prompt")
+            .or_else(|| owned(input, "Prompt"))
+            .or_else(|| owned(input, "task"))
+            .or_else(|| owned(sub, "prompt").filter(|p| !p.is_empty())),
         child,
         status: raw_out
             .pointer("/metadata/status")
             .and_then(Value::as_str)
             .map(str::to_owned)
+            .or(sub_status)
             .or_else(|| owned(ext, "status")),
-        output: report.or_else(|| (!text.is_empty()).then(|| text.to_owned())),
+        output: report,
         model: raw_out
             .pointer("/metadata/model/modelID")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        background: false,
+        // opencode 2.3: the call returned while the child runs on.
+        background: raw_out.pointer("/metadata/status").and_then(Value::as_str) == Some("running"),
+    }
+}
+
+/// Antigravity's one tool for client-configured MCP servers, which it loads
+/// lazily from 1.5.26: input `ServerName`, `ToolName` and the tool's own
+/// `Arguments`.
+const AGY_MCP_TOOL: &str = "call_mcp_tool";
+
+/// An Antigravity `call_mcp_tool` call as the MCP tool it runs: named
+/// `mcp__<server>__<tool>` (as Claude names MCP tools, so one policy rule
+/// matches on both), with the tool's own arguments as its input.
+fn acp_mcp_call(ext: &Value, title: String, output: Option<String>) -> ItemDetail {
+    let raw = ext.get("rawInput").unwrap_or(&Value::Null);
+    let tool = match (str_at(raw, "ServerName"), str_at(raw, "ToolName")) {
+        (Some(server), Some(tool)) => format!("mcp__{server}__{tool}"),
+        _ => AGY_MCP_TOOL.to_owned(),
+    };
+    let input = raw.get("Arguments").unwrap_or(raw).clone();
+    ItemDetail::Tool {
+        tool,
+        kind: ToolKind::Mcp,
+        title: if title.is_empty() { subject(&input) } else { title },
+        input,
+        output,
+        paths: Vec::new(),
     }
 }
 
@@ -1042,6 +1119,10 @@ fn acp_subagent(name: &str, ext: &Value, output: Option<String>, text: &str) -> 
 /// name when the agent gives one (`name`, opencode 2.2), else by ACP's
 /// tool kind.
 pub(crate) fn acp_tool_kind(update: &Value) -> ItemKind {
+    // Antigravity marks its MCP calls `execute`; they run no command.
+    if str_at(update, "name") == Some(AGY_MCP_TOOL) {
+        return ItemKind::ToolCall;
+    }
     match str_at(update, "name").map(ToolKind::of) {
         Some(ToolKind::Shell) => ItemKind::CommandExecution,
         Some(ToolKind::Edit) => ItemKind::FileChange,
@@ -1058,22 +1139,29 @@ fn acp(kind: ItemKind, ext: &Value, text: &str) -> ItemDetail {
         .get("content")
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice);
-    let diffs: Vec<FileDiff> = content
+    let acp_kind = str_at(ext, "kind").unwrap_or("other");
+    let mut diffs: Vec<FileDiff> = content
         .iter()
         .filter(|c| str_at(c, "type") == Some("diff"))
-        .map(|c| {
-            let path = str_at(c, "path").unwrap_or_default();
-            let new = str_at(c, "newText").unwrap_or_default();
-            match c.get("oldText").and_then(Value::as_str) {
-                Some(old) => FileDiff::from_texts(path, old, new, FileChangeKind::Update),
-                None => FileDiff::new(path.to_owned(), FileChangeKind::Add, whole(new, LineTag::Add)),
-            }
-        })
+        .map(|c| acp_diff(c, acp_kind == "delete"))
         .collect();
+    // A delete without a diff to show: the files it removes.
+    if diffs.is_empty() && acp_kind == "delete" {
+        for loc in ext
+            .get("locations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(p) = str_at(loc, "path").filter(|p| !p.is_empty()) {
+                diffs.push(FileDiff::new(p.to_owned(), FileChangeKind::Delete, Vec::new()));
+            }
+        }
+    }
     // The tool's name when the agent gives one (opencode 2.2: `shell`,
-    // `patch`, `read`, ...); otherwise ACP's tool kind (`read`, `edit`,
-    // `execute`, ...) is the closest it has.
-    let acp_kind = str_at(ext, "kind").unwrap_or("other");
+    // `patch`, `read`, ...; Antigravity: `run_command`, `read_file`, ...);
+    // otherwise ACP's tool kind (`read`, `edit`, `execute`, ...) is the
+    // closest it has.
     let name = str_at(ext, "name").filter(|n| !n.is_empty()).unwrap_or(acp_kind);
     let tool_kind = match ToolKind::of(name) {
         ToolKind::Other => ToolKind::of(acp_kind),
@@ -1093,16 +1181,24 @@ fn acp(kind: ItemKind, ext: &Value, text: &str) -> ItemDetail {
         .join("\n");
     let raw_out = ext.get("rawOutput").and_then(content_text);
     let output = if output.is_empty() { raw_out } else { Some(output) };
-    if kind == ItemKind::Subagent {
+    // A tool call not started yet (an approval's preview) is a subagent by
+    // what it says, as it would be when it starts.
+    if kind == ItemKind::Subagent || (kind == ItemKind::ToolCall && acp_is_subagent(ext)) {
         return acp_subagent(name, ext, output, text);
     }
-    let input = ext.get("rawInput").cloned().unwrap_or(Value::Null);
     let title = owned(ext, "title").unwrap_or_default();
+    if name == AGY_MCP_TOOL {
+        return acp_mcp_call(ext, title, output);
+    }
+    let input = ext.get("rawInput").cloned().unwrap_or(Value::Null);
     if kind == ItemKind::CommandExecution || acp_kind == "execute" || tool_kind == ToolKind::Shell {
         return ItemDetail::Command {
             tool: name.to_owned(),
-            command: owned(&input, "command").unwrap_or(title),
-            cwd: owned(&input, "cwd"),
+            // Antigravity's `run_command`: `CommandLine`, `Cwd`.
+            command: owned(&input, "command")
+                .or_else(|| owned(&input, "CommandLine"))
+                .unwrap_or(title),
+            cwd: owned(&input, "cwd").or_else(|| owned(&input, "Cwd")),
             output: output.unwrap_or_else(|| text.to_owned()),
             exit_code: ext
                 .pointer("/rawOutput/exitCode")
@@ -1129,6 +1225,27 @@ fn acp(kind: ItemKind, ext: &Value, text: &str) -> ItemDetail {
         input,
         output,
         paths,
+    }
+}
+
+/// One ACP `diff` content block. No `oldText` is a new file; a `null`
+/// `newText`, or an empty one in a `delete` tool call, removes the file.
+fn acp_diff(c: &Value, deleting: bool) -> FileDiff {
+    let path = str_at(c, "path").unwrap_or_default().to_owned();
+    let old = c.get("oldText").and_then(Value::as_str);
+    let new = c.get("newText").and_then(Value::as_str);
+    match (old, new) {
+        (Some(old), None) => FileDiff::new(path, FileChangeKind::Delete, whole(old, LineTag::Remove)),
+        (Some(old), Some("")) if deleting => {
+            FileDiff::new(path, FileChangeKind::Delete, whole(old, LineTag::Remove))
+        }
+        (None, _) if deleting => FileDiff::new(path, FileChangeKind::Delete, Vec::new()),
+        (Some(old), Some(new)) => FileDiff::from_texts(&path, old, new, FileChangeKind::Update),
+        (None, new) => FileDiff::new(
+            path,
+            FileChangeKind::Add,
+            whole(new.unwrap_or_default(), LineTag::Add),
+        ),
     }
 }
 
@@ -1416,6 +1533,85 @@ mod tests {
         };
         assert_eq!(files[0].hunks[0].old_start, 1);
         assert_eq!((files[0].added, files[0].removed), (1, 1));
+    }
+
+    #[test]
+    fn acp_delete_diffs_remove_the_file() {
+        let ext = json!({"toolCallId": "t", "kind": "delete", "title": "Delete a.txt",
+            "content": [{"type": "diff", "path": "/w/a.txt", "oldText": "1\n2\n", "newText": ""}]});
+        let ItemDetail::FileChange { files, .. } =
+            detail(Harness::Antigravity, ItemKind::FileChange, &ext, "")
+        else {
+            panic!("file change")
+        };
+        assert_eq!(
+            (files[0].kind, files[0].added, files[0].removed),
+            (FileChangeKind::Delete, 0, 2)
+        );
+        // A null `newText` deletes whatever the tool kind.
+        let ext = json!({"kind": "edit",
+            "content": [{"type": "diff", "path": "/w/b.txt", "oldText": "x\n", "newText": null}]});
+        let ItemDetail::FileChange { files, .. } = detail(Harness::Cursor, ItemKind::FileChange, &ext, "")
+        else {
+            panic!("file change")
+        };
+        assert_eq!((files[0].kind, files[0].removed), (FileChangeKind::Delete, 1));
+        // A delete with no diff is the files it names.
+        let ext = json!({"kind": "delete", "locations": [{"path": "/w/c.txt"}]});
+        let ItemDetail::FileChange { files, .. } =
+            detail(Harness::Antigravity, ItemKind::FileChange, &ext, "")
+        else {
+            panic!("file change")
+        };
+        assert_eq!(
+            (files[0].path.as_str(), files[0].kind),
+            ("/w/c.txt", FileChangeKind::Delete)
+        );
+    }
+
+    #[test]
+    fn antigravity_tools_by_name_and_input() {
+        assert_eq!(ToolKind::of("run_command"), ToolKind::Shell);
+        assert_eq!(ToolKind::of("read_file"), ToolKind::Read);
+        assert_eq!(ToolKind::of("write_file"), ToolKind::Edit);
+        assert_eq!(ToolKind::of("edit_file"), ToolKind::Edit);
+        // The title is a summary agy writes; the command is `CommandLine`.
+        let run = json!({"toolCallId": "c", "name": "run_command", "kind": "execute",
+            "title": "Run Echo Acc Live Test",
+            "rawInput": {"CommandLine": "echo hi", "Cwd": "/w", "WaitMsBeforeAsync": 5000}});
+        assert_eq!(acp_tool_kind(&run), ItemKind::CommandExecution);
+        let ItemDetail::Command { command, cwd, .. } =
+            detail(Harness::Antigravity, ItemKind::CommandExecution, &run, "")
+        else {
+            panic!("command")
+        };
+        assert_eq!((command.as_str(), cwd.as_deref()), ("echo hi", Some("/w")));
+        let read = json!({"name": "read_file", "kind": "read", "rawInput": {"Path": "/w/a.txt"}});
+        let ItemDetail::Tool {
+            kind, paths, title, ..
+        } = detail(Harness::Antigravity, ItemKind::ToolCall, &read, "")
+        else {
+            panic!("tool")
+        };
+        assert_eq!(
+            (kind, paths.as_slice(), title.as_str()),
+            (ToolKind::Read, &["/w/a.txt".to_owned()][..], "/w/a.txt")
+        );
+        let write = json!({"name": "write_file", "kind": "edit", "rawInput": {"Path": "/w/n.txt"}});
+        assert_eq!(acp_tool_kind(&write), ItemKind::FileChange);
+        // An approval for `invoke_subagent` before its call starts.
+        let sub = json!({"toolCallId": "s", "name": "invoke_subagent", "kind": "other",
+            "title": "Run invoke_subagent",
+            "rawInput": {"Prompt": "say hi", "Role": "Greeter", "TypeName": "self"}});
+        let ItemDetail::Subagent { agent, prompt, .. } =
+            ItemFeed::new(Harness::Antigravity).preview(Some("s"), ItemKind::ToolCall, &sub)
+        else {
+            panic!("subagent")
+        };
+        assert_eq!(
+            (agent.as_deref(), prompt.as_deref()),
+            (Some("Greeter"), Some("say hi"))
+        );
     }
 
     #[test]

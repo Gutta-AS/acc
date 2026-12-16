@@ -7,7 +7,9 @@
 //! launch time, so the same rules work on a Mac and on a Linux box reached
 //! over SSH, and nothing is installed. A host that can't sandbox (no
 //! `bwrap`, user namespaces blocked, `sandbox-exec` missing or refusing)
-//! still starts the harness, unconfined, and says so ([`Applied::None`]).
+//! still starts the harness, unconfined, and says so ([`Applied::None`]),
+//! unless the rules are [`Rules::required`]: then the launch fails with
+//! [`crate::detached::EXIT_NO_SANDBOX`].
 //!
 //! Under the default preset the harness reads the whole filesystem except
 //! credentials, and writes only its working directory, the repository's git
@@ -18,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::detached::quote_path;
 use crate::harness::{Harness, LaunchSpec};
-use crate::shell::{join, quote};
+use crate::shell::{join, join_args, quote};
 
 /// How much of the workspace a sandboxed session may change.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -74,6 +76,11 @@ pub struct Rules {
     /// Otherwise they go last.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seatbelt_before: Option<String>,
+    /// A host that can't apply the rules doesn't start the harness at all
+    /// (see [`crate::session::LaunchRequest::require_sandbox`]); otherwise
+    /// it starts it unconfined.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
 }
 
 /// Package caches every harness's tools may fill.
@@ -118,7 +125,13 @@ pub fn state_paths(harness: Harness) -> &'static [&'static str] {
             "~/.local/share/claude",
         ],
         Harness::Codex => &["~/.codex"],
-        Harness::Cursor => &["~/.cursor", "~/.config/cursor", "~/.local/share/cursor-agent"],
+        // `~/.grok`: Grok Build 2.x, which replaced the Cursor CLI.
+        Harness::Cursor => &[
+            "~/.cursor",
+            "~/.config/cursor",
+            "~/.local/share/cursor-agent",
+            "~/.grok",
+        ],
         Harness::Copilot => &["~/.copilot", "~/.config/github-copilot"],
         Harness::Pi => &["~/.pi"],
         Harness::Opencode => &[
@@ -163,6 +176,7 @@ pub fn rules(harness: Harness, sandbox: &Sandbox) -> Rules {
         seatbelt_args: owned(nested_off(harness)),
         // `agent acp` takes no options of its own.
         seatbelt_before: (harness == Harness::Cursor).then(|| "acp".to_owned()),
+        required: false,
     }
 }
 
@@ -334,12 +348,18 @@ pub fn argv_script(rules: &Rules, spec: &LaunchSpec) -> String {
          *) acc_sb=\"none no sandbox on $(uname -s)\" ;;\n\
          esac\n",
     );
-    let mut cmd: Vec<String> = Vec::new();
-    if !spec.env.is_empty() {
-        cmd.push("env".into());
-        cmd.extend(spec.env.iter().map(|(k, v)| format!("{k}={v}")));
-    }
-    cmd.push(spec.program.clone());
+    // `env K=V`, with a leading `~/` in a value expanded on the host.
+    let env: String = if spec.env.is_empty() {
+        String::new()
+    } else {
+        let vars: Vec<String> = spec
+            .env
+            .iter()
+            .map(|(k, v)| format!("{}={}", quote(k), quote_path(v)))
+            .collect();
+        format!(" env {}", vars.join(" "))
+    };
+    let mut cmd: Vec<String> = vec![spec.program.clone()];
     // The flags go last, or before the subcommand that takes none.
     let split = rules
         .seatbelt_before
@@ -349,8 +369,8 @@ pub fn argv_script(rules: &Rules, spec: &LaunchSpec) -> String {
     let (head, tail) = spec.args.split_at(split);
     cmd.extend(head.iter().cloned());
     s.push_str(&format!(
-        "set -- \"$@\" {}\n",
-        join(cmd.iter().map(String::as_str))
+        "set -- \"$@\"{env} {}\n",
+        join_args(cmd.iter().map(String::as_str))
     ));
     if !rules.seatbelt_args.is_empty() {
         s.push_str(&format!(
@@ -361,7 +381,7 @@ pub fn argv_script(rules: &Rules, spec: &LaunchSpec) -> String {
     if !tail.is_empty() {
         s.push_str(&format!(
             "set -- \"$@\" {}\n",
-            join(tail.iter().map(String::as_str))
+            join_args(tail.iter().map(String::as_str))
         ));
     }
     s
@@ -488,6 +508,7 @@ mod tests {
             show: vec!["~/.ssh/config".into()],
             seatbelt_args: vec![],
             seatbelt_before: None,
+            required: false,
         };
         let p = seatbelt_profile(&r);
         assert!(!p.contains("a\"b"), "paths are parameters, never spliced in");
@@ -542,7 +563,7 @@ mod tests {
             )),
         );
         assert!(cursor.contains(
-            "set -- \"$@\" nice agent --model gpt-5\n\
+            "set -- \"$@\" env GROK_DISABLE_AUTOUPDATER=1 nice agent --model gpt-5\n\
              if [ \"$acc_sb\" = seatbelt ]; then set -- \"$@\" --sandbox disabled; fi\n\
              set -- \"$@\" acp\n"
         ));

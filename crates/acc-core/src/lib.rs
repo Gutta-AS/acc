@@ -46,6 +46,7 @@
 
 // Host side: what an embedder needs to provision and inspect sessions
 // without driving one. Always built.
+pub mod checkpoint;
 pub mod detached;
 pub mod exec;
 pub mod harness;

@@ -204,6 +204,20 @@ impl AccSession {
         self.convert(lock(&self.inner).take_updates(now_ms))
     }
 
+    /// When to call `tick` next (milliseconds since the Unix epoch), or
+    /// null while nothing waits for the log to fall silent. Ask again after
+    /// every `feed` and `command`.
+    pub fn next_tick_ms(&self) -> Option<u64> {
+        lock(&self.inner).next_tick_ms()
+    }
+
+    /// Acts on the time: once the log has been silent long enough, returns
+    /// what that means, such as a turn that background work woke (with no
+    /// prompt to reply to) completing. Cheap to call early.
+    pub fn tick(&self, now_ms: u64) -> Vec<AccUpdate> {
+        self.convert(lock(&self.inner).tick(now_ms))
+    }
+
     /// Also give every update its event as JSON, the line `acc run --json`
     /// would print, in `AccUpdate::event_json`. Off by default, so clients
     /// that don't read it don't pay for it. For libraries that read ACC's
@@ -235,6 +249,23 @@ impl AccSession {
 
     pub fn state(&self) -> Option<AccSessionState> {
         lock(&self.inner).state().cloned().map(Into::into)
+    }
+
+    /// Why the session can't go on, when retrying won't help:
+    /// `SessionNotFound` once the harness says it doesn't have the session
+    /// (`revive` resumed it, or a prompt or option change was sent to it).
+    /// The state is `Error` by then.
+    pub fn failure(&self) -> Option<AccError> {
+        lock(&self.inner).failure().map(Into::into)
+    }
+
+    /// A new session of the same harness and settings, primed with this
+    /// session's conversation and `next`, for one whose harness lost it
+    /// (`failure` is `SessionNotFound`). Ask the session that followed the
+    /// earlier run (or was restored from its snapshot): a revived one starts
+    /// reading after it. Stop the revived run, then `launch` this.
+    pub fn fresh_start(&self, next: Option<String>) -> AccLaunchRequest {
+        lock(&self.inner).fresh_start(next.as_deref()).into()
     }
 
     pub fn items(&self) -> Vec<AccItem> {
@@ -298,6 +329,29 @@ impl AccSession {
     /// Stops the harness and deletes the worktree with its branch.
     pub fn worktree_discard_exec(&self) -> Result<AccExec, AccError> {
         Ok(lock(&self.inner).worktree_discard_exec()?.into())
+    }
+
+    /// Prints the session's checkpoints (parse them with `parse_checkpoints`).
+    pub fn checkpoint_list_exec(&self) -> Result<AccExec, AccError> {
+        Ok(lock(&self.inner).checkpoint_list_exec()?.into())
+    }
+
+    /// Prints what changed between two checkpoints (to the files as they
+    /// are now without `to`) as a `git diff`; exits 10 when one is gone.
+    pub fn checkpoint_diff_exec(&self, from: u32, to: Option<u32>) -> Result<AccExec, AccError> {
+        Ok(lock(&self.inner).checkpoint_diff_exec(from, to)?.into())
+    }
+
+    /// Puts the files back to a checkpoint (parse the output with
+    /// `parse_restore`). Exits 10 when it is gone, 11 while a turn runs,
+    /// 12 when git refused to update the files.
+    pub fn checkpoint_restore_exec(&self, seq: u32) -> Result<AccExec, AccError> {
+        Ok(lock(&self.inner).checkpoint_restore_exec(seq)?.into())
+    }
+
+    /// Keeps the last `keep` checkpoints; 0 removes them all.
+    pub fn checkpoint_prune_exec(&self, keep: u32) -> Result<AccExec, AccError> {
+        Ok(lock(&self.inner).checkpoint_prune_exec(keep)?.into())
     }
 
     /// What the session spent over time, for `roll_up_usage`.
@@ -408,6 +462,21 @@ pub fn parse_session_events(stdout: String) -> Vec<AccHostEvent> {
         .collect()
 }
 
+/// Parses a session's checkpoints (from `checkpoint_list_exec`).
+#[uniffi::export]
+pub fn parse_checkpoints(stdout: String) -> Vec<AccCheckpoint> {
+    acc_core::checkpoint::parse_checkpoints(&stdout)
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
+/// Parses the output of `checkpoint_restore_exec`.
+#[uniffi::export]
+pub fn parse_restore(stdout: String) -> Option<AccRestoreSummary> {
+    acc_core::checkpoint::parse_restore(&stdout).map(Into::into)
+}
+
 /// Finds the installed harnesses (login `PATH`, with versions).
 #[uniffi::export]
 pub fn probe_exec() -> AccExec {
@@ -470,7 +539,7 @@ pub fn permission_settings_read_exec(harness: AccHarness, cwd: String) -> Option
 
 /// Adds `rules` to the settings `existing` (from
 /// `permission_settings_read_exec`) and writes them back, so the harness
-/// stops asking: Claude, Codex, Cursor and opencode.
+/// stops asking: Claude, Codex, Cursor, opencode and Antigravity.
 #[uniffi::export]
 pub fn permission_settings_write_exec(
     harness: AccHarness,
@@ -480,7 +549,7 @@ pub fn permission_settings_write_exec(
 ) -> Result<AccSettingsWrite, AccError> {
     let h = harness.into();
     let rules: Vec<_> = rules.into_iter().map(Into::into).collect();
-    let (text, skipped) = policy::merge_settings(h, &existing, &rules).map_err(|e| match e {
+    let (text, skipped) = policy::merge_settings(h, &existing, &rules, &cwd).map_err(|e| match e {
         policy::SettingsError::Unsupported(_) => AccError::Unsupported {
             reason: e.to_string(),
         },
@@ -541,11 +610,15 @@ mod tests {
     #[test]
     fn launch_attach_feed_round_trip_through_ffi_types() {
         let req = AccLaunchRequest {
+            account: None,
+            allow_account_switch: false,
             sandbox: None,
+            require_sandbox: false,
             deny_instead_of_prompting: false,
-            system_prompt: None,
+            system_prompt: Some("Be terse.".into()),
             mcp_servers: vec![],
             spend_cap: None,
+            checkpoints: false,
             harness: AccHarness::Claude,
             cwd: "/w".into(),
             model: None,
@@ -567,8 +640,10 @@ mod tests {
         assert!(s.take_launch_exec().is_some());
         assert!(s.take_launch_exec().is_none());
         assert!(!s.take_transmit().is_empty());
+        assert_eq!(s.spec().system_prompt.as_deref(), Some("Be terse."));
 
         let b = AccSession::attach(s.spec().json, "desk".into()).unwrap();
+        assert_eq!(b.spec().system_prompt.as_deref(), Some("Be terse."));
         b.on_status(format!("alive 3 {}", HI.len()), 2);
         let ups = b.feed(HI.to_vec(), 3);
         assert!(ups.iter().all(|u| u.replay));
@@ -587,11 +662,15 @@ mod tests {
     #[test]
     fn event_json_is_opt_in() {
         let req = AccLaunchRequest {
+            account: None,
+            allow_account_switch: false,
             sandbox: None,
+            require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
             mcp_servers: vec![],
             spend_cap: None,
+            checkpoints: false,
             harness: AccHarness::Claude,
             cwd: "/w".into(),
             model: None,
@@ -638,13 +717,19 @@ mod tests {
             command: "sh".into(),
             args: vec!["/h/server.sh".into()],
             env: HashMap::from([("ACC_UI_SESSION".into(), "s1".into())]),
+            url: None,
+            headers: HashMap::new(),
         };
         let req = |spend_cap, mcp_servers| AccLaunchRequest {
+            account: None,
+            allow_account_switch: false,
             sandbox: None,
+            require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
             mcp_servers,
             spend_cap,
+            checkpoints: false,
             harness: AccHarness::Claude,
             cwd: "/w".into(),
             model: None,
@@ -710,11 +795,15 @@ mod tests {
     #[test]
     fn images_cross_as_bytes_and_oversized_ones_are_rejected() {
         let req = AccLaunchRequest {
+            account: None,
+            allow_account_switch: false,
             sandbox: None,
+            require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
             mcp_servers: vec![],
             spend_cap: None,
+            checkpoints: false,
             harness: AccHarness::Claude,
             cwd: "/w".into(),
             model: None,
@@ -742,6 +831,7 @@ mod tests {
             .command(AccCommand::Prompt {
                 text: "look".into(),
                 attachments: vec![png],
+                synthetic: false,
             })
             .unwrap()
         else {
@@ -758,6 +848,7 @@ mod tests {
             s.command(AccCommand::Prompt {
                 text: String::new(),
                 attachments: vec![huge],
+                synthetic: false,
             }),
             Err(AccError::AttachmentRejected { .. })
         ));
@@ -767,11 +858,15 @@ mod tests {
     fn subagents_cross_the_ffi() {
         const SUB: &[u8] = include_bytes!("../../acc-core/tests/fixtures/claude/subagents.ndjson");
         let req = AccLaunchRequest {
+            account: None,
+            allow_account_switch: false,
             sandbox: None,
+            require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
             mcp_servers: vec![],
             spend_cap: None,
+            checkpoints: false,
             harness: AccHarness::Claude,
             cwd: "/w".into(),
             model: None,
@@ -818,11 +913,15 @@ mod tests {
     fn snapshots_restore_through_ffi() {
         let s = AccSession::launch(
             AccLaunchRequest {
+                account: None,
+                allow_account_switch: false,
                 sandbox: None,
+                require_sandbox: false,
                 deny_instead_of_prompting: false,
                 system_prompt: None,
                 mcp_servers: vec![],
                 spend_cap: None,
+                checkpoints: false,
                 harness: AccHarness::Claude,
                 cwd: "/w".into(),
                 model: None,
@@ -863,11 +962,15 @@ mod tests {
             include_bytes!("../../acc-core/tests/fixtures/claude/background-agent-wakes.ndjson");
         let s = AccSession::launch(
             AccLaunchRequest {
+                account: None,
+                allow_account_switch: false,
                 sandbox: None,
+                require_sandbox: false,
                 deny_instead_of_prompting: false,
                 system_prompt: None,
                 mcp_servers: vec![],
                 spend_cap: None,
+                checkpoints: false,
                 harness: AccHarness::Claude,
                 cwd: "/w".into(),
                 model: None,
@@ -909,11 +1012,15 @@ mod tests {
             .collect();
         let s = AccSession::launch(
             AccLaunchRequest {
+                account: None,
+                allow_account_switch: false,
                 sandbox: None,
+                require_sandbox: false,
                 deny_instead_of_prompting: false,
                 system_prompt: None,
                 mcp_servers: vec![],
                 spend_cap: None,
+                checkpoints: false,
                 harness: AccHarness::Claude,
                 cwd: "/w".into(),
                 model: None,

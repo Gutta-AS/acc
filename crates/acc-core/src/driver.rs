@@ -29,6 +29,11 @@ pub enum DriverError {
     /// [`crate::command::validate_attachments`].
     #[error("attachment rejected: {0}")]
     AttachmentRejected(String),
+    /// The harness has no session by this native id (lost with its state,
+    /// or never there), so it can't be resumed or prompted. Start a new session primed
+    /// with the conversation instead ([`crate::session::Session::fresh_start`]).
+    #[error("the harness has no session {0}")]
+    SessionNotFound(String),
 }
 
 /// Translates between one harness protocol and ACC's model.
@@ -89,6 +94,29 @@ pub trait Driver: Send {
     }
 
     fn on_history(&mut self, _output: &str) {}
+
+    /// How long the harness has to stay silent before [`Driver::on_quiet`]
+    /// ends what only silence ends, such as a turn the agent started on its
+    /// own when background work woke it (ACP sends no reply for that turn).
+    /// `None` while nothing waits on silence. Drivers have no clock: the
+    /// session layer measures the silence from the last output it fed.
+    fn quiet_after_ms(&self) -> Option<u64> {
+        None
+    }
+
+    /// The harness stayed silent for [`Driver::quiet_after_ms`]. Returns
+    /// the events that silence implies (the woken turn completed).
+    fn on_quiet(&mut self) -> Vec<Event> {
+        Vec::new()
+    }
+
+    /// Why the session can't go on, when that calls for something other
+    /// than retrying: [`DriverError::SessionNotFound`] when the harness
+    /// doesn't know the session it was asked to resume, prompt or set an
+    /// option on.
+    fn failure(&self) -> Option<DriverError> {
+        None
+    }
 
     /// The driver's whole state, for [`crate::session::Session::snapshot`].
     /// Restored by deserializing the concrete driver for the harness.

@@ -1,11 +1,13 @@
 // Types for @acc/node. The core's values are its serde shapes, as in acc-wasm's declarations.
 
-export type HarnessId = "claude" | "codex" | "cursor" | "copilot" | "pi" | "opencode";
+export type HarnessId = "claude" | "codex" | "cursor" | "copilot" | "pi" | "opencode" | "antigravity";
 
 export interface HarnessInfo {
   harness: HarnessId;
   id: string;
   program: string;
+  /** Every name the harness can be installed as, `program` first (Cursor: `agent`, `cursor-agent`, `grok`). */
+  programs: string[];
   display_name: string;
   native_acp: boolean;
 }
@@ -14,9 +16,9 @@ export interface LaunchSpec {
   program: string;
   args: string[];
   env: [string, string][];
-  protocol: "claude_stream_json" | "codex_app_server" | "acp" | "pi_rpc" | "opencode_http";
+  protocol: "claude_stream_json" | "codex_app_server" | "acp" | "pi_rpc";
   /** Set for a sandboxed session: the paths it may write and may not read. */
-  sandbox?: { workspace: boolean; write: string[]; hide: string[]; show?: string[]; seatbelt_args?: string[]; seatbelt_before?: string } | null;
+  sandbox?: { workspace: boolean; write: string[]; hide: string[]; show?: string[]; seatbelt_args?: string[]; seatbelt_before?: string; required?: boolean } | null;
 }
 
 export type RunState =
@@ -24,6 +26,8 @@ export type RunState =
   | { state: "working"; progress: number | null }
   | { state: "blocked"; kind: "permission" | "question" | "auth" }
   | { state: "done" }
+  /** The turn ended, but background work (a background subagent) will start another on its own. */
+  | { state: "waiting" }
   | { state: "error" }
   | { state: "exited" };
 
@@ -106,6 +110,23 @@ export interface Item {
   started_at_ms?: number;
   /** When the harness says the item finished, ms since the Unix epoch. */
   completed_at_ms?: number;
+  /** The session log's length once the line that began the item was read. */
+  log_offset?: number;
+  /** Who decided whether this tool call runs without asking, when anyone says. */
+  approval?: Approval;
+  /** ACC's refs to the images a user message carried (absent without images). */
+  images?: ImageRef[];
+}
+
+/** An image a user message carried, without its bytes. */
+export interface ImageRef {
+  media_type?: string;
+  /** Decoded size, when the bytes were inline. */
+  bytes?: number;
+  /** Lowercase hex SHA-256 of the decoded bytes, when they were inline. */
+  sha256?: string;
+  /** The file on the host, when the harness took the image by path. */
+  path?: string;
 }
 
 export interface Usage {
@@ -149,11 +170,31 @@ export interface HostEvent {
   offset: number;
 }
 
+/** Who decided whether a tool call runs, and why, as far as anyone says. */
+export interface Approval {
+  /** `agent`: the harness approved it on its own; `user`: it escalated to a
+   * person; `policy`: one of ACC's policy rules answered. */
+  approved_by: "agent" | "user" | "policy";
+  /** The harness's own name for what made it decide (Antigravity's trigger type, e.g. `default_fallback`). */
+  trigger?: string;
+  /** The harness's permission mode it decided in (`auto`, `accept-edits`). */
+  mode?: string;
+}
+
 export interface PermissionOption {
   id: string;
   label: string;
   /** What answering with it does, when the harness says. */
   kind?: "allow_once" | "allow_always" | "reject_once" | "reject_always";
+}
+
+/** One way the agent offers to log in; run it with `{ type: "authenticate" }`. */
+export interface AuthMethod {
+  id: string;
+  name: string;
+  description?: string;
+  /** A login command to run in a terminal on the agent's host first (ACP `_meta["terminal-auth"]`). */
+  terminal?: { command: string; args?: string[]; env?: Record<string, string>; label?: string };
 }
 
 export interface PolicyRule {
@@ -184,12 +225,16 @@ export interface UsageRecord {
   buckets: { start_ms: number; spend: Spend }[];
   quota?: Quota;
   quota_at_ms?: number;
+  /** The account profile the session ran under. */
+  profile?: string;
 }
 
 export interface UsageRollup {
   total: Spend;
   accounts: {
     harness: HarnessId;
+    /** The account profile its sessions ran under; absent for the default login. */
+    profile?: string;
     account: string | null;
     plan: string | null;
     sessions: number;
@@ -232,8 +277,17 @@ export type Event =
       /** A question (any text is an answer) rather than an approval. */
       kind: "permission" | "question" | "auth";
       item_id?: string;
-      input?: unknown;
+      /** The tool call to approve, typed; absent for questions. */
+      detail?: ItemDetail;
+      /** The harness's own tool input or request parameters; a question's questions. */
+      native?: unknown;
+      /** Who the harness says decides it (`user` when its auto review escalated the call). */
+      approval?: Approval;
     }
+  /** Who decided whether a tool item runs without asking; becomes its `approval`. */
+  | { type: "item_approval"; id: string; approval: Approval }
+  /** The agent needs a login before the session opens (state is blocked on auth). */
+  | { type: "auth_required"; message: string; methods: AuthMethod[] }
   | { type: "permission_resolved"; request_id: string }
   | ({ type: "usage" } & Usage)
   | ({ type: "quota" } & Quota)
@@ -241,8 +295,11 @@ export type Event =
   | { type: "commands_changed" }
   | { type: "options_changed" }
   | { type: "notice"; message: string }
+  | ({ type: "panel" } & Panel)
   | ({ type: "plan" } & Plan)
   | { type: "plan_removed"; id: string }
+  /** The turn's aggregated unified diff so far; a newer one replaces it. */
+  | { type: "turn_diff"; turn_id?: string; diff: string }
   | { type: "turn_completed" }
   | { type: "exited"; code: number | null }
   | { type: "unrecognized"; raw: string }
@@ -251,7 +308,9 @@ export type Event =
 export type OptionId = "model" | "effort" | "mode" | "permission";
 
 export type Command =
-  | { type: "prompt"; text: string }
+  /** `synthetic`: relayed, not typed by the user (another session, a script,
+   * a fan-in); Claude gets it as `isSynthetic`, other harnesses ignore it. */
+  | { type: "prompt"; text: string; attachments?: Attachment[]; synthetic?: boolean }
   | { type: "interrupt" }
   | { type: "compact"; hint?: string | null }
   | { type: "new" }
@@ -262,8 +321,53 @@ export type Command =
   | { type: "set_option"; id: OptionId; value: string }
   | { type: "answer_permission"; request_id: string; option_id: string }
   | { type: "invoke"; name: string; args: string }
+  /** Log in with one of `auth_required`'s methods (ACP agents only). */
+  | { type: "authenticate"; method_id: string }
   | { type: "refresh" }
-  | { type: "handoff"; harness: HarnessId; prompt?: string | null };
+  | { type: "handoff"; harness: HarnessId; prompt?: string | null }
+  /** Continue under another account profile (`null`: the default login); a detached session answers with a relaunch. */
+  | { type: "switch_account"; account?: string | null };
+
+/** The agent's to-do list (Codex's turn plan, ACP's plan, Claude's `TodoWrite`). A newer plan replaces the old one. */
+export interface Plan {
+  entries: { content: string; status: "pending" | "in_progress" | "completed"; priority?: "high" | "medium" | "low" }[];
+  /** Why the plan is what it is, when the harness says (Codex). */
+  explanation?: string;
+}
+
+/** A button: runs `{ type: "invoke", name: command, args }`. With `prompt`, ask for text first and append it to `args` after a space. */
+export interface PanelAction {
+  label: string;
+  command: string;
+  args: string;
+  prompt?: string;
+  destructive?: boolean;
+}
+
+/** What a TUI would show in a dialog (MCP servers, status, rules). A newer panel with the same `id` replaces the old one. */
+export interface Panel {
+  /** The palette entry it answers, e.g. `mcp`. */
+  id: string;
+  title: string;
+  sections: {
+    title?: string;
+    rows: { label: string; value?: string; detail?: string; actions?: PanelAction[] }[];
+    actions?: PanelAction[];
+  }[];
+}
+
+/** An image sent with a prompt, inline. */
+export interface Attachment {
+  /** `image/png`, `image/jpeg`, `image/gif` or `image/webp`. */
+  media_type: string;
+  /** Standard base64 with padding. */
+  data: string;
+}
+
+/** What a palette entry needs before it is invoked; the answer is `args`. */
+export type CommandInput =
+  | { kind: "option"; id: OptionId }
+  | { kind: "choice"; choices: { value: string; label: string; description?: string }[]; required: boolean };
 
 export interface CommandEntry {
   name: string;
@@ -274,12 +378,17 @@ export interface CommandEntry {
     | { exec: "text" }
     | { exec: "rpc"; method: string }
     | { exec: "endpoint"; method: string; path: string }
-    | { exec: "skill_item" };
+    | { exec: "skill_item" }
+    /** Only the harness's own TUI can run it; open the TUI instead. */
+    | { exec: "terminal" };
+  input?: CommandInput;
 }
 
 export interface OptionDef {
   id: OptionId;
   values: string[];
+  /** Display names for `values`, in order, where the harness gives them. */
+  labels?: string[];
   current: string | null;
   apply: "live" | "next_turn" | "restart";
 }
@@ -319,10 +428,22 @@ export interface SessionSpec {
   created_ms: number;
   parent: string | null;
   labels?: Record<string, string>;
+  /** The wrapper the harness runs in, kept so relaunches use it too. */
+  launcher?: { prefix: string[]; program: string | null; args: string[] } | null;
   worktree?: string;
+  /** The sandbox asked for. */
+  sandbox?: Sandbox;
+  /** A host that couldn't apply `sandbox` refused to start the harness. */
+  require_sandbox?: boolean;
   deny_instead_of_prompting?: boolean;
+  system_prompt?: string;
+  mcp_servers?: SessionMcpServer[];
   /** Spend cap passed as the harness's launch flag: Claude in `usd`, Copilot in `credits`. */
   spend_cap?: { amount: number; unit: "usd" | "credits" };
+  /** The working tree is snapshotted at the edges of each turn. */
+  checkpoints?: boolean;
+  /** The account profile the session runs under. */
+  account?: string;
 }
 
 /** A detached session on a host. */
@@ -348,6 +469,58 @@ export interface SessionConfig {
   client_tag?: string | null;
   /** Confine the harness (Seatbelt on macOS, bubblewrap on Linux). `{}` is the opinionated preset. */
   sandbox?: Sandbox | null;
+}
+
+/**
+ * An MCP server for one session: stdio, or streamable HTTP (Claude, Codex, and ACP agents that
+ * advertise `mcpCapabilities.http`; pi fails the launch, other ACP agents fail the session). Claude reads them from `~/.acc/s/<id>/mcp.json` (mode 0600), never from its
+ * command line, so headers stay out of the process list.
+ */
+export type SessionMcpServer =
+  | { name: string; command: string; args?: string[]; env?: Record<string, string> }
+  | { name: string; url: string; headers?: Record<string, string> };
+
+/** acc-core's LaunchRequest, serde shape (snake_case). */
+export interface LaunchRequest {
+  harness?: HarnessId;
+  /** Working directory on the host; absolute for ACP harnesses. */
+  cwd: string;
+  model?: string | null;
+  /** Claude permission mode, Codex profile or approval policy, Cursor `yolo`, opencode `auto`, Copilot `allow_all`. */
+  permission?: string | null;
+  /** Agent persona to start with (Copilot `--agent`); other harnesses ignore it. */
+  agent?: string | null;
+  /** The harness's own id of a session to resume. */
+  resume?: string | null;
+  /** With `resume`: continue in a new session forked from it. */
+  fork?: boolean;
+  title?: string | null;
+  /** First prompt, sent as soon as the harness can take it. */
+  prompt?: string | null;
+  /** Images sent with the first prompt. */
+  attachments?: Attachment[];
+  /** The session this one continues (fork) or replaces (restart), kept in `spec.json`. */
+  parent?: string | null;
+  /** Stop `parent` once this one runs (a relaunch rather than a new session). */
+  replaces_parent?: boolean;
+  /** The embedder's notes, kept in `spec.json`. */
+  labels?: Record<string, string>;
+  /** Start inside a wrapper, from another executable, or with extra flags. */
+  launcher?: { prefix?: string[]; program?: string | null; args?: string[] } | null;
+  /** The worktree `cwd` is in (`addWorktree`'s `name`). */
+  worktree?: string | null;
+  sandbox?: Sandbox | null;
+  /** With `sandbox`: a host that can't apply it fails the launch `[SandboxUnavailable]` instead of running unconfined. */
+  require_sandbox?: boolean;
+  /** Claude: deny tool calls that would wait on a permission prompt. */
+  deny_instead_of_prompting?: boolean;
+  /** Appended to the harness's own system prompt. */
+  system_prompt?: string | null;
+  mcp_servers?: SessionMcpServer[];
+  /** Claude in `usd`, Copilot in `credits`; other harnesses can't take one. */
+  spend_cap?: { amount: number; unit: "usd" | "credits" } | null;
+  /** Snapshot the working tree at the edges of each turn. */
+  checkpoints?: boolean;
 }
 
 /** What a sandboxed session may do. */
@@ -398,6 +571,11 @@ export interface SshConfig {
   connectTimeoutMs?: number;
   keepaliveIntervalMs?: number;
   keepaliveMax?: number;
+  /**
+   * Dial through a SOCKS5 proxy (`host:port`, such as tailscaled's `--socks5-server`). `remoteDns`
+   * (default true) lets the proxy resolve `host`, as MagicDNS names need.
+   */
+  proxy?: { socks5: string; remoteDns?: boolean };
 }
 
 export interface ExecOutput {
@@ -410,7 +588,9 @@ export interface ExecOutput {
 /** Thrown errors carry acc-ffi's `AccError` variant name as `code`. */
 export type AccErrorCode =
   | "Timeout" | "Disconnected" | "AuthRejected" | "HostKeyRejected" | "Agent" | "NotRunning"
-  | "Remote" | "Driver" | "InvalidArgument" | "Ssh" | "Local" | "Internal";
+  | "Remote" | "Driver" | "InvalidArgument" | "Ssh" | "Local" | "Internal" | "NotResumable"
+  /** `launch` with `require_sandbox`, on a host that can't sandbox: the harness never started. */
+  | "SandboxUnavailable";
 
 /** A host reachable over SSH. Connects on first use and redials whenever the connection dropped. */
 export declare class SshHost {
@@ -435,6 +615,27 @@ export declare class SshHost {
   listSessions(): Promise<DetachedInfo[]>;
   /** Starts a harness detached as session `id` (`[A-Za-z0-9_-]{1,64}`). */
   launchSession(id: string, config: SessionConfig): Promise<RemoteSession>;
+  /**
+   * Starts session `id` from a full launch request: permission, launcher, worktree, sandbox and
+   * `require_sandbox`, system prompt, MCP servers, spend cap, labels and the first prompt are all
+   * honoured and kept in `spec.json`. `clientTag` defaults to "acc". Fails `[SandboxUnavailable]`
+   * when `require_sandbox` is set and the host can't sandbox, `[InvalidArgument]` for a request the
+   * core refuses and `[Driver]` for what the harness can't take (an HTTP MCP server on pi, say).
+   */
+  launch(id: string, request: LaunchRequest, clientTag?: string | null): Promise<RemoteSession>;
+  /**
+   * Makes (or reuses) git worktree `name` (`[A-Za-z0-9_-]{1,64}`, under `~/.acc/w/`) for the
+   * repository `cwd` is in: from `base` (default: the remote's default branch, fetched first with
+   * `fetch`; `HEAD` without a remote) on `branch` (default `acc/<name>`). `path` is the directory
+   * matching `cwd` in it; launch there with `worktree: name`.
+   */
+  addWorktree(
+    cwd: string,
+    name: string,
+    options?: { base?: string | null; branch?: string | null; fetch?: boolean },
+  ): Promise<{ path: string; branch: string }>;
+  /** What a sandboxed session would get on the host now, without starting a harness. */
+  probeSandbox(): Promise<SandboxApplied>;
   /** Joins a running session, replaying its log, then follows it live. */
   attachSession(id: string, config: SessionConfig): RemoteSession;
   /**
