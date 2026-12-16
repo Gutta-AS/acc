@@ -253,6 +253,15 @@ export interface PermissionOption {
   kind?: "allow_once" | "allow_always" | "reject_once" | "reject_always";
 }
 
+/** One way the agent offers to log in; run it with `{ type: "authenticate" }`. */
+export interface AuthMethod {
+  id: string;
+  name: string;
+  description?: string;
+  /** A login command to run in a terminal on the agent's host first (ACP `_meta["terminal-auth"]`). */
+  terminal?: { command: string; args?: string[]; env?: Record<string, string>; label?: string };
+}
+
 export interface PolicyRule {
   decision: "allow" | "deny";
   /** The harness's tool name, or "shell" | "edit" | "read" | "fetch" | "mcp". */
@@ -320,6 +329,8 @@ export type Event =
       /** The harness's own tool input or request parameters; a question's questions. */
       native?: unknown;
     }
+  /** The agent needs a login before the session opens (state is blocked on auth). */
+  | { type: "auth_required"; message: string; methods: AuthMethod[] }
   | { type: "permission_resolved"; request_id: string }
   | ({ type: "usage" } & Usage)
   | ({ type: "quota" } & Quota)
@@ -348,6 +359,8 @@ export type Command =
   | { type: "set_option"; id: OptionId; value: string }
   | { type: "answer_permission"; request_id: string; option_id: string }
   | { type: "invoke"; name: string; args: string }
+  /** Log in with one of `auth_required`'s methods (ACP agents only). */
+  | { type: "authenticate"; method_id: string }
   | { type: "refresh" }
   | { type: "handoff"; harness: HarnessId; prompt?: string | null }
   /** Continue under another account profile (`null`: the default login); a detached session answers with a relaunch. */

@@ -46,7 +46,10 @@ use crate::command::{
     offer_option, validate_attachments,
 };
 use crate::driver::{Driver, DriverError};
-use crate::event::{Cost, Event, ItemId, ItemKind, PermissionOption, PermissionOptionKind, Plan, Usage};
+use crate::event::{
+    AuthMethod, Cost, Event, ItemId, ItemKind, PermissionOption, PermissionOptionKind, Plan, TerminalAuth,
+    Usage,
+};
 use crate::harness::{Harness, LaunchSpec};
 use crate::image::{self, ImageRef};
 use crate::item::ItemFeed;
@@ -281,10 +284,11 @@ pub struct AcpDriver {
     /// mode) is accepted by the session requests.
     #[serde(default)]
     system_prompt: bool,
+    #[serde(deserialize_with = "auth_methods_compat")]
+    auth_methods: Vec<AuthMethod>,
     /// Whether the launch system prompt goes in a prompt instead.
     #[serde(default)]
     injected_prompt: Injection,
-    auth_methods: Vec<(String, String)>,
 
     session_id: Option<String>,
     /// The agent has named the active session.
@@ -372,6 +376,63 @@ fn yes() -> bool {
     true
 }
 
+/// One entry of `initialize`'s `authMethods`, with the
+/// `_meta["terminal-auth"]` hint Copilot (and Zed's convention) adds.
+fn auth_method(m: &Value) -> Option<AuthMethod> {
+    let id = m.get("id")?.as_str()?.to_owned();
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    let terminal = m.pointer("/_meta/terminal-auth").and_then(|t| {
+        Some(TerminalAuth {
+            command: text(t, "command")?,
+            args: t
+                .get("args")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a.as_str().map(str::to_owned))
+                .collect(),
+            env: t
+                .get("env")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                .collect(),
+            label: text(t, "label"),
+        })
+    });
+    Some(AuthMethod {
+        name: text(m, "name").unwrap_or_else(|| id.clone()),
+        description: text(m, "description"),
+        terminal,
+        id,
+    })
+}
+
+/// Reads `auth_methods` from snapshots taken before they were typed, when
+/// they were `(id, name)` pairs.
+fn auth_methods_compat<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<AuthMethod>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Typed(AuthMethod),
+        Pair(String, String),
+    }
+    let stored: Vec<Stored> = serde::Deserialize::deserialize(d)?;
+    Ok(stored
+        .into_iter()
+        .map(|m| match m {
+            Stored::Typed(m) => m,
+            Stored::Pair(id, name) => AuthMethod {
+                id,
+                name,
+                description: None,
+                terminal: None,
+            },
+        })
+        .collect())
+}
+
 impl AcpDriver {
     /// A driver for one of the ACP-native harnesses.
     pub fn new(harness: Harness, cfg: AcpConfig) -> Self {
@@ -450,8 +511,8 @@ impl AcpDriver {
         &self.opts.config
     }
 
-    /// `(id, name)` of the agent's authentication methods, from `initialize`.
-    pub fn auth_methods(&self) -> &[(String, String)] {
+    /// The agent's authentication methods, from `initialize`.
+    pub fn auth_methods(&self) -> &[AuthMethod] {
         &self.auth_methods
     }
 
@@ -732,6 +793,8 @@ impl AcpDriver {
         let r = result.cloned().unwrap_or(Value::Null);
         match kind {
             Pending::Initialize => self.on_initialized(&r, out),
+            // Logging in again on an open session changes nothing else.
+            Pending::Authenticate if self.phase != Phase::NeedsAuth => {}
             Pending::Authenticate => {
                 self.phase = Phase::Opening;
                 let bytes = self.open_session();
@@ -826,11 +889,11 @@ impl AcpDriver {
                 let methods = self
                     .auth_methods
                     .iter()
-                    .map(|(id, _)| id.as_str())
+                    .map(|m| m.id.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
                 let msg = if methods.is_empty() {
-                    message
+                    message.clone()
                 } else {
                     format!("{message} (methods: {methods})")
                 };
@@ -841,6 +904,10 @@ impl AcpDriver {
                     Some(msg),
                     out,
                 );
+                out.push(Event::AuthRequired {
+                    message,
+                    methods: self.auth_methods.clone(),
+                });
             }
             Pending::Load { session_id } | Pending::Resume { session_id }
                 if code == Some(RESOURCE_NOT_FOUND) =>
@@ -865,11 +932,26 @@ impl AcpDriver {
                     out.push(Event::TurnCompleted);
                 }
             }
-            Pending::Initialize
-            | Pending::Authenticate
-            | Pending::NewSession
-            | Pending::Load { .. }
-            | Pending::Resume { .. } => {
+            // A failed or cancelled login leaves the session waiting for
+            // another try.
+            Pending::Authenticate if self.phase == Phase::NeedsAuth => {
+                let message = format!("authentication failed: {message}");
+                self.set_state(
+                    RunState::Blocked {
+                        kind: BlockKind::Auth,
+                    },
+                    Some(message.clone()),
+                    out,
+                );
+                out.push(Event::AuthRequired {
+                    message,
+                    methods: self.auth_methods.clone(),
+                });
+            }
+            Pending::Authenticate => out.push(Event::Notice {
+                message: format!("authentication failed: {message}"),
+            }),
+            Pending::Initialize | Pending::NewSession | Pending::Load { .. } | Pending::Resume { .. } => {
                 self.replaying = false;
                 self.fail(&message, out);
             }
@@ -979,11 +1061,7 @@ impl AcpDriver {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|m| {
-                let id = m.get("id")?.as_str()?.to_owned();
-                let name = m.get("name").and_then(Value::as_str).unwrap_or(&id).to_owned();
-                Some((id, name))
-            })
+            .filter_map(auth_method)
             .collect();
         self.rebuild_commands();
     }
@@ -2810,6 +2888,15 @@ impl AcpDriver {
             Command::Review => self.slash(&["review"], "", "review"),
             Command::Shell { .. } => Err(self.unsupported("shell commands")),
             Command::Invoke { name, args } => self.invoke(&name, &args),
+            Command::Authenticate { method_id } => {
+                if self.phase == Phase::Initializing || self.phase == Phase::Failed {
+                    return Err(DriverError::NotStarted);
+                }
+                if !self.auth_methods.iter().any(|m| m.id == method_id) {
+                    return Err(DriverError::InvalidOption(method_id));
+                }
+                Ok(self.authenticate(&method_id))
+            }
             // ACP agents push commands, options and usage as they change;
             // there is nothing to ask for.
             Command::Refresh => Ok(Vec::new()),

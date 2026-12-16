@@ -97,6 +97,15 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Value::is_null")]
         native: Value,
     },
+    /// The agent needs the user to log in before a session can open. Comes
+    /// with the session's `Blocked { kind: Auth }` state (ACP agents answer
+    /// `session/new` with "authentication required"). Run one of `methods`
+    /// with [`crate::command::Command::Authenticate`]; a method with a
+    /// `terminal` hint wants that command run in a terminal first.
+    AuthRequired {
+        message: String,
+        methods: Vec<AuthMethod>,
+    },
     /// A pending request was answered (possibly by another client) or withdrawn.
     PermissionResolved {
         request_id: String,
@@ -171,6 +180,34 @@ pub enum ItemStatus {
     Running,
     Completed,
     Failed,
+}
+
+/// One way the agent offers to log in (ACP `authMethods` in `initialize`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthMethod {
+    /// What [`crate::command::Command::Authenticate`] takes.
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// A login command to run in a terminal on the agent's host before
+    /// authenticating (ACP `_meta["terminal-auth"]`; Copilot `copilot login`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<TerminalAuth>,
+}
+
+/// A command that logs in interactively, to run in a terminal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalAuth {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Extra environment variables for the command.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// What to call the terminal or its button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1558,6 +1558,7 @@ impl Driver for CodexDriver {
                 }
             }
             Command::Handoff { .. } => Err(unsupported("handoff without a relaunch")),
+            Command::Authenticate { .. } => Err(unsupported("authenticate")),
             Command::SwitchAccount { .. } => Err(unsupported("an account switch without a relaunch")),
             Command::Refresh => {
                 let mut out = self.request("account/rateLimits/read", Value::Null, Req::RateLimits);

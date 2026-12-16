@@ -68,6 +68,13 @@ pub enum Command {
         name: String,
         args: String,
     },
+    /// Log in with one of the methods of [`crate::Event::AuthRequired`]
+    /// (ACP `authenticate`); the session opens once the agent accepts it.
+    /// Some methods open a browser on the agent's host (Cursor
+    /// `cursor_login`). Only ACP agents take it.
+    Authenticate {
+        method_id: String,
+    },
     Refresh,
     /// Continue the conversation in another harness, on the same directory:
     /// a detached session answers with [`crate::session::Outbound::Relaunch`],

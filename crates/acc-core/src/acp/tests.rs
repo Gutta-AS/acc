@@ -221,7 +221,7 @@ fn handshake_opens_a_new_session() {
     }));
     assert_eq!(states(&events), [RunState::Idle]);
     assert_eq!(d.session_id(), Some("s1"));
-    assert_eq!(d.auth_methods()[0].0, "copilot-login");
+    assert_eq!(d.auth_methods()[0].id, "copilot-login");
 
     let names: Vec<_> = d.commands().iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
@@ -944,10 +944,104 @@ fn auth_required_blocks_until_authenticated() {
         Some("Authentication required (methods: copilot-login)")
     );
 
-    let auth = one(&d.authenticate("copilot-login"));
+    assert_eq!(
+        events.get(1),
+        Some(&Event::AuthRequired {
+            message: "Authentication required".into(),
+            methods: vec![AuthMethod {
+                id: "copilot-login".into(),
+                name: "Log in with Copilot".into(),
+                description: None,
+                terminal: None,
+            }],
+        })
+    );
+
+    assert!(matches!(
+        d.command(Command::Authenticate {
+            method_id: "nope".into()
+        }),
+        Err(DriverError::InvalidOption(_))
+    ));
+    let auth = one(&d
+        .command(Command::Authenticate {
+            method_id: "copilot-login".into(),
+        })
+        .expect("authenticate"));
+    assert_eq!(auth["method"], "authenticate");
     assert_eq!(auth["params"]["methodId"], "copilot-login");
     feed(&mut d, &[result(auth["id"].clone(), json!({}))]);
     assert_eq!(one(&d.poll_transmit())["method"], "session/new");
+}
+
+#[test]
+fn failed_authenticate_waits_for_another_try() {
+    let mut d = driver(Harness::Copilot, Start::New);
+    d.handshake();
+    feed(&mut d, &[result("acc-0", init_result(json!({})))]);
+    let new = one(&d.poll_transmit());
+    feed(
+        &mut d,
+        &[
+            json!({ "jsonrpc": "2.0", "id": new["id"], "error": { "code": -32000, "message": "Authentication required" } }),
+        ],
+    );
+    let auth = one(&d.authenticate("copilot-login"));
+    let events = feed(
+        &mut d,
+        &[
+            json!({ "jsonrpc": "2.0", "id": auth["id"], "error": { "code": -32603, "message": "login cancelled" } }),
+        ],
+    );
+    assert_eq!(
+        states(&events),
+        [RunState::Blocked {
+            kind: BlockKind::Auth
+        }]
+    );
+    assert!(events.iter().any(|e| matches!(e,
+        Event::AuthRequired { message, methods } if message.contains("login cancelled") && methods.len() == 1)));
+    assert!(d.poll_transmit().is_empty());
+
+    let auth = one(&d.authenticate("copilot-login"));
+    feed(&mut d, &[result(auth["id"].clone(), json!({}))]);
+    assert_eq!(one(&d.poll_transmit())["method"], "session/new");
+}
+
+#[test]
+fn auth_methods_carry_terminal_hints() {
+    let mut d = driver(Harness::Copilot, Start::New);
+    d.handshake();
+    let mut init = init_result(json!({}));
+    init["authMethods"] = json!([{
+        "id": "copilot-login", "name": "Log in with Copilot CLI",
+        "description": "Run `copilot login` in the terminal",
+        "_meta": { "terminal-auth": {
+            "command": "/usr/bin/copilot", "args": ["login"],
+            "env": { "NO_COLOR": "1" }, "label": "Copilot Login" } }
+    }]);
+    feed(&mut d, &[result("acc-0", init)]);
+    let m = &d.auth_methods()[0];
+    assert_eq!(
+        m.description.as_deref(),
+        Some("Run `copilot login` in the terminal")
+    );
+    let t = m.terminal.as_ref().expect("terminal");
+    assert_eq!(t.command, "/usr/bin/copilot");
+    assert_eq!(t.args, ["login"]);
+    assert_eq!(t.env.get("NO_COLOR").map(String::as_str), Some("1"));
+    assert_eq!(t.label.as_deref(), Some("Copilot Login"));
+}
+
+#[test]
+fn snapshot_with_paired_auth_methods_still_restores() {
+    let mut d = ready_copilot();
+    d.command(Command::Refresh).expect("refresh");
+    let mut v: Value = serde_json::to_value(&d).expect("serialize");
+    v["auth_methods"] = json!([["copilot-login", "Log in with Copilot"]]);
+    let d: AcpDriver = serde_json::from_value(v).expect("old snapshot");
+    assert_eq!(d.auth_methods()[0].id, "copilot-login");
+    assert_eq!(d.auth_methods()[0].name, "Log in with Copilot");
 }
 
 #[test]
