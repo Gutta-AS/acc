@@ -586,7 +586,8 @@ the Mac and on any SSH host alike. Skills live once in a store, `~/.agents/skill
 (or `<project>/.agents/skills`, the layout the `skills` CLI uses), and a harness has one when its
 skills directory holds a relative symlink to the store entry (`~/.claude/skills`, `~/.codex/skills`,
 `~/.cursor/skills`, `~/.copilot/skills`, `~/.config/opencode/skills`) or when it reads the store
-itself (pi, and every harness but Claude in a project). `skills::list_script` prints the store (each
+itself (pi and Antigravity, which also have `~/.pi/agent/skills` and `~/.gemini/skills`, and every
+harness but Claude in a project). `skills::list_script` prints the store (each
 skill's front matter and files, the lock file) and every harness's directory, and `parse_listing`
 turns that into skills with a `LinkState` per harness (linked, native, missing, or foreign when a
 real directory or another symlink is in the way) and the skills living only inside a harness's
@@ -601,7 +602,8 @@ order and the unrelated state those files carry survive. `mcp::write_script` wri
 after a copy to `~/.acc/backups/`. Claude (`~/.claude.json`, `.mcp.json`, `type: stdio/http/sse`),
 Codex (`[mcp_servers.<name>]`), Cursor (`mcp.json`, `url`, `disabled`), Copilot
 (`mcp-config.json`, `type: local`, `tools`), opencode (`opencode.json(c)`, `mcp`, `command` as an
-array, `enabled`) and pi (`~/.pi/agent/mcp.json`, `.pi/mcp.json`, `enabled`, no SSE); Claude's and
+array, `enabled`), pi (`~/.pi/agent/mcp.json`, `.pi/mcp.json`, `enabled`, no SSE) and Antigravity
+(`~/.gemini/config/mcp_config.json` only, `serverUrl`, `disabled`, no SSE); Claude's and
 Copilot's files can't keep a disabled server, so `set_enabled` is `Unsupported` there.
 
 **Accounts.** `acc-accounts` owns sign-in, beside the core and in the same script-plus-pure-function

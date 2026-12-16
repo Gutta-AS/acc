@@ -120,7 +120,7 @@ pub fn skill_template(name: &str, description: &str) -> String {
 
 /// Prints `harness`'s MCP config at `scope` (nothing when the file doesn't
 /// exist yet), for `mcpServers`. `undefined` when the harness has no such
-/// file there (Copilot has no project file).
+/// file there (Copilot and Antigravity have no project file).
 #[wasm_bindgen(js_name = mcpReadExec)]
 pub fn mcp_read_exec(harness: &str, scope: JsValue) -> Result<Option<AccExec>, JsValue> {
     Ok(mcp::read_script(self::harness(harness)?, &self::scope(scope)?).map(AccExec::script))
