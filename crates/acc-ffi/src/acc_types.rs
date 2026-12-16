@@ -1506,6 +1506,9 @@ pub struct AccSessionSpec {
     /// See `AccLaunchRequest::checkpoints`.
     #[uniffi(default = false)]
     pub checkpoints: bool,
+    /// See `AccLaunchRequest::system_prompt`.
+    #[uniffi(default = None)]
+    pub system_prompt: Option<String>,
     /// The account profile the session runs under.
     pub account: Option<String>,
     /// The full spec, to persist and pass back to `AccSession.attach`.
@@ -1531,6 +1534,7 @@ impl From<&SessionSpec> for AccSessionSpec {
             sandbox: s.sandbox.clone().map(Into::into),
             deny_instead_of_prompting: s.deny_instead_of_prompting,
             checkpoints: s.checkpoints,
+            system_prompt: s.system_prompt.clone(),
             account: s.account.clone(),
             json: s.to_json(),
         }
