@@ -1249,7 +1249,7 @@ impl Session {
         if !std::mem::take(&mut self.spec_dirty) {
             return None;
         }
-        Some(Exec::new(self.dir.write_spec_script(&self.spec.to_json())))
+        Some(self.dir.write_spec_exec(&self.spec.to_json()))
     }
 
     // ---- input ---------------------------------------------------------------
@@ -2451,6 +2451,37 @@ mod tests {
             exec.script
                 .contains("--mcp-config=\"$HOME\"/.acc/s/mcpf/mcp.json")
         );
+    }
+
+    #[test]
+    fn mcp_secrets_in_spec_json_never_reach_a_script() {
+        // Codex and ACP agents get no mcp.json, but spec.json still holds
+        // the servers' headers and env; the launch and every later rewrite
+        // of spec.json send it on stdin.
+        for h in [Harness::Codex, Harness::Copilot, Harness::Claude] {
+            let mut r = req(h);
+            r.mcp_servers = vec![http_server(), mcp_server()];
+            let (mut s, exec) = Session::launch(r, "mcps", "t", 0).unwrap();
+            s.spec_dirty = true;
+            let write = s.take_spec_write().unwrap();
+            for secret in ["s3cret-token", "ACC_UI_SESSION"] {
+                assert!(!exec.script.contains(secret), "{h:?}: {}", exec.script);
+                assert!(!write.script.contains(secret), "{h:?}: {}", write.script);
+            }
+            let spec_line = String::from_utf8(exec.stdin).unwrap();
+            let spec_line = spec_line.lines().next().unwrap();
+            assert_eq!(
+                SessionSpec::from_json(spec_line).as_ref(),
+                Some(s.spec()),
+                "{h:?}"
+            );
+            let written = String::from_utf8(write.stdin).unwrap();
+            assert_eq!(
+                SessionSpec::from_json(written.trim()).as_ref(),
+                Some(s.spec()),
+                "{h:?}"
+            );
+        }
     }
 
     #[test]

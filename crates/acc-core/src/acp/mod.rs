@@ -358,6 +358,10 @@ pub struct AcpDriver {
     /// The session to resume that the agent said it doesn't have.
     #[serde(default)]
     missing_session: Option<String>,
+    /// The session `/new` closed while its replacement opens: requests that
+    /// still went to it may come back -32002 without anything being lost.
+    #[serde(default)]
+    closed_session: Option<String>,
     opts: OptionState,
     harness_commands: Vec<CommandEntry>,
     commands: Vec<CommandEntry>,
@@ -533,6 +537,7 @@ impl AcpDriver {
             titled: false,
             replaying: false,
             missing_session: None,
+            closed_session: None,
             opts,
             harness_commands: Vec::new(),
             commands: Vec::new(),
@@ -697,7 +702,9 @@ impl AcpDriver {
     fn prompt(&mut self, text: &str, attachments: &[Attachment]) -> Result<Vec<u8>, DriverError> {
         let sid = self.require_session()?;
         let prompt = match self.cfg.system_prompt.as_deref() {
-            Some(system) if self.injected_prompt == Injection::Due => {
+            // A slash command must stay first to be one; the system prompt
+            // waits for the next prompt.
+            Some(system) if self.injected_prompt == Injection::Due && !text.trim_start().starts_with('/') => {
                 self.injected_prompt = Injection::Yes;
                 prompt_blocks(&inject_system_prompt(system, text), attachments)
             }
@@ -1006,7 +1013,9 @@ impl AcpDriver {
             // checks the session first and answers -32002; before, it said
             // -32602 as if the prompt or the option were wrong).
             Pending::Prompt | Pending::SetConfig | Pending::SetMode { .. } | Pending::SetModel { .. }
-                if code == Some(RESOURCE_NOT_FOUND) && self.session_id.is_some() =>
+                if code == Some(RESOURCE_NOT_FOUND)
+                    && self.session_id.is_some()
+                    && self.closed_session != self.session_id =>
             {
                 if matches!(kind, Pending::Prompt) {
                     self.echoed_turns = self.echoed_turns.saturating_sub(1);
@@ -1190,6 +1199,7 @@ impl AcpDriver {
         }
         self.replaying = false;
         self.turn_open = false;
+        self.closed_session = None;
         self.phase = Phase::Ready;
         self.close_open_item(out);
         self.opts.absorb_response(r);
@@ -3028,6 +3038,7 @@ impl AcpDriver {
                 // Free the session left behind; the agent keeps it on disk.
                 let mut bytes = match self.session_id.clone() {
                     Some(sid) if self.close_session => {
+                        self.closed_session = Some(sid.clone());
                         self.request("session/close", json!({ "sessionId": sid }), Pending::Close)
                     }
                     _ => Vec::new(),
