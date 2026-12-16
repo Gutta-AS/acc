@@ -114,7 +114,10 @@ pub struct AcpConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     /// MCP servers for this session only, sent as `mcpServers` whenever a
-    /// session opens (new, load, resume, fork).
+    /// session opens (new, load, resume, fork). HTTP ones need the agent to
+    /// advertise `mcpCapabilities.http`; without it the session fails to
+    /// open (and a new session or fork is refused) instead of running
+    /// without them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<SessionMcpServer>,
     /// Agent persona passed at spawn (Copilot `--agent`): its prompt and
@@ -272,6 +275,9 @@ pub struct AcpDriver {
     /// accepted by the session requests.
     #[serde(default)]
     system_prompt: bool,
+    /// `mcpCapabilities.http`: `mcpServers` may include HTTP servers.
+    #[serde(default)]
+    http_mcp: bool,
     auth_methods: Vec<(String, String)>,
 
     session_id: Option<String>,
@@ -386,6 +392,7 @@ impl AcpDriver {
             close_session: false,
             steering: false,
             system_prompt: false,
+            http_mcp: false,
             auth_methods: Vec::new(),
             session_id: None,
             titled: false,
@@ -504,6 +511,17 @@ impl AcpDriver {
     /// `mcpServers` for a session that opens.
     fn mcp_servers(&self) -> Vec<Value> {
         self.cfg.mcp_servers.iter().map(SessionMcpServer::acp).collect()
+    }
+
+    /// Refuses to open a session when it has HTTP MCP servers the agent
+    /// didn't advertise `mcpCapabilities.http` for, rather than dropping them.
+    fn check_http_mcp(&self) -> Result<(), DriverError> {
+        if !self.http_mcp && self.cfg.mcp_servers.iter().any(SessionMcpServer::is_http) {
+            return Err(self.unsupported(
+                "session MCP servers over HTTP (the agent did not advertise mcpCapabilities.http; give it a stdio server)",
+            ));
+        }
+        Ok(())
     }
 
     fn open_session(&mut self) -> Vec<u8> {
@@ -874,6 +892,10 @@ impl AcpDriver {
             );
             return;
         }
+        if let Err(e) = self.check_http_mcp() {
+            self.fail(&e.to_string(), out);
+            return;
+        }
         self.phase = Phase::Opening;
         let bytes = self.open_session();
         self.outgoing.extend(bytes);
@@ -899,6 +921,10 @@ impl AcpDriver {
             .flatten()
             .any(|m| m.pointer("/steering/supported").and_then(Value::as_bool) == Some(true));
         self.system_prompt = has("systemPrompt");
+        self.http_mcp = caps
+            .pointer("/mcpCapabilities/http")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         self.auth_methods = r
             .get("authMethods")
             .and_then(Value::as_array)
@@ -2683,6 +2709,7 @@ impl AcpDriver {
                 if self.phase == Phase::Initializing || self.phase == Phase::Failed {
                     return Err(DriverError::NotStarted);
                 }
+                self.check_http_mcp()?;
                 // Free the session left behind; the agent keeps it on disk.
                 let mut bytes = match self.session_id.clone() {
                     Some(sid) if self.close_session => {
@@ -2700,6 +2727,7 @@ impl AcpDriver {
                     return Err(self.unsupported("fork"));
                 }
                 let sid = self.require_session()?;
+                self.check_http_mcp()?;
                 let cwd = self.cfg.cwd.clone();
                 Ok(self.request(
                     "session/fork",

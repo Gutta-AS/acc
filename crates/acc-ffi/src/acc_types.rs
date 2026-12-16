@@ -1302,8 +1302,8 @@ impl From<acc_core::session::SpendCap> for AccSpendCap {
 }
 
 /// An MCP server for one session: stdio (`command`, `args`, `env`) or HTTP
-/// (`url`, `headers`; Claude and Codex only), exactly one of `command` and
-/// `url`. `name` is 1-64 of `A-Z a-z 0-9 _ -`.
+/// (`url`, `headers`; Claude, Codex, and ACP agents that advertise
+/// `mcpCapabilities.http`), exactly one of `command` and `url`. `name` is 1-64 of `A-Z a-z 0-9 _ -`.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AccSessionMcpServer {
     pub name: String,

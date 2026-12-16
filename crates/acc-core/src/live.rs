@@ -153,7 +153,7 @@ impl Session {
                 cfg.client_tag = client_tag;
                 let d = AcpDriver::new(harness, cfg);
                 let spec = d.launch(None);
-                (AnyDriver::Acp(d), spec)
+                (AnyDriver::Acp(Box::new(d)), spec)
             }
         };
         launch.sandbox = sandbox.map(|s| crate::sandbox::rules(harness, &s));
@@ -387,7 +387,7 @@ enum AnyDriver {
     Claude(ClaudeDriver),
     Codex(CodexDriver),
     Pi(PiDriver),
-    Acp(AcpDriver),
+    Acp(Box<AcpDriver>),
     Boxed(BoxedDriver),
 }
 
@@ -405,7 +405,7 @@ impl AnyDriver {
             AnyDriver::Claude(d) => d,
             AnyDriver::Codex(d) => d,
             AnyDriver::Pi(d) => d,
-            AnyDriver::Acp(d) => d,
+            AnyDriver::Acp(d) => d.as_ref(),
             AnyDriver::Boxed(d) => d.0.as_ref(),
         }
     }
@@ -415,7 +415,7 @@ impl AnyDriver {
             AnyDriver::Claude(d) => d,
             AnyDriver::Codex(d) => d,
             AnyDriver::Pi(d) => d,
-            AnyDriver::Acp(d) => d,
+            AnyDriver::Acp(d) => d.as_mut(),
             AnyDriver::Boxed(d) => d.0.as_mut(),
         }
     }

@@ -446,8 +446,10 @@ script reads that file's content from its stdin (`detached::SessionDir::launch_e
 `spec.json`) and writes it readable by the user only, in a session directory that is too, so no header or env
 value is ever on a command line (the harness's `~` in a session-file argument is expanded by the launch, see
 `shell::quote_arg`). Embedders must write the launch exec's `stdin`. HTTP servers also go to Codex (`url`,
-`http_headers`); ACP agents and pi can't be relied on to take them, so a launch with one fails with
-`Unsupported` instead of dropping it. Stdio servers go everywhere:
+`http_headers`), and to ACP agents that advertise `mcpCapabilities.http` in `initialize` (Antigravity 1.5.26
+and later): the ACP driver checks it there, and fails the session (or refuses `/new` and fork with
+`Unsupported`) when the agent doesn't, instead of dropping the server. pi's extension takes stdio servers only,
+so a pi launch with an HTTP one fails with `Unsupported`. Stdio servers go everywhere:
 Codex as `config` overrides (one `mcp_servers.<name>` key each, so the user's servers stay) on `thread/start`,
 `resume` and `fork`, and ACP agents the list as `mcpServers` on `session/new`, `load`, `resume` and `fork`.
 pi (0.99 and later) reads no per-launch MCP config, so it loads an extension that registers them for the session:
