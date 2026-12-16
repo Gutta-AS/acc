@@ -237,6 +237,35 @@ fn recorded_turn_streams_user_item_and_retry_state() {
 }
 
 #[test]
+fn mode_switch_keeps_developer_instructions() {
+    let mut d = CodexDriver::new(CodexConfig {
+        developer_instructions: Some("be terse".into()),
+        ..CodexConfig::default()
+    });
+    d.handshake();
+    replay(&mut d, HANDSHAKE);
+    d.command(Command::SetOption {
+        id: OptionId::Mode,
+        value: "plan".into(),
+    })
+    .unwrap();
+    let msgs = sent(&d.command(Command::prompt("go")).unwrap());
+    let settings = &msgs[0]["params"]["collaborationMode"]["settings"];
+    assert_eq!(settings["developer_instructions"], "be terse");
+
+    // Without instructions configured, the field stays null.
+    let mut d = started();
+    d.command(Command::SetOption {
+        id: OptionId::Mode,
+        value: "plan".into(),
+    })
+    .unwrap();
+    let msgs = sent(&d.command(Command::prompt("go")).unwrap());
+    let settings = &msgs[0]["params"]["collaborationMode"]["settings"];
+    assert!(settings["developer_instructions"].is_null());
+}
+
+#[test]
 fn prompt_sends_turn_start_with_pending_option_changes_once() {
     let mut d = started();
     assert!(
