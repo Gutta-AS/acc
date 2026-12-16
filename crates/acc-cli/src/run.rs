@@ -30,6 +30,7 @@ pub const HELP: &str = "\
 type a prompt, or one of:
   :interrupt  :compact  :new  :fork  :refresh
   :answer [request-id] <option-id>   answer a permission request (default: the latest)
+  :login <method-id>                 log in with one of the agent's auth methods
   :set <model|effort|mode|permission> <value>
   :invoke <name> [args]              run a slash command from :commands
   :commands  :options                print the palette / options as JSON
@@ -80,6 +81,7 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
             "--identity" => ssh.identity = Some(value()?),
             "--insecure" => ssh.insecure = true,
             "--attach" => attach = Some(value()?),
+            "--account" => req.account = Some(value()?),
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag:?}")),
             dir => dir.clone_into(&mut cwd),
         }
@@ -138,7 +140,17 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     }
     let (tx, rx) = mpsc::channel();
     let mut link = match remote {
-        Some(r) => Link::Remote(r.start(&spec, attach.as_deref(), replay, tx.clone())?),
+        Some(r) => {
+            let start = match &attach {
+                Some(id) => crate::remote::Start::Attach {
+                    id: id.clone(),
+                    spec: Some(spec.clone()),
+                    replay,
+                },
+                None => crate::remote::Start::Launch(spec.clone()),
+            };
+            Link::Remote(Box::new(r.start(start, tx.clone())?))
+        }
         None => spawn_local(harness, &spec.launch, &cwd_str, tx.clone())?,
     };
     std::thread::spawn(move || {
@@ -184,6 +196,9 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     // A prompt is in flight until its turn completes; stdin EOF waits for it.
     // While a rejoined session replays its history, input waits for it.
     let mut busy = attach.is_some();
+    // Replies the driver makes to a rejoined session's history aren't sent:
+    // the harness had them already, or moved on.
+    let mut replaying = attach.is_some();
     let mut eof = false;
     // Commands typed (or piped) before the harness has a session wait here
     // and are sent once `SessionStarted` arrives.
@@ -235,9 +250,18 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
                     if matches!(event, Event::TurnCompleted) {
                         busy = false;
                     }
+                    if let Link::Remote(r) = &mut link {
+                        r.record(&event);
+                    }
                     out.event(&event, driver.as_ref());
                 }
-                link.write(&driver.poll_transmit())?;
+                let transmit = driver.poll_transmit();
+                if !replaying {
+                    link.write(&transmit)?;
+                    if let Link::Remote(r) = &mut link {
+                        r.save_spec();
+                    }
+                }
                 if started {
                     for cmd in std::mem::take(&mut queued) {
                         send(driver.as_mut(), cmd, &mut link, &mut queued)?;
@@ -259,7 +283,13 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
                 }
             }
             Input::UserClosed => eof = true,
-            Input::CaughtUp => busy = false,
+            Input::CaughtUp => {
+                busy = false;
+                replaying = false;
+                if let Link::Remote(r) = &mut link {
+                    r.save_spec();
+                }
+            }
         }
         if eof && !busy {
             link.close();
@@ -301,7 +331,7 @@ fn add_worktree(remote: Option<&crate::remote::Remote>, cwd: &str, name: &str) -
     let script = acc_core::worktree::add_script_with(cwd, name, None, None, false);
     let (code, out) = match remote {
         Some(r) => {
-            let out = r.exec(&script)?;
+            let out = r.exec_raw(&script)?;
             std::io::stderr().write_all(&out.stderr).ok();
             (out.code, out.stdout_str())
         }
@@ -334,7 +364,7 @@ fn add_worktree(remote: Option<&crate::remote::Remote>, cwd: &str, name: &str) -
 /// Where the harness runs.
 enum Link {
     Local { child: Child, stdin: Option<ChildStdin> },
-    Remote(crate::remote::Link),
+    Remote(Box<crate::remote::Link>),
 }
 
 impl Link {
@@ -382,7 +412,7 @@ fn spawn_local(
             );
             ("sh".to_owned(), vec!["-c".to_owned(), script], Vec::new())
         }
-        None => (spec.program.clone(), spec.args.clone(), spec.env.clone()),
+        None => (spec.program.clone(), spec.args.clone(), expand_home(&spec.env)),
     };
     let mut proc = Proc::new(&program);
     // Started from inside Claude Code (its Bash tool, `!`), a child Claude
@@ -535,6 +565,7 @@ fn parse_line(line: &str, driver: &dyn Driver, out: &Printer) -> Option<Command>
                 return None;
             }
         },
+        ("login", Some(m), None) => Command::Authenticate { method_id: m.into() },
         ("invoke", Some(n), a) => Command::Invoke {
             name: n.into(),
             args: a.unwrap_or("").into(),
@@ -677,6 +708,18 @@ impl Printer {
                     "  answer with :answer <option-id>   (request {request_id})"
                 ));
             }
+            Event::AuthRequired { methods, .. } => {
+                self.line("? login needed; methods:");
+                for m in methods {
+                    self.line(&format!("    {:<16} {}", m.id, m.name));
+                    if let Some(t) = &m.terminal {
+                        let mut cmd = vec![t.command.as_str()];
+                        cmd.extend(t.args.iter().map(String::as_str));
+                        self.line(&format!("    {:<16} run first: {}", "", cmd.join(" ")));
+                    }
+                }
+                self.line("  log in with :login <method-id>");
+            }
             Event::PermissionResolved { request_id } => {
                 if self.last_request.as_deref() == Some(request_id) {
                     self.last_request = None;
@@ -793,6 +836,17 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Launch env with a leading `~/` in a value expanded, as the host scripts do.
+fn expand_home(env: &[(String, String)]) -> Vec<(String, String)> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    env.iter()
+        .map(|(k, v)| match v.strip_prefix("~/") {
+            Some(rest) if !home.is_empty() => (k.clone(), format!("{home}/{rest}")),
+            _ => (k.clone(), v.clone()),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use acc_core::claude::ClaudeDriver;
@@ -825,6 +879,12 @@ mod tests {
             Some(Command::Invoke {
                 name: "review".into(),
                 args: "src/lib.rs".into()
+            })
+        );
+        assert_eq!(
+            parse(":login copilot-login", None),
+            Some(Command::Authenticate {
+                method_id: "copilot-login".into()
             })
         );
         assert_eq!(parse("", None), None);

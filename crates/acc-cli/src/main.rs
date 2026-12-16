@@ -2,6 +2,7 @@
 //! real hosts. Scripts it prints can be piped to `ssh host sh`, which is
 //! exactly what the mobile client does over an SSH exec channel.
 
+mod accounts;
 mod doctor;
 mod remote;
 mod run;
@@ -15,7 +16,11 @@ use acc_core::session::SessionSpec;
 
 const USAGE: &str = "\
 usage:
-  acc doctor                            installed harnesses, and whether sessions can be sandboxed
+  acc doctor                            installed harnesses, whether they are signed in, and
+                                        whether sessions can be sandboxed
+  acc accounts [--ssh host] [--profile NAME]
+                                        sign-in of every harness; `acc accounts help` for
+                                        login, logout and account profiles
   acc run <harness> [cwd] [--resume ID] [--model M] [--program PATH] [--json]
                                         drive a harness headlessly (claude, codex, pi, cursor,
                                         copilot, opencode, agy); type prompts or :help on stdin
@@ -29,6 +34,7 @@ usage:
       [--sandbox-show-credentials]
                                         confine it (Seatbelt on macOS, bubblewrap on Linux): write
                                         only the workspace and its own state, credentials hidden
+      [--account NAME]                  run under an account profile (acc accounts profile add)
       [--ssh [user@]host[:port] [--identity KEY] [--insecure] [--attach ID]]
                                         run it detached on a host over SSH, nothing installed
                                         there; end stdin to detach, --attach to rejoin
@@ -50,6 +56,7 @@ fn main() -> ExitCode {
     match args.as_slice() {
         ["harnesses"] => harnesses(),
         ["doctor"] => doctor::doctor(),
+        ["accounts", rest @ ..] => or_usage(accounts::accounts(rest)),
         ["run", harness, rest @ ..] => or_usage(parse_harness(harness).and_then(|h| run::run(h, rest))),
         // `acc acp` predates `acc run` and is kept for ACP harnesses.
         ["acp", harness, rest @ ..] => or_usage(parse_harness(harness).and_then(|h| {

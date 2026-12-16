@@ -251,6 +251,23 @@ impl AccSession {
         lock(&self.inner).state().cloned().map(Into::into)
     }
 
+    /// Why the session can't go on, when retrying won't help:
+    /// `SessionNotFound` once the harness says it doesn't have the session
+    /// (`revive` resumed it, or a prompt or option change was sent to it).
+    /// The state is `Error` by then.
+    pub fn failure(&self) -> Option<AccError> {
+        lock(&self.inner).failure().map(Into::into)
+    }
+
+    /// A new session of the same harness and settings, primed with this
+    /// session's conversation and `next`, for one whose harness lost it
+    /// (`failure` is `SessionNotFound`). Ask the session that followed the
+    /// earlier run (or was restored from its snapshot): a revived one starts
+    /// reading after it. Stop the revived run, then `launch` this.
+    pub fn fresh_start(&self, next: Option<String>) -> AccLaunchRequest {
+        lock(&self.inner).fresh_start(next.as_deref()).into()
+    }
+
     pub fn items(&self) -> Vec<AccItem> {
         let s = lock(&self.inner);
         s.transcript().items().iter().map(item).collect()
@@ -522,7 +539,7 @@ pub fn permission_settings_read_exec(harness: AccHarness, cwd: String) -> Option
 
 /// Adds `rules` to the settings `existing` (from
 /// `permission_settings_read_exec`) and writes them back, so the harness
-/// stops asking: Claude, Codex, Cursor and opencode.
+/// stops asking: Claude, Codex, Cursor, opencode and Antigravity.
 #[uniffi::export]
 pub fn permission_settings_write_exec(
     harness: AccHarness,
@@ -532,7 +549,7 @@ pub fn permission_settings_write_exec(
 ) -> Result<AccSettingsWrite, AccError> {
     let h = harness.into();
     let rules: Vec<_> = rules.into_iter().map(Into::into).collect();
-    let (text, skipped) = policy::merge_settings(h, &existing, &rules).map_err(|e| match e {
+    let (text, skipped) = policy::merge_settings(h, &existing, &rules, &cwd).map_err(|e| match e {
         policy::SettingsError::Unsupported(_) => AccError::Unsupported {
             reason: e.to_string(),
         },
@@ -593,6 +610,8 @@ mod tests {
     #[test]
     fn launch_attach_feed_round_trip_through_ffi_types() {
         let req = AccLaunchRequest {
+            account: None,
+            allow_account_switch: false,
             sandbox: None,
             require_sandbox: false,
             deny_instead_of_prompting: false,
@@ -643,6 +662,8 @@ mod tests {
     #[test]
     fn event_json_is_opt_in() {
         let req = AccLaunchRequest {
+            account: None,
+            allow_account_switch: false,
             sandbox: None,
             require_sandbox: false,
             deny_instead_of_prompting: false,
@@ -700,6 +721,8 @@ mod tests {
             headers: HashMap::new(),
         };
         let req = |spend_cap, mcp_servers| AccLaunchRequest {
+            account: None,
+            allow_account_switch: false,
             sandbox: None,
             require_sandbox: false,
             deny_instead_of_prompting: false,
@@ -772,6 +795,8 @@ mod tests {
     #[test]
     fn images_cross_as_bytes_and_oversized_ones_are_rejected() {
         let req = AccLaunchRequest {
+            account: None,
+            allow_account_switch: false,
             sandbox: None,
             require_sandbox: false,
             deny_instead_of_prompting: false,
@@ -833,6 +858,8 @@ mod tests {
     fn subagents_cross_the_ffi() {
         const SUB: &[u8] = include_bytes!("../../acc-core/tests/fixtures/claude/subagents.ndjson");
         let req = AccLaunchRequest {
+            account: None,
+            allow_account_switch: false,
             sandbox: None,
             require_sandbox: false,
             deny_instead_of_prompting: false,
@@ -886,6 +913,8 @@ mod tests {
     fn snapshots_restore_through_ffi() {
         let s = AccSession::launch(
             AccLaunchRequest {
+                account: None,
+                allow_account_switch: false,
                 sandbox: None,
                 require_sandbox: false,
                 deny_instead_of_prompting: false,
@@ -933,6 +962,8 @@ mod tests {
             include_bytes!("../../acc-core/tests/fixtures/claude/background-agent-wakes.ndjson");
         let s = AccSession::launch(
             AccLaunchRequest {
+                account: None,
+                allow_account_switch: false,
                 sandbox: None,
                 require_sandbox: false,
                 deny_instead_of_prompting: false,
@@ -981,6 +1012,8 @@ mod tests {
             .collect();
         let s = AccSession::launch(
             AccLaunchRequest {
+                account: None,
+                allow_account_switch: false,
                 sandbox: None,
                 require_sandbox: false,
                 deny_instead_of_prompting: false,

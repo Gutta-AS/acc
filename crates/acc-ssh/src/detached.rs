@@ -306,6 +306,17 @@ impl Detached {
         }
     }
 
+    /// Replaces the session's `spec.json` (once the harness reported its
+    /// session id or a title, so [`crate::Session::revive`] can resume it).
+    /// Does nothing once the session's files are gone.
+    pub async fn write_spec(&self, spec: &acc_core::session::SessionSpec) -> Result<()> {
+        // The script fails only when the directory is missing.
+        self.host
+            .exec(&self.dir.write_spec_script(&spec.to_json()), b"")
+            .await
+            .map(drop)
+    }
+
     pub async fn status(&self) -> Result<Status> {
         let out = self.host.exec(&self.dir.status_script(), b"").await?.ok()?;
         Ok(scripts::parse_status(&out.stdout_str()).unwrap_or(Status::Missing))
