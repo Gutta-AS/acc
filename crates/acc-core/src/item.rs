@@ -1085,10 +1085,39 @@ fn acp_subagent(name: &str, ext: &Value, output: Option<String>, text: &str) -> 
     }
 }
 
+/// Antigravity's one tool for client-configured MCP servers, which it loads
+/// lazily from 1.5.26: input `ServerName`, `ToolName` and the tool's own
+/// `Arguments`.
+const AGY_MCP_TOOL: &str = "call_mcp_tool";
+
+/// An Antigravity `call_mcp_tool` call as the MCP tool it runs: named
+/// `mcp__<server>__<tool>` (as Claude names MCP tools, so one policy rule
+/// matches on both), with the tool's own arguments as its input.
+fn acp_mcp_call(ext: &Value, title: String, output: Option<String>) -> ItemDetail {
+    let raw = ext.get("rawInput").unwrap_or(&Value::Null);
+    let tool = match (str_at(raw, "ServerName"), str_at(raw, "ToolName")) {
+        (Some(server), Some(tool)) => format!("mcp__{server}__{tool}"),
+        _ => AGY_MCP_TOOL.to_owned(),
+    };
+    let input = raw.get("Arguments").unwrap_or(raw).clone();
+    ItemDetail::Tool {
+        tool,
+        kind: ToolKind::Mcp,
+        title: if title.is_empty() { subject(&input) } else { title },
+        input,
+        output,
+        paths: Vec::new(),
+    }
+}
+
 /// The item kind of an ACP tool call that isn't a subagent: by its tool
 /// name when the agent gives one (`name`, opencode 2.2), else by ACP's
 /// tool kind.
 pub(crate) fn acp_tool_kind(update: &Value) -> ItemKind {
+    // Antigravity marks its MCP calls `execute`; they run no command.
+    if str_at(update, "name") == Some(AGY_MCP_TOOL) {
+        return ItemKind::ToolCall;
+    }
     match str_at(update, "name").map(ToolKind::of) {
         Some(ToolKind::Shell) => ItemKind::CommandExecution,
         Some(ToolKind::Edit) => ItemKind::FileChange,
@@ -1143,8 +1172,11 @@ fn acp(kind: ItemKind, ext: &Value, text: &str) -> ItemDetail {
     if kind == ItemKind::Subagent {
         return acp_subagent(name, ext, output, text);
     }
-    let input = ext.get("rawInput").cloned().unwrap_or(Value::Null);
     let title = owned(ext, "title").unwrap_or_default();
+    if name == AGY_MCP_TOOL {
+        return acp_mcp_call(ext, title, output);
+    }
+    let input = ext.get("rawInput").cloned().unwrap_or(Value::Null);
     if kind == ItemKind::CommandExecution || acp_kind == "execute" || tool_kind == ToolKind::Shell {
         return ItemDetail::Command {
             tool: name.to_owned(),

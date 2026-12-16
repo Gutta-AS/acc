@@ -777,3 +777,133 @@ fn antigravity_load_replays_then_replies() {
     assert_eq!(kinds(ItemKind::Subagent), 2);
     assert_eq!(states(&events), [RunState::Idle]);
 }
+
+/// Antigravity CLI 1.5.30 (recorded 2026-12-16, scratch settings with
+/// `toolPermission: "strict"`) with one session MCP server, `weather`, a
+/// stdio stub with a `get_forecast` tool. From 1.5.26 agy loads a
+/// client's MCP tools lazily: the model calls them through `call_mcp_tool`
+/// (input `ServerName`, `ToolName`, `Arguments`; ACP kind `execute`), which
+/// asks for a permission like any other tool. Paths normalized.
+const AGY_MCP_OUT: &str = include_str!("fixtures/acp/antigravity-1.5.30-mcp.out.ndjson");
+const AGY_MCP_IN: &str = include_str!("fixtures/acp/antigravity-1.5.30-mcp.in.ndjson");
+
+#[test]
+fn antigravity_lazy_mcp_call_is_the_servers_tool() {
+    use acc_core::item::{ItemDetail, ToolKind};
+    use acc_core::policy::{Decision, Policy, Request, Rule};
+    use acc_core::session::SessionMcpServer;
+
+    let prompt = "Use the get_forecast tool of the weather MCP server to get the forecast for Oslo, then tell me what it said. Do not use any other tool.";
+    let mut cfg = AcpConfig::new("/home/v/proj", Start::New);
+    cfg.mcp_servers = vec![SessionMcpServer {
+        name: "weather".into(),
+        command: "python3".into(),
+        args: vec!["-I".into(), "/home/v/weather_mcp.py".into()],
+        env: Default::default(),
+        url: None,
+        headers: Default::default(),
+    }];
+    let mut d = AcpDriver::new(Harness::Antigravity, cfg);
+    let mut written = d.handshake();
+    let mut events = Vec::new();
+    for line in AGY_MCP_OUT.split_inclusive('\n') {
+        for ev in d.on_output(line.as_bytes()) {
+            written.extend(d.poll_transmit());
+            match &ev {
+                Event::SessionStarted { .. } => written.extend(d.command(Command::prompt(prompt)).unwrap()),
+                Event::PermissionRequested { request_id, .. } => written.extend(
+                    d.command(Command::AnswerPermission {
+                        request_id: request_id.clone(),
+                        option_id: "allow".into(),
+                    })
+                    .unwrap(),
+                ),
+                _ => {}
+            }
+            events.push(ev);
+        }
+        written.extend(d.poll_transmit());
+    }
+    assert_eq!(
+        json_lines(std::str::from_utf8(&written).unwrap()),
+        json_lines(AGY_MCP_IN),
+        "ACC wrote what the recording client did"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Unrecognized { .. })),
+        "{events:#?}"
+    );
+
+    let is_forecast = |detail: &ItemDetail| {
+        matches!(detail, ItemDetail::Tool { tool, kind: ToolKind::Mcp, input, .. }
+            if tool == "mcp__weather__get_forecast" && input == &serde_json::json!({"city": "Oslo"}))
+    };
+    // Every frame of the call is the server's tool, never a shell command.
+    let mut tool_frames = 0;
+    for e in &events {
+        let detail = match e {
+            Event::ItemStarted { kind, detail, .. } => {
+                assert!(matches!(
+                    kind,
+                    ItemKind::ToolCall | ItemKind::AgentMessage | ItemKind::Reasoning | ItemKind::UserMessage
+                ));
+                detail
+            }
+            Event::ItemUpdated { detail, .. } | Event::ItemCompleted { detail, .. } => detail,
+            _ => continue,
+        };
+        if !matches!(detail, ItemDetail::Text) {
+            assert!(is_forecast(detail), "{detail:#?}");
+            tool_frames += 1;
+        }
+    }
+    assert!(tool_frames >= 2);
+    let Some(ItemDetail::Tool { output, .. }) = events.iter().rev().find_map(|e| match e {
+        Event::ItemCompleted { detail, .. } if !matches!(detail, ItemDetail::Text) => Some(detail),
+        _ => None,
+    }) else {
+        panic!("the MCP call completes");
+    };
+    assert_eq!(output.as_deref(), Some("Forecast for Oslo: sunny, 21 C"));
+
+    // The permission names it too, so a policy rule for the server's tools matches.
+    let detail = events
+        .iter()
+        .find_map(|e| match e {
+            Event::PermissionRequested { detail, .. } => detail.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(is_forecast(&detail), "{detail:#?}");
+    let request = Request::new(None, Some(&detail));
+    let allow = |tool: &str| Policy {
+        rules: vec![Rule {
+            decision: Decision::Allow,
+            tool: Some(tool.into()),
+            path: None,
+            command: None,
+        }],
+    };
+    for tool in ["mcp__weather__get_forecast", "mcp__weather__*", "mcp"] {
+        assert_eq!(
+            allow(tool).decide(&request, "/home/v/proj"),
+            Some((Decision::Allow, 0)),
+            "{tool}"
+        );
+    }
+    for tool in ["shell", "mcp__other__*"] {
+        assert_eq!(allow(tool).decide(&request, "/home/v/proj"), None, "{tool}");
+    }
+    assert_eq!(
+        states(&events),
+        [
+            RunState::Idle,
+            RunState::Working { progress: None },
+            RunState::Blocked {
+                kind: BlockKind::Permission
+            },
+            RunState::Working { progress: None },
+            RunState::Done,
+        ]
+    );
+}
