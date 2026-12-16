@@ -1,7 +1,8 @@
 //! Replays real ACP sessions recorded from Copilot CLI 1.0.95 and opencode
 //! 1.18.35 (`acc acp` against a local mock model) and Cursor Agent 2026.10.01
 //! (its own default model; 2026.11.05 adds a subagent turn), each one shell tool call that needs approval,
-//! and Antigravity CLI 1.5.25 (see [`AGY_OUT`]). `*.out.ndjson` is what the agent wrote, `*.in.ndjson` what
+//! and Antigravity CLI 1.5.25 (see [`AGY_OUT`]), and Grok Build 2.0.21, which replaced the Cursor
+//! CLI, signed out (see [`GROK_OUT`]). `*.out.ndjson` is what the agent wrote, `*.in.ndjson` what
 //! ACC wrote back. Paths and request-id tags were normalized after recording.
 #![cfg(feature = "drivers")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -21,6 +22,10 @@ const OPENCODE_IN: &str = include_str!("fixtures/acp/opencode-1.18.35.in.ndjson"
 const CURSOR_OUT: &str = include_str!("fixtures/acp/cursor-2026.10.01.out.ndjson");
 const CURSOR_NEW_OUT: &str = include_str!("fixtures/acp/cursor-2026.11.05.out.ndjson");
 const CURSOR_IN: &str = include_str!("fixtures/acp/cursor-2026.10.01.in.ndjson");
+/// Grok Build 2.0.21 started as acc starts Cursor (`agent acp`), signed out:
+/// `session/new` asks for its `grok.com` login ("Sign in with Cursor").
+const GROK_OUT: &str = include_str!("fixtures/acp/cursor-grok-2.0.21-auth.out.ndjson");
+const GROK_IN: &str = include_str!("fixtures/acp/cursor-grok-2.0.21-auth.in.ndjson");
 
 const PROMPT: &str = "Run echo acc-live-test";
 
@@ -246,6 +251,38 @@ fn cursor_2026_11_05_turns_with_approval_and_subagent() {
     // The `Task` call is a subagent item, not a plain tool call.
     assert!(events.iter().any(|e| matches!(e,
         Event::ItemStarted { kind: ItemKind::Subagent, id, .. } if id.starts_with("call-307864fe"))));
+}
+
+#[test]
+fn grok_build_signed_out_blocks_on_auth() {
+    let (events, written) = replay_as_launcher(Harness::Cursor, GROK_OUT);
+    assert_eq!(
+        json_lines(std::str::from_utf8(&written).unwrap()),
+        json_lines(GROK_IN)
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Unrecognized { .. })),
+        "{events:#?}"
+    );
+    assert_eq!(
+        states(&events),
+        [RunState::Blocked {
+            kind: BlockKind::Auth
+        }]
+    );
+    assert!(events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.message.as_deref()
+            == Some("Authentication required (methods: grok.com)"))));
+    let mut d = AcpDriver::new(Harness::Cursor, AcpConfig::new("/home/v/proj", Start::New));
+    d.handshake();
+    d.on_output(GROK_OUT.as_bytes());
+    assert_eq!(
+        d.auth_methods()
+            .iter()
+            .map(|m| (m.id.as_str(), m.name.as_str()))
+            .collect::<Vec<_>>(),
+        [("grok.com", "Cursor")]
+    );
 }
 
 #[test]

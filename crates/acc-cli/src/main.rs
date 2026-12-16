@@ -88,27 +88,27 @@ fn or_usage(r: Result<ExitCode, String>) -> ExitCode {
 
 fn harnesses() -> ExitCode {
     for h in Harness::ALL {
-        let version = Command::new(h.program())
-            .args(h.version_args())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned()
-            });
-        match version {
-            Some(v) => println!(
-                "{:<10} {:<9} {v}{}",
-                h.id(),
-                h.program(),
-                doctor::compat_note(h, &v)
-            ),
-            None => println!("{:<10} {:<9} (not found)", h.id(), h.program()),
+        let version = |program: &str| {
+            Command::new(program)
+                .args(h.version_args())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned()
+                })
+        };
+        let found = h.programs().iter().find_map(|p| version(p).map(|v| (*p, v)));
+        match found {
+            Some((program, v)) => {
+                println!("{:<10} {:<12} {v}{}", h.id(), program, doctor::compat_note(h, &v))
+            }
+            None => println!("{:<10} {:<12} (not found)", h.id(), h.programs().join("/")),
         }
     }
     ExitCode::SUCCESS

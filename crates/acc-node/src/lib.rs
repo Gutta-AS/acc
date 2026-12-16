@@ -162,6 +162,7 @@ pub fn harnesses() -> Result<Value> {
                 "harness": h,
                 "id": h.id(),
                 "program": h.program(),
+                "programs": h.programs(),
                 "display_name": h.display_name(),
                 "native_acp": h.native_acp(),
             })

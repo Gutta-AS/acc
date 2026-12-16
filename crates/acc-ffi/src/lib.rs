@@ -52,6 +52,9 @@ pub struct HarnessInfo {
     pub harness: Harness,
     pub id: String,
     pub program: String,
+    /// Every name the harness can be installed as, `program` first (Cursor:
+    /// `agent`, `cursor-agent`, and `grok` for Grok Build 2.x).
+    pub programs: Vec<String>,
     pub display_name: String,
     pub native_acp: bool,
 }
@@ -65,6 +68,7 @@ pub fn harnesses() -> Vec<HarnessInfo> {
             harness: (*h).into(),
             id: h.id().to_owned(),
             program: h.program().to_owned(),
+            programs: h.programs().iter().map(|p| (*p).to_owned()).collect(),
             display_name: h.display_name().to_owned(),
             native_acp: h.native_acp(),
         })

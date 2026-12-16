@@ -529,7 +529,7 @@ impl AcpDriver {
     }
 
     /// Runs one of the agent's [`Self::auth_methods`], then opens the session.
-    /// Some methods (Cursor `cursor_login`) open a browser on the host, so
+    /// Some methods (Cursor `cursor_login`, Grok Build `grok.com`) open a browser on the host, so
     /// this is only sent when the user asks for it.
     pub fn authenticate(&mut self, method_id: &str) -> Vec<u8> {
         self.request(

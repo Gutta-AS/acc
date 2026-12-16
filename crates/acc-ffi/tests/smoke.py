@@ -27,6 +27,8 @@ FIXTURE = ROOT / "crates/acc-core/tests/fixtures/claude/permission-deny.ndjson"
 def main() -> None:
     assert acc.acc_version()
     assert {h.harness for h in acc.harnesses()} == set(acc.Harness)
+    cursor = next(h for h in acc.harnesses() if h.harness == acc.Harness.CURSOR)
+    assert cursor.programs == ["agent", "cursor-agent", "grok"]
 
     session = acc.Session(
         acc.SessionConfig(
