@@ -603,6 +603,138 @@ mod tests {
     }
 
     #[test]
+    fn ask_for_plan_appends_to_the_prompt() {
+        assert_eq!(
+            with_ask_for_plan(Some("Be brief."), true).unwrap(),
+            format!("Be brief.\n\n{ASK_FOR_PLAN}")
+        );
+        assert_eq!(
+            with_ask_for_plan(Some("Be brief."), false).as_deref(),
+            Some("Be brief.")
+        );
+        assert_eq!(with_ask_for_plan(None, true).as_deref(), Some(ASK_FOR_PLAN));
+        assert_eq!(with_ask_for_plan(None, false), None);
+    }
+
+    #[test]
+    fn labels_say_what_an_item_does() {
+        use crate::item::{FileChangeKind, FileDiff, ToolKind};
+        let tool = |title: &str| ItemDetail::Tool {
+            tool: "Read".into(),
+            kind: ToolKind::Read,
+            title: title.into(),
+            input: Value::Null,
+            output: None,
+            paths: Vec::new(),
+        };
+        assert_eq!(label(ItemKind::ToolCall, &tool("src/lib.rs")), "Read: src/lib.rs");
+        assert_eq!(label(ItemKind::ToolCall, &tool("  ")), "Read");
+        let diff = |path: &str| FileDiff {
+            path: path.into(),
+            old_path: None,
+            kind: FileChangeKind::Update,
+            hunks: Vec::new(),
+            added: 0,
+            removed: 0,
+        };
+        let change = |files: Vec<FileDiff>| ItemDetail::FileChange {
+            tool: "Edit".into(),
+            files,
+        };
+        assert_eq!(
+            label(ItemKind::FileChange, &change(vec![diff("a.rs"), diff("b.rs")])),
+            "a.rs, b.rs"
+        );
+        assert_eq!(label(ItemKind::FileChange, &change(Vec::new())), "Edit");
+        // A subagent without a description goes by its agent, then its tool.
+        assert_eq!(label(ItemKind::Subagent, &subagent("")), "Agent");
+        let mut named = subagent(" ");
+        if let ItemDetail::Subagent { agent, .. } = &mut named {
+            *agent = Some("Explore".into());
+        }
+        assert_eq!(label(ItemKind::Subagent, &named), "Explore");
+        assert_eq!(label(ItemKind::AgentMessage, &ItemDetail::Text), "Writing");
+        assert_eq!(label(ItemKind::UserMessage, &ItemDetail::Text), "Prompt");
+        assert_eq!(label(ItemKind::ToolCall, &ItemDetail::Text), "");
+        // One line, capped.
+        assert_eq!(
+            label(ItemKind::CommandExecution, &command("\ncargo test\ncargo clippy")),
+            "cargo test"
+        );
+        let long = label(ItemKind::CommandExecution, &command(&"x".repeat(300)));
+        assert_eq!(long.chars().count(), LABEL_CHARS);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn an_update_relabels_the_running_item() {
+        let mut p = Progress::new();
+        p.apply(
+            &start("c", ItemKind::CommandExecution, None, command("")),
+            1,
+            false,
+        );
+        p.apply(
+            &Event::ItemUpdated {
+                id: "c".into(),
+                detail: command("cargo build"),
+                native: Value::Null,
+            },
+            2,
+            false,
+        );
+        assert_eq!(p.activity.current.as_ref().unwrap().label, "cargo build");
+        // An update for an item that isn't running changes nothing but the clock.
+        p.apply(
+            &Event::ItemUpdated {
+                id: "gone".into(),
+                detail: command("rm -rf"),
+                native: Value::Null,
+            },
+            3,
+            false,
+        );
+        assert_eq!(p.activity.current.as_ref().unwrap().id, "c");
+        assert_eq!(p.activity.last_activity_ms, Some(3));
+        // The clock never goes back.
+        p.apply(&Event::TurnCompleted, 1, false);
+        assert_eq!(p.activity.last_activity_ms, Some(3));
+    }
+
+    #[test]
+    fn a_markdown_plan_has_no_percent_or_step() {
+        let mut p = Progress::new();
+        p.apply(
+            &Event::Plan(Plan {
+                markdown: Some("1. Look\n2. Fix".into()),
+                ..Plan::default()
+            }),
+            1,
+            false,
+        );
+        assert_eq!(p.counts(), Some(PlanCounts::default()));
+        assert_eq!((p.percent(), p.current_step()), (None, None));
+        let view = serde_json::to_value(p.view()).unwrap();
+        assert_eq!(view["percent"], Value::Null);
+        assert_eq!(view["counts"]["total"], 0);
+    }
+
+    #[test]
+    fn an_empty_subagent_plan_drops_it() {
+        let mut p = Progress::new();
+        p.apply(
+            &start("a", ItemKind::Subagent, None, subagent("Survey")),
+            1,
+            false,
+        );
+        p.apply(&plan(&[("Look", PlanStatus::Pending)], Some("a")), 2, false);
+        assert_eq!(p.subagent_plans.len(), 1);
+        p.apply(&plan(&[], Some("a")), 3, false);
+        assert!(p.subagent_plans.is_empty());
+        assert!(p.is_running("a"), "the subagent itself still runs");
+    }
+
+    #[test]
     fn round_trips_through_json() {
         let mut p = Progress::new();
         p.apply(

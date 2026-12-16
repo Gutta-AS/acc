@@ -140,6 +140,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn numeric_ids_and_rejected_changes() {
+        let mut t = TaskList::default();
+        // A numeric id in the structured result.
+        t.call("a", "TaskCreate", &json!({"subject": "Build"}));
+        let plan = t
+            .result("a", false, Some(&json!({"task": {"id": 7}})), &Value::Null)
+            .unwrap();
+        assert_eq!(plan.entries[0].id.as_deref(), Some("7"));
+        assert_eq!(plan.entries[0].active, None);
+        // The id from a text block when the content is an array.
+        t.call("b", "TaskCreate", &json!({"subject": "Test", "activeForm": ""}));
+        let plan = t
+            .result(
+                "b",
+                false,
+                None,
+                &json!([{"type": "text", "text": "Task #8 created successfully: Test"}]),
+            )
+            .unwrap();
+        assert_eq!(plan.entries[1].id.as_deref(), Some("8"));
+        assert_eq!(plan.entries[1].active, None, "an empty activeForm is none");
+        // A task without a subject isn't one.
+        t.call("c", "TaskCreate", &json!({"subject": "  "}));
+        assert_eq!(t.result("c", false, None, &Value::Null), None);
+        // An update the tool refused, of an unknown task, or without an id.
+        t.call("d", "TaskUpdate", &json!({"taskId": 7, "status": "completed"}));
+        assert_eq!(
+            t.result("d", false, Some(&json!({"success": false})), &Value::Null),
+            None
+        );
+        t.call("e", "TaskUpdate", &json!({"taskId": "99", "status": "completed"}));
+        assert_eq!(t.result("e", false, None, &Value::Null), None);
+        t.call("f", "TaskUpdate", &json!({"status": "completed"}));
+        assert_eq!(t.result("f", false, None, &Value::Null), None);
+        // A numeric taskId; the subject and activeForm change, the status stays.
+        t.call(
+            "g",
+            "TaskUpdate",
+            &json!({"taskId": 7, "subject": "Build release", "activeForm": "Building release"}),
+        );
+        let plan = t.result("g", false, None, &Value::Null).unwrap();
+        assert_eq!(plan.entries[0].content, "Build release");
+        assert_eq!(plan.entries[0].active.as_deref(), Some("Building release"));
+        assert_eq!(plan.entries[0].status, PlanStatus::Pending);
+        // A result for a call never seen, or seen twice.
+        assert_eq!(t.result("g", false, None, &Value::Null), None);
+        assert_eq!(t.result("zz", false, None, &Value::Null), None);
+    }
+
+    #[test]
     fn creates_updates_and_deletes() {
         let mut t = TaskList::default();
         t.call(
