@@ -437,8 +437,8 @@ export interface SessionConfig {
 }
 
 /**
- * An MCP server for one session: stdio, or streamable HTTP (Claude and Codex only; other harnesses
- * fail the launch). Claude reads them from `~/.acc/s/<id>/mcp.json` (mode 0600), never from its
+ * An MCP server for one session: stdio, or streamable HTTP (Claude, Codex, and ACP agents that
+ * advertise `mcpCapabilities.http`; pi fails the launch, other ACP agents fail the session). Claude reads them from `~/.acc/s/<id>/mcp.json` (mode 0600), never from its
  * command line, so headers stay out of the process list.
  */
 export type SessionMcpServer =

@@ -2900,6 +2900,82 @@ fn session_mcp_servers_ride_along_when_a_session_opens() {
     assert_eq!(one(&d.poll_transmit())["params"]["mcpServers"], json!([]));
 }
 
+fn http_mcp_config() -> AcpConfig {
+    let mut cfg = AcpConfig::new("/home/v/proj", Start::New);
+    cfg.mcp_servers = vec![crate::session::SessionMcpServer {
+        name: "planui".into(),
+        url: Some("https://planui.example/mcp".into()),
+        headers: [("Authorization".to_owned(), "Bearer t".to_owned())].into(),
+        ..Default::default()
+    }];
+    cfg
+}
+
+#[test]
+fn http_mcp_servers_ride_along_when_the_agent_advertises_mcp_capabilities_http() {
+    // Antigravity 1.5.26 advertises `mcpCapabilities.http` in `agy acp`.
+    let mut d = AcpDriver::new(Harness::Antigravity, http_mcp_config());
+    let init = one(&d.handshake());
+    feed(
+        &mut d,
+        &[result(
+            init["id"].clone(),
+            init_result(json!({ "mcpCapabilities": { "http": true, "sse": false } })),
+        )],
+    );
+    let new = one(&d.poll_transmit());
+    assert_eq!(new["method"], "session/new");
+    let http = json!([{ "type": "http", "name": "planui", "url": "https://planui.example/mcp",
+        "headers": [{ "name": "Authorization", "value": "Bearer t" }] }]);
+    assert_eq!(new["params"]["mcpServers"], http);
+    // /new and fork keep them.
+    feed(&mut d, &[result(new["id"].clone(), copilot_session("s1"))]);
+    let _ = d.poll_transmit();
+    let again = sent(&d.command(Command::New).unwrap())
+        .into_iter()
+        .find(|m| m["method"] == "session/new")
+        .unwrap();
+    assert_eq!(again["params"]["mcpServers"], http);
+}
+
+#[test]
+fn http_mcp_servers_fail_the_session_when_the_agent_cant_take_them() {
+    let mut d = AcpDriver::new(Harness::Antigravity, http_mcp_config());
+    let init = one(&d.handshake());
+    let events = feed(
+        &mut d,
+        &[result(
+            init["id"].clone(),
+            init_result(json!({ "mcpCapabilities": { "http": false } })),
+        )],
+    );
+    let message = events
+        .iter()
+        .find_map(|e| match e {
+            Event::StateChanged(s) if s.state == RunState::Error => s.message.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(message.contains("mcpCapabilities.http"), "{message}");
+    assert!(d.poll_transmit().is_empty());
+
+    // A client that joined later refuses to open another session with them.
+    let mut cfg = http_mcp_config();
+    cfg.start = Start::Attach;
+    let mut d = AcpDriver::new(Harness::Antigravity, cfg);
+    feed(
+        &mut d,
+        &[
+            result(json!("other-0"), init_result(json!({}))),
+            result(json!("other-1"), copilot_session("s1")),
+        ],
+    );
+    assert!(matches!(
+        d.command(Command::New),
+        Err(DriverError::Unsupported { .. })
+    ));
+}
+
 // Subagent sessions, stable in ACP schema 1.34. The frames follow the
 // examples on the schema's Subagents page.
 

@@ -130,8 +130,10 @@ pub struct LaunchRequest {
     /// overrides of the thread (`mcp_servers.<name>`), ACP agents in
     /// `mcpServers` when the session opens, pi (0.99 and later) through an
     /// extension that registers them (`-e`, see
-    /// [`crate::detached::PI_MCP_EXTENSION`]). Kept in `spec.json` and carried
-    /// over to relaunches.
+    /// [`crate::detached::PI_MCP_EXTENSION`]). HTTP servers fail the launch
+    /// on pi, and fail the session on an ACP agent that doesn't advertise
+    /// `mcpCapabilities.http`. Kept in `spec.json` and carried over to
+    /// relaunches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<SessionMcpServer>,
     /// Spend cap for this session, passed to the harness as its own launch
@@ -279,11 +281,14 @@ impl SessionMcpServer {
     }
 }
 
-/// Whether `harness` takes session MCP servers over HTTP. ACP agents only
-/// might (`mcpCapabilities.http`) and pi's extension takes stdio ones only,
-/// so for those an HTTP server fails the launch rather than being dropped.
+/// Whether `harness` may take session MCP servers over HTTP. Claude and
+/// Codex always do. ACP agents do when they advertise
+/// `mcpCapabilities.http`, which only `initialize` tells, so the ACP driver
+/// checks it there and fails the session instead of opening it without the
+/// server. pi's extension takes stdio ones only, so for pi an HTTP server
+/// fails the launch rather than being dropped.
 fn takes_http_mcp(harness: Harness) -> bool {
-    matches!(harness, Harness::Claude | Harness::Codex)
+    harness != Harness::Pi
 }
 
 /// Claude's config for these servers (`{"mcpServers": {...}}`), which the
@@ -716,7 +721,7 @@ impl Session {
         if req.mcp_servers.iter().any(SessionMcpServer::is_http) && !takes_http_mcp(harness) {
             return Err(SessionError::Driver(DriverError::Unsupported {
                 harness,
-                what: "session MCP servers over HTTP (Claude and Codex take them; give it a stdio server)",
+                what: "session MCP servers over HTTP (give it a stdio server)",
             }));
         }
         if req.require_sandbox && req.sandbox.is_none() {
@@ -2259,18 +2264,24 @@ mod tests {
                 "{bad:?}"
             );
         }
-        // Harnesses that can't take HTTP fail the launch instead of dropping it.
-        for h in [Harness::Pi, Harness::Copilot, Harness::Cursor, Harness::Opencode] {
+        // pi can't take HTTP, so it fails the launch instead of dropping it.
+        // ACP agents launch; their driver checks `mcpCapabilities.http`.
+        for h in [
+            Harness::Copilot,
+            Harness::Cursor,
+            Harness::Opencode,
+            Harness::Antigravity,
+        ] {
             let mut r = req(h);
             r.mcp_servers = vec![http_server()];
-            assert!(
-                matches!(
-                    Session::launch(r, "mcp6", "t", 0),
-                    Err(SessionError::Driver(DriverError::Unsupported { .. }))
-                ),
-                "{h:?}"
-            );
+            assert!(Session::launch(r, "mcp6", "t", 0).is_ok(), "{h:?}");
         }
+        let mut r = req(Harness::Pi);
+        r.mcp_servers = vec![http_server()];
+        assert!(matches!(
+            Session::launch(r, "mcp6", "t", 0),
+            Err(SessionError::Driver(DriverError::Unsupported { .. }))
+        ));
         let mut r = req(Harness::Codex);
         r.mcp_servers = vec![http_server()];
         let (mut s, _) = Session::launch(r, "mcp7", "t", 0).unwrap();
