@@ -85,6 +85,16 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
     },
+    /// Continue the conversation in the same harness under another account
+    /// profile (`None`: its default login), for when one account's quota
+    /// runs out: a detached session answers with
+    /// [`crate::session::Outbound::Relaunch`] that resumes the harness's
+    /// own session where it can. acc never switches by itself; the client
+    /// decides (see `acc-accounts`). Drivers alone can't.
+    SwitchAccount {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
 }
 
 impl Command {

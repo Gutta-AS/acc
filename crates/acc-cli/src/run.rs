@@ -61,6 +61,7 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     let mut json = false;
     let mut ssh = crate::remote::Options::default();
     let mut attach = None;
+    let mut account: Option<String> = None;
     let mut sandbox = SandboxFlags::default();
     let mut it = args.iter().copied().peekable();
     while let Some(arg) = it.next() {
@@ -77,6 +78,7 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
             "--identity" => ssh.identity = Some(value()?),
             "--insecure" => ssh.insecure = true,
             "--attach" => attach = Some(value()?),
+            "--account" => account = Some(value()?),
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag:?}")),
             dir => dir.clone_into(&mut cwd),
         }
@@ -98,8 +100,8 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     let rejoined = rejoin
         .and_then(|l| l.spec_json)
         .and_then(|j| acc_core::session::SessionSpec::from_json(&j));
-    let cwd_str = match (&remote, rejoined) {
-        (Some(_), Some(s)) => s.cwd,
+    let cwd_str = match (&remote, &rejoined) {
+        (Some(_), Some(s)) => s.cwd.clone(),
         (Some(r), None) => r.resolve_cwd(&cwd)?,
         (None, _) => std::fs::canonicalize(&cwd)
             .map_err(|e| format!("{cwd}: {e}"))?
@@ -153,14 +155,44 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     if let Some(p) = program {
         spec.program = p;
     }
+    // An account profile: the harness's config directory variable points
+    // at `~/.acc/a/<harness>/<name>` (see `acc accounts profile add`).
+    let profile = match &account {
+        None => None,
+        Some(name) => {
+            let var = harness
+                .config_dir_env()
+                .ok_or_else(|| format!("{} has no account profiles", harness.display_name()))?;
+            let dir = acc_core::harness::profile_dir(harness, name)
+                .ok_or_else(|| format!("invalid account profile name {name:?}"))?;
+            spec.env.push((var.to_owned(), dir.clone()));
+            Some(dir)
+        }
+    };
     let sandbox = sandbox.get();
-    spec.sandbox = sandbox.as_ref().map(|s| acc_core::sandbox::rules(harness, s));
+    spec.sandbox = sandbox.as_ref().map(|s| {
+        let mut rules = acc_core::sandbox::rules(harness, s);
+        rules.write.extend(profile.clone());
+        rules
+    });
     let (tx, rx) = mpsc::channel();
     let mut link = match remote {
         Some(r) => {
-            let mut record = acc_core::session::SessionSpec::new("", harness, &cwd_str, spec.clone(), 0);
-            record.sandbox = sandbox;
-            Link::Remote(r.start(record, attach.as_deref(), replay, tx.clone())?)
+            let start = match &attach {
+                Some(id) => crate::remote::Start::Attach {
+                    id: id.clone(),
+                    spec: rejoined,
+                    replay,
+                },
+                None => {
+                    let mut record =
+                        acc_core::session::SessionSpec::new("", harness, &cwd_str, spec.clone(), 0);
+                    record.sandbox = sandbox;
+                    record.account = account;
+                    crate::remote::Start::Launch(record)
+                }
+            };
+            Link::Remote(Box::new(r.start(start, tx.clone())?))
         }
         None => spawn_local(harness, &spec, &cwd_str, tx.clone())?,
     };
@@ -202,6 +234,9 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     // A prompt is in flight until its turn completes; stdin EOF waits for it.
     // While a rejoined session replays its history, input waits for it.
     let mut busy = attach.is_some();
+    // Replies the driver makes to a rejoined session's history aren't sent:
+    // the harness had them already, or moved on.
+    let mut replaying = attach.is_some();
     let mut eof = false;
     // Commands typed (or piped) before the harness has a session wait here
     // and are sent once `SessionStarted` arrives.
@@ -253,9 +288,18 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
                     if matches!(event, Event::TurnCompleted) {
                         busy = false;
                     }
+                    if let Link::Remote(r) = &mut link {
+                        r.record(&event);
+                    }
                     out.event(&event, driver.as_ref());
                 }
-                link.write(&driver.poll_transmit())?;
+                let transmit = driver.poll_transmit();
+                if !replaying {
+                    link.write(&transmit)?;
+                    if let Link::Remote(r) = &mut link {
+                        r.save_spec();
+                    }
+                }
                 if started {
                     for cmd in std::mem::take(&mut queued) {
                         send(driver.as_mut(), cmd, &mut link, &mut queued)?;
@@ -277,7 +321,13 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
                 }
             }
             Input::UserClosed => eof = true,
-            Input::CaughtUp => busy = false,
+            Input::CaughtUp => {
+                busy = false;
+                replaying = false;
+                if let Link::Remote(r) = &mut link {
+                    r.save_spec();
+                }
+            }
         }
         if eof && !busy {
             link.close();
@@ -304,7 +354,7 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
 /// Where the harness runs.
 enum Link {
     Local { child: Child, stdin: Option<ChildStdin> },
-    Remote(crate::remote::Link),
+    Remote(Box<crate::remote::Link>),
 }
 
 impl Link {
@@ -352,7 +402,7 @@ fn spawn_local(
             );
             ("sh".to_owned(), vec!["-c".to_owned(), script], Vec::new())
         }
-        None => (spec.program.clone(), spec.args.clone(), spec.env.clone()),
+        None => (spec.program.clone(), spec.args.clone(), expand_home(&spec.env)),
     };
     let mut proc = Proc::new(&program);
     // Started from inside Claude Code (its Bash tool, `!`), a child Claude
@@ -774,6 +824,17 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Launch env with a leading `~/` in a value expanded, as the host scripts do.
+fn expand_home(env: &[(String, String)]) -> Vec<(String, String)> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    env.iter()
+        .map(|(k, v)| match v.strip_prefix("~/") {
+            Some(rest) if !home.is_empty() => (k.clone(), format!("{home}/{rest}")),
+            _ => (k.clone(), v.clone()),
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -195,12 +195,16 @@ export interface UsageRecord {
   buckets: { start_ms: number; spend: Spend }[];
   quota?: Quota;
   quota_at_ms?: number;
+  /** The account profile the session ran under. */
+  profile?: string;
 }
 
 export interface UsageRollup {
   total: Spend;
   accounts: {
     harness: HarnessId;
+    /** The account profile its sessions ran under; absent for the default login. */
+    profile?: string;
     account: string | null;
     plan: string | null;
     sessions: number;
@@ -261,7 +265,9 @@ export type Command =
   /** Log in with one of `auth_required`'s methods (ACP agents only). */
   | { type: "authenticate"; method_id: string }
   | { type: "refresh" }
-  | { type: "handoff"; harness: HarnessId; prompt?: string | null };
+  | { type: "handoff"; harness: HarnessId; prompt?: string | null }
+  /** Continue under another account profile (`null`: the default login); a detached session answers with a relaunch. */
+  | { type: "switch_account"; account?: string | null };
 
 export interface CommandEntry {
   name: string;
@@ -329,6 +335,8 @@ export interface SessionSpec {
   spend_cap?: { amount: number; unit: "usd" | "credits" };
   /** The working tree is snapshotted at the edges of each turn. */
   checkpoints?: boolean;
+  /** The account profile the session runs under. */
+  account?: string;
 }
 
 /** A detached session on a host. */

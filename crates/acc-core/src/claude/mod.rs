@@ -216,6 +216,13 @@ pub struct ClaudeDriver {
     /// CLI's own synthetic messages, they show as user messages.
     #[serde(default)]
     relayed: VecDeque<String>,
+    /// The signed-in account (`email`, else `organization`) and its plan
+    /// (`subscriptionType`), from the `initialize` reply's `account`, for
+    /// [`Quota::account`] and [`Quota::plan`].
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    plan: Option<String>,
 }
 
 impl Default for ClaudeDriver {
@@ -255,6 +262,8 @@ impl ClaudeDriver {
             title_requested: false,
             unanswered_annotations: false,
             relayed: VecDeque::new(),
+            account: None,
+            plan: None,
         };
         d.rebuild_options(None, None);
         d.set_commands(&[]);
@@ -875,8 +884,8 @@ impl ClaudeDriver {
             });
         }
         out.push(Event::Quota(Quota {
-            account: None,
-            plan: None,
+            account: self.account.clone(),
+            plan: self.plan.clone(),
             windows,
         }));
     }
@@ -1069,6 +1078,10 @@ impl ClaudeDriver {
         };
         match kind {
             Pending::Initialize => {
+                if let Some(account) = body.get("account") {
+                    self.account = owned(account, "email").or_else(|| owned(account, "organization"));
+                    self.plan = owned(account, "subscriptionType");
+                }
                 if let Some(styles) = body.get("available_output_styles").and_then(Value::as_array) {
                     self.output_styles = styles
                         .iter()
@@ -1741,6 +1754,7 @@ impl Driver for ClaudeDriver {
             } => self.answer(&request_id, &option_id)?,
             Command::Handoff { .. } => return Err(unsupported("handoff without a relaunch")),
             Command::Authenticate { .. } => return Err(unsupported("authenticate")),
+            Command::SwitchAccount { .. } => return Err(unsupported("an account switch without a relaunch")),
             Command::Refresh => {
                 let mut bytes = self.control(json!({"subtype": "get_context_usage"}), Pending::Other);
                 bytes.extend(self.control(json!({"subtype": "list_models"}), Pending::Other));

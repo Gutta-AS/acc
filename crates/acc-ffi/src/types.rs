@@ -702,6 +702,11 @@ pub enum Command {
         harness: Harness,
         prompt: Option<String>,
     },
+    /// Continue under another account profile; only a detached
+    /// `AccSession` can (it answers with a relaunch).
+    SwitchAccount {
+        account: Option<String>,
+    },
 }
 
 impl From<Command> for core_cmd::Command {
@@ -741,6 +746,7 @@ impl From<Command> for core_cmd::Command {
                 harness: harness.into(),
                 prompt,
             },
+            Command::SwitchAccount { account } => Self::SwitchAccount { account },
         }
     }
 }

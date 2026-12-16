@@ -963,6 +963,12 @@ impl Driver for PiDriver {
                     what: "handoff without a relaunch",
                 });
             }
+            Command::SwitchAccount { .. } => {
+                return Err(DriverError::Unsupported {
+                    harness: Harness::Pi,
+                    what: "an account switch without a relaunch",
+                });
+            }
         })
     }
 

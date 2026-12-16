@@ -15,7 +15,9 @@
 //!   systemError) plus `turn/started` and `turn/completed`.
 //! - Items: `item/started`, the `item/*/delta` notifications and
 //!   `item/completed`.
-//! - Permissions: `item/commandExecution/requestApproval`,
+//! - Permissions: `approvalsReviewer: "user"` on every thread, so approvals
+//!   reach ACC rather than Codex's automatic reviewer;
+//!   `item/commandExecution/requestApproval`,
 //!   `item/fileChange/requestApproval`, `item/permissions/requestApproval`,
 //!   `item/tool/requestUserInput` and `mcpServer/elicitation/request`.
 //! - Usage: `thread/tokenUsage/updated`; quota: `account/rateLimits/read` and
@@ -56,6 +58,13 @@ const OPT_OUT: [&str; 4] = [
     "rawResponse/completed",
     "fs/changed",
 ];
+
+/// `approvalsReviewer` for every thread ACC opens. ACC answers approvals
+/// itself (its clients and permission policy), so they must reach it as
+/// `requestApproval` requests; Codex 0.175 defaults eligible OpenAI sessions
+/// to `auto_review`, which approves calls without asking. The field is in the
+/// app-server schema from 0.128.0 (the oldest tested) through 0.176.0.
+const APPROVALS_REVIEWER: &str = "user";
 
 /// Launch and thread settings. Everything else changes at runtime.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -164,6 +173,12 @@ pub struct CodexDriver {
     commands: Vec<CommandEntry>,
     options: Vec<OptionDef>,
     transmit: Vec<u8>,
+    /// The account id from `account/rateLimits/read` and the plan from
+    /// `account/updated`, for quota updates that don't carry them.
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    plan: Option<String>,
 }
 
 impl Default for CodexDriver {
@@ -199,6 +214,8 @@ impl CodexDriver {
             queued_prompts: Vec::new(),
             commands: Vec::new(),
             options: Vec::new(),
+            account: None,
+            plan: None,
             transmit: Vec::new(),
         };
         d.rebuild_commands();
@@ -253,6 +270,7 @@ impl CodexDriver {
                 p.insert(key.into(), Value::String(v.clone()));
             }
         }
+        p.insert("approvalsReviewer".into(), json!(APPROVALS_REVIEWER));
         if let Some(config) = self.mcp_config() {
             p.insert("config".into(), config);
         }
@@ -358,9 +376,11 @@ impl CodexDriver {
                 out.push(Event::OptionsChanged);
             }
             Req::RateLimits => {
-                let account = owned(&result, "accountId");
+                if let Some(account) = owned(&result, "accountId") {
+                    self.account = Some(account);
+                }
                 if let Some(snapshot) = result.get("rateLimits") {
-                    out.push(Event::Quota(quota(snapshot, account)));
+                    out.push(Event::Quota(self.quota(snapshot)));
                 }
             }
             Req::Skills => {
@@ -581,8 +601,13 @@ impl CodexDriver {
             }
             "account/rateLimits/updated" => {
                 if let Some(snapshot) = p.get("rateLimits") {
-                    out.push(Event::Quota(quota(snapshot, None)));
+                    out.push(Event::Quota(self.quota(snapshot)));
                 }
+            }
+            // The login changed (`{authMode, planType}`): later quota
+            // updates carry the new plan.
+            "account/updated" => {
+                self.plan = owned(&p, "planType");
             }
             "error" if ours => {
                 let msg = p.get("error").and_then(turn_error);
@@ -690,7 +715,6 @@ impl CodexDriver {
             | "hook/started"
             | "hook/completed"
             | "mcpServer/startupStatus/updated"
-            | "account/updated"
             | "app/list/updated"
             | "thread/goal/updated"
             | "thread/goal/cleared"
@@ -1307,7 +1331,9 @@ impl CodexDriver {
                 "settings": {
                     "model": self.model.clone().unwrap_or_default(),
                     "reasoning_effort": self.effort,
-                    "developer_instructions": null,
+                    // Resend the instructions the thread started with, so a
+                    // mode switch doesn't drop them.
+                    "developer_instructions": self.config.developer_instructions,
                 },
             });
             self.mode = Some(mode.clone());
@@ -1425,6 +1451,7 @@ impl Driver for CodexDriver {
                 let thread = self.thread()?;
                 let mut p = Map::new();
                 p.insert("threadId".into(), json!(thread));
+                p.insert("approvalsReviewer".into(), json!(APPROVALS_REVIEWER));
                 if let Some(i) = &self.config.developer_instructions {
                     p.insert("developerInstructions".into(), json!(i));
                 }
@@ -1532,6 +1559,7 @@ impl Driver for CodexDriver {
             }
             Command::Handoff { .. } => Err(unsupported("handoff without a relaunch")),
             Command::Authenticate { .. } => Err(unsupported("authenticate")),
+            Command::SwitchAccount { .. } => Err(unsupported("an account switch without a relaunch")),
             Command::Refresh => {
                 let mut out = self.request("account/rateLimits/read", Value::Null, Req::RateLimits);
                 self.models.clear();
@@ -1721,6 +1749,18 @@ fn final_text(item: &Value) -> Option<String> {
         _ => None,
     };
     text.filter(|t| !t.is_empty())
+}
+
+impl CodexDriver {
+    /// A quota snapshot, with the account and plan the driver knows when
+    /// the snapshot leaves them out.
+    fn quota(&self, snapshot: &Value) -> Quota {
+        let mut q = quota(snapshot, self.account.clone());
+        if q.plan.is_none() {
+            q.plan.clone_from(&self.plan);
+        }
+        q
+    }
 }
 
 fn quota(snapshot: &Value, account: Option<String>) -> Quota {
