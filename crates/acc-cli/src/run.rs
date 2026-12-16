@@ -99,8 +99,8 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     let rejoined = rejoin
         .and_then(|l| l.spec_json)
         .and_then(|j| acc_core::session::SessionSpec::from_json(&j));
-    let cwd_str = match (&remote, rejoined) {
-        (Some(_), Some(s)) => s.cwd,
+    let cwd_str = match (&remote, &rejoined) {
+        (Some(_), Some(s)) => s.cwd.clone(),
         (Some(r), None) => r.resolve_cwd(&cwd)?,
         (None, _) => std::fs::canonicalize(&cwd)
             .map_err(|e| format!("{cwd}: {e}"))?
@@ -177,10 +177,21 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     let (tx, rx) = mpsc::channel();
     let mut link = match remote {
         Some(r) => {
-            let mut record = acc_core::session::SessionSpec::new("", harness, &cwd_str, spec.clone(), 0);
-            record.sandbox = sandbox;
-            record.account = account;
-            Link::Remote(r.start(record, attach.as_deref(), replay, tx.clone())?)
+            let start = match &attach {
+                Some(id) => crate::remote::Start::Attach {
+                    id: id.clone(),
+                    spec: rejoined,
+                    replay,
+                },
+                None => {
+                    let mut record =
+                        acc_core::session::SessionSpec::new("", harness, &cwd_str, spec.clone(), 0);
+                    record.sandbox = sandbox;
+                    record.account = account;
+                    crate::remote::Start::Launch(record)
+                }
+            };
+            Link::Remote(Box::new(r.start(start, tx.clone())?))
         }
         None => spawn_local(harness, &spec, &cwd_str, tx.clone())?,
     };
@@ -222,6 +233,9 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     // A prompt is in flight until its turn completes; stdin EOF waits for it.
     // While a rejoined session replays its history, input waits for it.
     let mut busy = attach.is_some();
+    // Replies the driver makes to a rejoined session's history aren't sent:
+    // the harness had them already, or moved on.
+    let mut replaying = attach.is_some();
     let mut eof = false;
     // Commands typed (or piped) before the harness has a session wait here
     // and are sent once `SessionStarted` arrives.
@@ -273,9 +287,18 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
                     if matches!(event, Event::TurnCompleted) {
                         busy = false;
                     }
+                    if let Link::Remote(r) = &mut link {
+                        r.record(&event);
+                    }
                     out.event(&event, driver.as_ref());
                 }
-                link.write(&driver.poll_transmit())?;
+                let transmit = driver.poll_transmit();
+                if !replaying {
+                    link.write(&transmit)?;
+                    if let Link::Remote(r) = &mut link {
+                        r.save_spec();
+                    }
+                }
                 if started {
                     for cmd in std::mem::take(&mut queued) {
                         send(driver.as_mut(), cmd, &mut link, &mut queued)?;
@@ -297,7 +320,13 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
                 }
             }
             Input::UserClosed => eof = true,
-            Input::CaughtUp => busy = false,
+            Input::CaughtUp => {
+                busy = false;
+                replaying = false;
+                if let Link::Remote(r) = &mut link {
+                    r.save_spec();
+                }
+            }
         }
         if eof && !busy {
             link.close();
@@ -324,7 +353,7 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
 /// Where the harness runs.
 enum Link {
     Local { child: Child, stdin: Option<ChildStdin> },
-    Remote(crate::remote::Link),
+    Remote(Box<crate::remote::Link>),
 }
 
 impl Link {

@@ -101,21 +101,18 @@ impl Remote {
         Ok(out.stdout_str().trim_end().to_owned())
     }
 
-    /// Launches `record` (its id and start time are filled in here), or
-    /// rejoins session `attach`, replaying its log, and
-    /// starts a thread that forwards the harness's output to `tx`. When
-    /// rejoining, `Input::CaughtUp` follows once the replay reaches the
-    /// `replay` bytes the log held when the client attached.
-    pub fn start(
-        self,
-        mut record: acc_ssh::SessionSpec,
-        attach: Option<&str>,
-        replay: u64,
-        tx: Sender<Input>,
-    ) -> Result<Link, String> {
-        let pipe = match attach {
-            Some(id) => Detached::attach(self.host.clone(), id, 0).map_err(|e| e.to_string())?,
-            None => {
+    /// Launches or rejoins a session (see [`Start`]) and starts a thread
+    /// that forwards the harness's output to `tx`. When rejoining,
+    /// `Input::CaughtUp` follows once the replay reaches the bytes the log
+    /// held when the client attached.
+    pub fn start(self, start: Start, tx: Sender<Input>) -> Result<Link, String> {
+        let (pipe, spec, replay) = match start {
+            Start::Attach { id, spec, replay } => (
+                Detached::attach(self.host.clone(), &id, 0).map_err(|e| e.to_string())?,
+                spec,
+                Some(replay),
+            ),
+            Start::Launch(mut record) => {
                 let id = new_id();
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -139,7 +136,7 @@ impl Remote {
                     Some(a) => eprintln!("acc: sandboxed with {}", format!("{a:?}").to_lowercase()),
                     None => {}
                 }
-                pipe
+                (pipe, Some(record), None)
             }
         };
         let pipe = Arc::new(pipe);
@@ -147,11 +144,11 @@ impl Remote {
         let handle = self.rt.handle().clone();
         let stop = Arc::new(tokio::sync::Notify::new());
         let stopped = stop.clone();
-        let mut replaying = attach.is_some();
+        let mut replaying = replay;
         let thread = std::thread::spawn(move || {
             loop {
-                if replaying && reader.offset() >= replay {
-                    replaying = false;
+                if replaying.is_some_and(|end| reader.offset() >= end) {
+                    replaying = None;
                     let _ = tx.send(Input::CaughtUp);
                 }
                 let read = handle.block_on(async {
@@ -163,6 +160,12 @@ impl Remote {
                 let Some(read) = read else { return };
                 match read {
                     Ok(Read::Data(bytes)) => {
+                        // Output that reaches past the history is live: what
+                        // it asks for may still be waiting for an answer.
+                        if replaying.is_some_and(|end| reader.offset() > end) {
+                            replaying = None;
+                            let _ = tx.send(Input::CaughtUp);
+                        }
                         if tx.send(Input::Agent(bytes)).is_err() {
                             return;
                         }
@@ -185,8 +188,23 @@ impl Remote {
             pipe,
             open: true,
             reader: Some((stop, thread)),
+            spec,
+            dirty: false,
         })
     }
+}
+
+/// What [`Remote::start`] does.
+pub enum Start {
+    /// Launches `record`; its id and start time are filled in here.
+    Launch(acc_ssh::SessionSpec),
+    /// Rejoins session `id`, replaying its log from the start. `replay` is
+    /// the log's size when the client attached; `spec` its `spec.json`.
+    Attach {
+        id: String,
+        spec: Option<acc_ssh::SessionSpec>,
+        replay: u64,
+    },
 }
 
 /// Writes to a detached session.
@@ -195,6 +213,10 @@ pub struct Link {
     pipe: Arc<Detached>,
     open: bool,
     reader: Option<(Arc<tokio::sync::Notify>, std::thread::JoinHandle<()>)>,
+    /// The session's `spec.json`, if it has one.
+    spec: Option<acc_ssh::SessionSpec>,
+    /// `spec` changed since it was last written.
+    dirty: bool,
 }
 
 impl Drop for Link {
@@ -219,6 +241,30 @@ impl Link {
 
     pub fn id(&self) -> &str {
         self.pipe.id()
+    }
+
+    /// Notes what `event` tells about the session (its session id, model,
+    /// title) for [`Link::save_spec`].
+    pub fn record(&mut self, event: &acc_core::Event) {
+        if let Some(spec) = self.spec.as_mut() {
+            self.dirty |= spec.record(event);
+        }
+    }
+
+    /// Writes `spec.json` on the host if it changed, so the session can be
+    /// revived (`acc_ssh::Session::revive`) once it stops. A failed write
+    /// is retried on the next call.
+    pub fn save_spec(&mut self) {
+        let (Some(rt), Some(spec)) = (self.rt.as_ref(), self.spec.as_ref()) else {
+            return;
+        };
+        if !self.dirty {
+            return;
+        }
+        match rt.block_on(self.pipe.write_spec(spec)) {
+            Ok(()) => self.dirty = false,
+            Err(e) => eprintln!("acc: saving spec.json: {e}"),
+        }
     }
 
     pub fn is_open(&self) -> bool {
