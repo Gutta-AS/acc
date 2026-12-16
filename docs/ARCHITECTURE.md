@@ -29,8 +29,9 @@
                 │
    bindings: acc-ffi (Swift, Kotlin) · acc-wasm (JS) · acc-node (Node) · acc-cli
 
-acc-loadout sits beside acc-core: skills and MCP config, still sans-IO.
-acc-ffi and acc-wasm include it unless built with `--no-default-features`.
+acc-loadout and acc-accounts sit beside acc-core: skills and MCP config,
+and sign-in and account profiles, still sans-IO. acc-ffi and acc-wasm
+include them unless built with `--no-default-features`.
 ```
 
 **Sans-IO.** Drivers are pure state machines: harness bytes in, `Event`s out; `Command`s in, bytes
@@ -54,7 +55,7 @@ the split ever needs to be stronger than a feature.
 |---|---|
 | Claude Code | `-p --input-format stream-json --output-format stream-json` |
 | Codex | `app-server` JSON-RPC |
-| Cursor Agent | ACP (`agent acp`) |
+| Cursor Agent | ACP (`agent acp`; Grok Build 2.x too) |
 | Copilot CLI | ACP (`--acp`) |
 | pi | `--mode rpc` |
 | opencode | ACP (`opencode acp`) |
@@ -64,7 +65,16 @@ ACC drives whatever version is installed. `Harness::tested_versions` is the rang
 run against (live, or the recordings under `tests/fixtures`), and `parse_probe` grades each
 installed harness as `Compat::{Tested, Newer, Older, Unknown}` so clients can warn: newer is
 probably fine, older can lack a flag ACC passes. Unknown events are kept as `Event::Unrecognized`,
-never fatal. `Event::TurnCompleted` is the last event of a turn on every harness, after the state
+never fatal. Grok Build 2.x replaced Cursor's `agent` CLI and stays the Cursor harness: it takes
+the same `agent [--model m] [--yolo|--auto-review] [--sandbox disabled] acp` (its documented
+`grok agent stdio` is the same server), and the launch sets `GROK_DISABLE_AUTOUPDATER=1` (its
+`--no-auto-update` flag would stop a legacy Cursor CLI from starting). `Harness::programs` are the
+names `probe_script` looks for, first found wins (`agent`, `cursor-agent`, `grok`: a host can have
+only `grok`, so a client launches the probed path through `Launcher::program`), and
+`Harness::tested_versions_for` grades a `grok 2.x` version line against the Grok range rather than
+Cursor's dated one. Signed out, Grok offers the `grok.com` login (`xai.api_key` with
+`CURSOR_API_KEY` set; `cached_token` per its docs), and `session/new` blocks as `BlockKind::Auth`.
+`Event::TurnCompleted` is the last event of a turn on every harness, after the state
 the turn ended in.
 
 **Session names.** `Event::TitleChanged` carries the harness's name for the session, and
@@ -134,7 +144,8 @@ question tool) are `BlockKind::Question` requests whose `native` carries the for
 `questions`; `$/cancel_request` withdraws a waiting permission or question. A cost in a unit other
 than dollars (Copilot's AI Credits) is `Usage::other_cost`, never summed with `cost_usd`. Request ids carry a per-client tag, and `Start::Attach` lets a second
 client (or a reconnect) adopt a running agent from its log, reading other clients' responses by shape.
-Recorded Copilot 1.0.95, opencode 1.18.35, Cursor 2026.10.01 and Antigravity 1.5.25 sessions under
+Recorded Copilot 1.0.95 and 1.0.127, opencode 1.18.35, Cursor 2026.10.01 and Antigravity 1.5.25 and
+1.5.31 sessions (and a signed-out Grok Build 2.0.21 handshake) under
 `crates/acc-core/tests/fixtures/acp` are replayed in CI. `acc run <harness> [cwd]` drives any harness
 through its driver for spikes, locally or detached on a host with `--ssh` (`acc acp` is the same for
 ACP harnesses). A prompt sent before the driver has a session (`AcpDriver` before
@@ -145,7 +156,18 @@ ACP's commands have no such readiness gate.
 `Command::Interrupt` sends `session/cancel`. What else it stops depends on the agent (see **Interrupt**
 above): Copilot keeps background work running and Antigravity stops it. Tool calls the cancelled turn left open
 are closed with it, and their later `tool_call_update`s update the item (and complete it again when final)
-without moving the `RunState` back to `Working`.
+without moving the `RunState` back to `Working`. Antigravity 1.5.25 closes the cancelled call (`failed`)
+before it replies `cancelled`, then reports it once more with its output: a final report on a finished
+tool call after its turn ended completes the item again, and leaves the state alone too.
+
+**Steering.** A prompt sent while a turn runs joins that turn instead of opening another: it shows
+as a user message, and the turn ends once, with one `Done`. Agents that advertise
+`_meta.steering.supported` (opencode 2.2.7+, Copilot 1.0.125+) get it as `_session/steering`; one
+answered `promptRequired` (the turn ended first) is sent as the next prompt. Antigravity advertises
+nothing, but 1.5.31+ (by `agentInfo.version`) takes a second `session/prompt` into the running turn:
+it answers the first one at once with a bare `end_turn`, and the second one's reply ends the turn.
+The driver ignores the earlier reply, apart from any usage it carries. Other agents get a second
+`session/prompt` and a turn of its own.
 
 **Woken turns.** opencode 2.3.1+ and Antigravity 1.5.10+ run a turn on their own when a background
 shell, task or subagent finishes after `session/prompt` has replied (opencode also moves a shell to
@@ -333,6 +355,15 @@ only reuses the PID doesn't hold that pipe. Nothing brings it back on its own: t
 relaunches the same id from `spec.json` and resumes the harness's own session (`native_id`) with the
 stored model, permission, system prompt, launcher, worktree, sandbox, title and labels. It fails with
 `NotResumable` when the harness never reported its id, and with `EXIT_RUNNING` while it still runs.
+A harness that no longer has the session answers the resume itself: an ACP agent's `session/load` or
+`session/resume` fails with `-32002` (Antigravity from 1.5.15), the state turns `Error`, and
+`Session::failure` (`failure` in ffi and wasm) says `SessionNotFound`. `Session::fresh_start(next)` then gives a
+`LaunchRequest` for a new session of the same harness and settings, primed with the conversation like
+a handoff. Ask the session that followed the earlier run, or was restored from its snapshot, because the
+revived one starts reading after that run. A session lost while it runs is reported the same way:
+`-32002` on `session/prompt`, `session/set_model`, `session/set_mode` or `session/set_config_option`
+(Antigravity from 1.5.23; it used to say `-32602`) ends any turn, turns the state `Error` and sets
+`SessionNotFound`, rather than showing a failed prompt or a rejected option.
 The new run appends to the same log. The launch output's `L <bytes>` line tells the launching client
 where its own run starts: `on_launched` moves `offset` there, so the new driver never matches the old
 process's replies. Clients that followed the earlier run saw it exit, and they attach again.
@@ -342,8 +373,9 @@ laptop, a shut browser tab). `Session::watch_exec(hook)` starts `watch::watch_sc
 detached like the harness and with nothing installed: `tail -f` on the log through an `awk` program
 that knows each protocol's markers. Claude's `can_use_tool` control requests and `result`, Codex's
 approval and user-input requests, the main thread's `turn/completed` (a subagent's turn, whose
-`rootTurnId` differs, isn't the session's) and final `error`, ACP's `session/request_permission`
-and `stopReason`, and pi's dialogs and the assistant's `message_end` with `stop` or `error`. Each
+`rootTurnId` differs, isn't the session's) and final `error`, ACP's `session/request_permission`,
+form `elicitation/create` (a URL one is declined at once) and `stopReason` (`error` or another
+end), and pi's dialogs and the assistant's `message_end` with `stop` or `error`. Each
 becomes one line of `events.ndjson` (`watch::HostEvent`: host time, `blocked` with
 permission/question, `done`, `error`, `exited` with the code, a short detail such as the tool or
 command, and the log offset at that moment). A reconnecting client reads them with `events_exec` or
@@ -442,14 +474,20 @@ then `merge_settings` (pure, reports rules a harness can't say) and `settings_wr
 gets `permissions.allow`/`deny` in `.claude/settings.local.json` (`Bash(npm test:*)`,
 `Edit(src/**)`), Codex `prefix_rule(...)` lines in `~/.codex/rules/default.rules` (commands only),
 Cursor `Shell(...)`/`Read(...)`/`Write(...)` in `.cursor/cli.json`, and opencode `permission.bash`
-patterns and `edit`/`webfetch` in `opencode.json` (left alone when it has comments). Copilot and pi
-have no rules file.
+patterns and `edit`/`webfetch` in `opencode.json` (left alone when it has comments), and Antigravity
+`command(...)`/`read_file(...)`/`write_file(...)`/`read_url(*)` in `permissions.allow`/`deny` of
+`~/.gemini/antigravity-cli/settings.json` (user-wide, so relative paths are made absolute against the
+session's directory; agy weighs Deny > Ask > Allow, so an allowed rule leaves `permissions.ask`).
+Copilot and pi have no rules file.
 
 **System prompt.** `LaunchRequest::system_prompt` adds instructions to the harness's own system prompt (append
 only; replacing it is not offered). Claude and pi get `--append-system-prompt`, Codex the thread's
 `developerInstructions` (start, resume and fork), and ACP agents `systemPrompt` in `append` mode on
-`session/new`, `load` and `resume` when they advertise `sessionCapabilities.systemPrompt`. An ACP agent that
-doesn't makes the session fail to open (state `error`) rather than run without the instructions. The text is kept
+`session/new`, `load`, `resume` and `fork` when they advertise `sessionCapabilities.systemPrompt` (Antigravity
+advertises `agentCapabilities._meta.antigravity.systemPrompt.append` instead). An ACP agent that advertises neither
+(Cursor, Copilot, opencode) gets the text ahead of each new session's first prompt, wrapped in
+`<system-prompt>…</system-prompt>`, with an `Event::Notice` saying so; the echoed and replayed user message shows
+only what the user wrote. A loaded, resumed or forked session already has it in its history. The text is kept
 in `spec.json` and carried over by revive, fork, restart and handoff.
 
 **Session MCP servers.** `LaunchRequest::mcp_servers` adds MCP servers for one session, next to the
@@ -460,10 +498,18 @@ script reads that file's content from its stdin (`detached::SessionDir::launch_e
 `spec.json`) and writes it readable by the user only, in a session directory that is too, so no header or env
 value is ever on a command line (the harness's `~` in a session-file argument is expanded by the launch, see
 `shell::quote_arg`). Embedders must write the launch exec's `stdin`. HTTP servers also go to Codex (`url`,
-`http_headers`); ACP agents and pi can't be relied on to take them, so a launch with one fails with
-`Unsupported` instead of dropping it. Stdio servers go everywhere:
+`http_headers`), and to ACP agents that advertise `mcpCapabilities.http` in `initialize` (Antigravity 1.5.26
+and later): the ACP driver checks it there, and fails the session (or refuses `/new` and fork with
+`Unsupported`) when the agent doesn't, instead of dropping the server. pi's extension takes stdio servers only,
+so a pi launch with an HTTP one fails with `Unsupported`. Stdio servers go everywhere:
 Codex as `config` overrides (one `mcp_servers.<name>` key each, so the user's servers stay) on `thread/start`,
 `resume` and `fork`, and ACP agents the list as `mcpServers` on `session/new`, `load`, `resume` and `fork`.
+Antigravity (1.5.26 and later) loads these servers' tools lazily: the model calls them through one
+`call_mcp_tool` tool (input `ServerName`, `ToolName`, `Arguments`), which ACC shows as a `Tool` item of kind
+`mcp` named `mcp__<server>__<tool>` with the tool's own arguments as its input, in items and permission
+requests alike. ACC doesn't ask for eager loading (`_meta.antigravity.eagerMcpServers`): an eager call is
+named `mcp_<server>_<tool>`, which can't be split back when a name has an underscore, and carries an extra
+`toolSummary` argument.
 pi (0.99 and later) reads no per-launch MCP config, so it loads an extension that registers them for the session:
 the launch script writes it to `~/.acc/pi/session-mcp.ts` (one file for every session), pi gets `-e` with that path
 and the servers as JSON in `ACC_MCP_SERVERS`, and they are `direct`, so the model sees their tools without
@@ -528,7 +574,11 @@ reads the whole filesystem except credentials (`~/.ssh` but its `config` and `kn
 `~/.git-credentials`, `~/.password-store`), and writes the working directory, the repository's
 git directory (`git rev-parse --git-common-dir`, so commits from worktrees work), temporary
 directories, package caches and the harness's own state (`sandbox::state_paths`: `~/.claude` and
-`~/.claude.json`, `~/.codex`, `~/.cursor`, `~/.copilot`, `~/.pi`, opencode's XDG directories).
+`~/.claude.json`, `~/.codex`, `~/.cursor` and `~/.grok`, `~/.copilot`, `~/.pi`, opencode's XDG directories).
+A session under an account profile (`LaunchRequest::account`) can also write that profile's
+directory, `~/.acc/a/<harness>/<name>`, where its login lives. The harness's own credentials stay
+readable, as they must for it to sign in; only credentials of other tools are hidden. Credential
+environment variables (`ANTHROPIC_API_KEY`, `GH_TOKEN`, ...) pass through unchanged.
 `ssh-agent` and `gh` keep working, so agents can still push and open PRs, and the network stays
 on. `Preset::ReadOnly` drops the workspace. Seatbelt can't nest, so under it Codex gets
 `-c sandbox_mode="danger-full-access"`, Claude `--settings '{"sandbox":{"enabled":false}}'`, Copilot
@@ -583,7 +633,8 @@ the Mac and on any SSH host alike. Skills live once in a store, `~/.agents/skill
 (or `<project>/.agents/skills`, the layout the `skills` CLI uses), and a harness has one when its
 skills directory holds a relative symlink to the store entry (`~/.claude/skills`, `~/.codex/skills`,
 `~/.cursor/skills`, `~/.copilot/skills`, `~/.config/opencode/skills`) or when it reads the store
-itself (pi, and every harness but Claude in a project). `skills::list_script` prints the store (each
+itself (pi and Antigravity, which also have `~/.pi/agent/skills` and `~/.gemini/skills`, and every
+harness but Claude in a project). `skills::list_script` prints the store (each
 skill's front matter and files, the lock file) and every harness's directory, and `parse_listing`
 turns that into skills with a `LinkState` per harness (linked, native, missing, or foreign when a
 real directory or another symlink is in the way) and the skills living only inside a harness's
@@ -598,8 +649,58 @@ order and the unrelated state those files carry survive. `mcp::write_script` wri
 after a copy to `~/.acc/backups/`. Claude (`~/.claude.json`, `.mcp.json`, `type: stdio/http/sse`),
 Codex (`[mcp_servers.<name>]`), Cursor (`mcp.json`, `url`, `disabled`), Copilot
 (`mcp-config.json`, `type: local`, `tools`), opencode (`opencode.json(c)`, `mcp`, `command` as an
-array, `enabled`) and pi (`~/.pi/agent/mcp.json`, `.pi/mcp.json`, `enabled`, no SSE); Claude's and
+array, `enabled`), pi (`~/.pi/agent/mcp.json`, `.pi/mcp.json`, `enabled`, no SSE) and Antigravity
+(`~/.gemini/config/mcp_config.json` only, `serverUrl`, `disabled`, no SSE); Claude's and
 Copilot's files can't keep a disabled server, so `set_enabled` is `Unsupported` there.
+
+**Accounts.** `acc-accounts` owns sign-in, beside the core and in the same script-plus-pure-function
+shape as `acc-loadout`; `acc-ffi` and `acc-wasm` re-export it with the `accounts` feature, on by
+default. acc never switches accounts by itself: it reports, and relaunches when the client asks.
+
+*Status.* `status::status_script` checks every harness in one offline run, each block guarded by
+`command -v` and `timeout 8`, and `status::parse` turns its tab-separated lines into a
+`LoginStatus` per harness (state, method, identity, organization, plan, provider, expiry, which
+credential variables are set, and whether the answer came from a command or from files). Claude
+answers with `claude auth status --json` (older versions: its credential file and the account in
+`.claude.json`), Codex with `codex login status` plus the claims of the `id_token` in `auth.json`,
+pi with `pi auth check --no-refresh --offline` for its default provider, and Antigravity with
+`agy login --status`. Cursor (whose `agent status` asks the network and always exits 0), Copilot
+(no status command; the token is in the keyring, so it is `Unknown` unless `config.json` names a
+user) and opencode (`opencode auth list` can hang; its `opencode.db` is read with `sqlite3
+-readonly`, else the legacy `auth.json`) are read from their files. **No secret leaves the host:**
+scripts print named fields only (`sed`/`awk`, no `jq`), match Codex's status text on the host so a
+redacted key prefix stays there, and print only the payload segment of Codex's `id_token`. The
+shell tests plant canary tokens in fake credential files and assert none reaches stdout.
+
+*Signing in.* `signin::methods` says what each harness offers: a terminal flow
+(`signin::terminal_command`, to run in a PTY on the host, with a device-code or paste-the-URL
+variant for hosts without a browser), a key on stdin (`signin::api_key_script`: Codex
+`login --with-api-key`, Copilot `login --with-token`; the other CLIs store no key that way, so they
+are `Unsupported`), or ACP `authenticate` inside a session. The key travels only as the script's
+stdin, never in a command line, launch env or `spec.json`. `signin::signout_script` runs the
+harness's own logout (Copilot, pi and opencode have none that runs unattended). Clients re-run the
+status script to confirm.
+
+*Profiles.* A profile is a config directory per harness and name, `~/.acc/a/<harness>/<name>/`
+(`harness::profile_dir`), selected with the harness's own variable (`Harness::config_dir_env`:
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CURSOR_CONFIG_DIR`, `COPILOT_HOME`, `PI_CODING_AGENT_DIR`;
+opencode and Antigravity have none known, so they are `Unsupported`). `profile::create_script`
+symlinks every entry of the default home into it except the login files (Claude `.credentials.json`
+and `.claude.json`, Codex and pi `auth.json`, Cursor `auth.json` and `cli-config.json`, Copilot
+`config.json`), so instructions, settings, skills and native sessions stay shared, which also keeps
+`~/.claude` instructions loading under `CLAUDE_CONFIG_DIR` since Claude 2.1.347.
+`LaunchRequest::account` puts the variable in the launch env (a `~/` value is expanded on the
+host), keeps the name in `spec.json`, and revivals and relaunches carry it. `Command::SwitchAccount`
+answers with `Outbound::Relaunch` under the other profile, replacing the session: Claude, Codex and
+pi resume their own session (they find it through the shared links; Claude gets
+`--allow-account-switch` on that relaunch only), while the ACP agents start a new session primed
+with `handoff::primer`, since they keep sessions per config directory. `UsageRecord::profile` lets
+`usage::roll_up` tell apart sessions whose harness names no account, and `headroom::headroom`
+ranks a harness's profiles by the fullest quota window, for a client to offer.
+
+Not yet verified: macOS (whether Claude, Copilot and Cursor get a Keychain entry per profile),
+whether the ACP agents can load a session made under another profile, and opencode's data-directory
+variable.
 
 `detached::fan_in_script` follows any number of logs and transcripts on one SSH channel, tagged per
 file, with byte offsets so a restarted follower resumes without loss; closing the channel takes all
@@ -635,7 +736,7 @@ report, once the agent has been silent for `acp::WOKEN_TURN_QUIET_MS`, like a wo
 |---|---|---|
 | Claude | `Agent`/`Task` tool call; `system/task_started`, `task_progress`, `task_updated`, `task_notification` merge onto it; a background launch's tool result only acknowledges (`isAsync`), the notification finishes it | `~/.claude/projects/<proj>/<session>/subagents/agent-<id>.jsonl`, named by `agent-<id>.meta.json`'s `toolUseId`; `Driver::launch` adds `--forward-subagent-text` so a driven session streams it live too |
 | Codex | 0.162: a `subAgentActivity` item (`kind: started`) names the child thread (`agentThreadId`) and the agent (`agentPath`); its immediate completion only updates it, and a later `subAgentActivity` with another `kind` finishes it with the child's last message as the report. Older: `collabAgentToolCall` (`spawnAgent`, ...) and `thread/started` with `source.subAgent.thread_spawn.parent_thread_id`. `wait` and the other collab tools stay `collabAgentToolCall` | the child's own thread: its `item/*` notifications carry its `threadId`, mapped back to the spawning item |
-| Cursor, Copilot, opencode, Antigravity (ACP) | a `task`/`subagent`-shaped tool call (name, or `rawInput.subagent_type`/`agent` with a prompt); the report is opencode's `task_id: …`/`<task_result>` (1.x) or `<subagent sessionID="…">` (2.0) wrapper, unwrapped by the item feed. With stable subagent sessions (schema 1.34, which ACC advertises as `clientCapabilities.subagents`), a `subagent_update` announces the child: it claims the oldest unclaimed subagent tool call of its parent session, or gets an item of its own (`subagent:<child>`) that completes when the child goes `idle` and starts again when it runs. Its title, description and `state` merge onto the item under `subagent`; a `session_message` from parent to child is the `prompt`, one back the `report` | stable: the child's updates and requests carry its own session id; its tool call and message items are keyed `<child>/<id>`, since those ids are only unique per session. opencode forwards the child session's updates under the parent's session id, tagged `_meta["opencode/child-session"]` (the fallback); other agents report only the final text |
+| Cursor, Copilot, opencode, Antigravity (ACP) | a `task`/`subagent`-shaped tool call (name, or `rawInput.subagent_type`/`agent` with a prompt; Antigravity's `invoke_subagent` and `run_workflow`); the report is opencode's `task_id: …`/`<task_result>` (1.x) or `<subagent sessionID="…">` (2.0) wrapper, unwrapped by the item feed. With stable subagent sessions (schema 1.34, which ACC advertises as `clientCapabilities.subagents`), a `subagent_update` announces the child: it claims the oldest unclaimed subagent tool call of its parent session, or gets an item of its own (`subagent:<child>`) that completes when the child goes `idle` and starts again when it runs. Its title, description and `state` merge onto the item under `subagent`; a `session_message` from parent to child is the `prompt`, one back the `report` | stable: the child's updates and requests carry its own session id; its tool call and message items are keyed `<child>/<id>`, since those ids are only unique per session. opencode forwards the child session's updates under the parent's session id, tagged `_meta["opencode/child-session"]` (the fallback). Antigravity 1.5.25 sends no `subagent_update`: `invoke_subagent` returns as soon as the child starts, and the child's tool calls and permission requests come under the parent's session with ids `<child conversation id>:<call id>`; the first claims the oldest subagent call of the turn without a child, running or returned. Other agents report only the final text |
 | pi | the pi-subagents extension's `subagent` tool; an `async: true` launch's result only acknowledges (`details.asyncId`), its `subagent-notify` custom message finishes it | none (no child transcript) |
 
 ## State
@@ -646,6 +747,15 @@ report will start another turn on its own). Observations are ranked by source (`
 `Osc7501` > `Transcript` > `ScreenMatch` > `Heuristic`); a lower source only overrides a higher one
 once it is stale. ACC's drivers report `Native`; the other sources are for states an embedder sees
 outside the harness's output and merges with `observe`.
+
+**Auth.** When an ACP agent answers `session/new`, `session/load` or `session/resume` with
+"authentication required" (-32000), the session goes to `blocked{auth}` and an
+`Event::AuthRequired { message, methods }` follows with the agent's `authMethods` from
+`initialize`: id, name, description, and the `_meta["terminal-auth"]` hint (command, args, env,
+label) when the agent gives one (Copilot names `copilot login`). A client runs that command in a
+terminal on the host if there is one, then sends `Command::Authenticate { method_id }`; once the
+agent accepts, the session opens. A failed `authenticate` leaves the session blocked with another
+`AuthRequired`. The other drivers return `Unsupported`.
 
 **Labels.** `LaunchRequest::labels` are the embedder's notes on a session (where it came from,
 say). ACC stores them in `spec.json`, carries them over to relaunches, and never reads them.

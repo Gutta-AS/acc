@@ -1,0 +1,20 @@
+{"id":"acc-0","jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"elicitation":{"form":{}},"fs":{"readTextFile":false,"writeTextFile":false},"session":{"compaction":{},"configOptions":{"boolean":{}}},"subagents":{},"terminal":false},"clientInfo":{"name":"acc","title":"Agent Control Core","version":"0.8.0"},"protocolVersion":1}}
+{"id":"acc-1","jsonrpc":"2.0","method":"session/new","params":{"cwd":"/home/v/proj","mcpServers":[]}}
+{"id":"acc-2","jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"Run echo acc-live-test","type":"text"}],"sessionId":"248af899-d429-4bb3-b1f3-c224d9a8ed81"}}
+{"id":"1","jsonrpc":"2.0","result":{"outcome":{"optionId":"allow","outcome":"selected"}}}
+{"id":"acc-3","jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"In notes.txt, replace the line alpha with ALPHA and the line omega with OMEGA. Make both changes in one single edit_file call with two separate edits. Do not run shell commands.","type":"text"}],"sessionId":"248af899-d429-4bb3-b1f3-c224d9a8ed81"}}
+{"id":"2","jsonrpc":"2.0","result":{"outcome":{"optionId":"allow","outcome":"selected"}}}
+{"id":"3","jsonrpc":"2.0","result":{"outcome":{"optionId":"allow","outcome":"selected"}}}
+{"id":"acc-4","jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"Use your ask-user question tool to ask me which colour I prefer, with the options red and blue. Then reply with my answer and do nothing else.","type":"text"}],"sessionId":"248af899-d429-4bb3-b1f3-c224d9a8ed81"}}
+{"id":"4","jsonrpc":"2.0","result":{"action":"accept","content":{"q1":"2"}}}
+{"id":"acc-5","jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"Start a subagent (use your subagent tool, not a shell) and tell it to run the shell command `echo from-subagent`. Wait for it and report what it printed.","type":"text"}],"sessionId":"248af899-d429-4bb3-b1f3-c224d9a8ed81"}}
+{"id":"5","jsonrpc":"2.0","result":{"outcome":{"optionId":"allow","outcome":"selected"}}}
+{"id":"acc-6","jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"Use your run_workflow tool (not invoke_subagent, not a shell) to run a tiny workflow with one agent that replies with the word done. Report its result. If you have no run_workflow tool, say so.","type":"text"}],"sessionId":"248af899-d429-4bb3-b1f3-c224d9a8ed81"}}
+{"id":"6","jsonrpc":"2.0","result":{"outcome":{"optionId":"allow","outcome":"selected"}}}
+{"id":"7","jsonrpc":"2.0","result":{"outcome":{"optionId":"allow","outcome":"selected"}}}
+{"id":"acc-7","jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"Run the shell command `sleep 120` and then tell me it finished.","type":"text"}],"sessionId":"248af899-d429-4bb3-b1f3-c224d9a8ed81"}}
+{"id":"8","jsonrpc":"2.0","result":{"outcome":{"optionId":"allow","outcome":"selected"}}}
+{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"248af899-d429-4bb3-b1f3-c224d9a8ed81"}}
+{"id":"acc-8","jsonrpc":"2.0","method":"session/fork","params":{"cwd":"/home/v/proj","mcpServers":[],"sessionId":"248af899-d429-4bb3-b1f3-c224d9a8ed81"}}
+{"id":"acc-9","jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"Reply with just the word pong","type":"text"}],"sessionId":"57e9abb5-f36c-4c92-9c6c-716b5e927c91"}}
+{"id":"acc-10","jsonrpc":"2.0","method":"session/list","params":{"cwd":"/home/v/proj"}}

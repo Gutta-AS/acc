@@ -16,16 +16,13 @@ use std::process::{Child, ChildStdin, Command as Proc, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use acc_core::acp::{AcpConfig, AcpDriver, Start};
-use acc_core::claude::{ClaudeConfig, ClaudeDriver};
-use acc_core::codex::{CodexConfig, CodexDriver};
 use acc_core::command::{Command, OptionId};
 use acc_core::driver::{Driver, DriverError};
 use acc_core::event::{ApprovedBy, ItemKind, PlanStatus};
 use acc_core::harness::LaunchSpec;
 use acc_core::item::ItemDetail;
-use acc_core::pi::PiDriver;
 use acc_core::sandbox::{Preset, Sandbox};
+use acc_core::session::{LaunchRequest, SessionSpec, driver_for};
 use acc_core::state::RunState;
 use acc_core::{Event, Harness};
 
@@ -33,6 +30,7 @@ pub const HELP: &str = "\
 type a prompt, or one of:
   :interrupt  :compact  :new  :fork  :refresh
   :answer [request-id] <option-id>   answer a permission request (default: the latest)
+  :login <method-id>                 log in with one of the agent's auth methods
   :set <model|effort|mode|permission> <value>
   :invoke <name> [args]              run a slash command from :commands
   :commands  :options                print the palette / options as JSON
@@ -54,8 +52,10 @@ pub enum Input {
 
 pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     let mut cwd = ".".to_owned();
-    let mut resume = None;
-    let mut model = None;
+    let mut req = LaunchRequest {
+        harness: Some(harness),
+        ..LaunchRequest::default()
+    };
     let mut program = None;
     let mut json = false;
     let mut ssh = crate::remote::Options::default();
@@ -68,18 +68,25 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
         }
         let mut value = || it.next().map(str::to_owned).ok_or(format!("{arg} needs a value"));
         match arg {
-            "--resume" => resume = Some(value()?),
-            "--model" => model = Some(value()?),
+            "--resume" => req.resume = Some(value()?),
+            "--model" => req.model = Some(value()?),
+            "--permission" => req.permission = Some(value()?),
+            "--agent" => req.agent = Some(value()?),
+            "--system-prompt" => req.system_prompt = Some(value()?),
+            "--worktree" => req.worktree = Some(value()?),
+            "--deny-instead-of-prompting" => req.deny_instead_of_prompting = true,
             "--program" => program = Some(value()?),
             "--json" => json = true,
             "--ssh" => ssh.dest = value()?,
             "--identity" => ssh.identity = Some(value()?),
             "--insecure" => ssh.insecure = true,
             "--attach" => attach = Some(value()?),
+            "--account" => req.account = Some(value()?),
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag:?}")),
             dir => dir.clone_into(&mut cwd),
         }
     }
+    req.sandbox = sandbox.get();
     let remote = if ssh.dest.is_empty() {
         if attach.is_some() {
             return Err("--attach needs --ssh".into());
@@ -88,80 +95,69 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     } else {
         Some(crate::remote::Remote::connect(&ssh)?)
     };
-    // A rejoined session runs where it was started.
-    let rejoin = match (&remote, &attach) {
-        (Some(r), Some(id)) => Some(r.find(id)?),
-        _ => None,
-    };
-    let replay = rejoin.as_ref().map_or(0, |l| l.status.size());
-    let rejoined = rejoin
-        .and_then(|l| l.spec_json)
-        .and_then(|j| acc_core::session::SessionSpec::from_json(&j));
-    let cwd_str = match (&remote, rejoined) {
-        (Some(_), Some(s)) => s.cwd,
-        (Some(r), None) => r.resolve_cwd(&cwd)?,
-        (None, _) => std::fs::canonicalize(&cwd)
-            .map_err(|e| format!("{cwd}: {e}"))?
-            .to_string_lossy()
-            .into_owned(),
-    };
-
-    let (mut driver, spec): (Box<dyn Driver>, _) = match harness {
-        Harness::Claude => {
-            let d = ClaudeDriver::new(ClaudeConfig {
-                model: model.take(),
-                auto_title: resume.is_none() && attach.is_none(),
-                ..ClaudeConfig::default()
-            });
-            let spec = d.launch(resume.as_deref());
-            (Box::new(d), spec)
-        }
-        Harness::Codex => {
-            let d = CodexDriver::new(CodexConfig {
-                resume: resume.clone(),
-                cwd: Some(cwd_str.clone()),
-                model: model.take(),
-                ..CodexConfig::default()
-            });
-            let spec = d.launch(None);
-            (Box::new(d), spec)
-        }
-        // pi takes its model at runtime; set below once it is up.
-        Harness::Pi => {
-            let d = PiDriver::new();
-            let spec = d.launch(resume.as_deref());
-            (Box::new(d), spec)
-        }
-        Harness::Cursor | Harness::Copilot | Harness::Opencode | Harness::Antigravity => {
-            let start = match (&attach, resume.clone()) {
-                // Adopt the running agent from its log instead of opening a session.
-                (Some(_), _) => Start::Attach,
-                (None, Some(session_id)) => Start::Resume { session_id },
-                (None, None) => Start::New,
+    if attach.is_some() && launch_flags(&req) != LaunchRequest::default() {
+        return Err("--attach rejoins a session as it was started; drop the launch flags".into());
+    }
+    let tag = format!("cli{}", std::process::id());
+    // `replay`: the log a rejoined session had when this client attached.
+    let (mut driver, spec, replay): (Box<dyn Driver>, SessionSpec, u64) = match (&remote, &attach) {
+        // A rejoined session runs as it was started; its driver adopts it
+        // from the log.
+        (Some(r), Some(id)) => {
+            let listing = r.find(id)?;
+            let spec = match listing.spec_json.as_deref().and_then(SessionSpec::from_json) {
+                Some(spec) => spec,
+                // Started by an ACC too old to write spec.json.
+                None => SessionSpec::new(id, harness, &r.resolve_cwd(&cwd)?, harness.launch(None), 0),
             };
-            let mut cfg = AcpConfig::new(&cwd_str, start);
-            cfg.model = model.take();
-            cfg.client_tag = format!("cli{}", std::process::id());
-            let d = AcpDriver::new(harness, cfg);
-            let spec = d.launch(None);
-            (Box::new(d), spec)
+            (driver_for(&spec, true, &tag), spec, listing.status.size())
+        }
+        (remote, _) => {
+            let mut dir = match remote {
+                Some(r) => r.resolve_cwd(&cwd)?,
+                None => std::fs::canonicalize(&cwd)
+                    .map_err(|e| format!("{cwd}: {e}"))?
+                    .to_string_lossy()
+                    .into_owned(),
+            };
+            if let Some(name) = &req.worktree {
+                dir = add_worktree(remote.as_ref(), &dir, name)?;
+            }
+            req.cwd = dir;
+            // The core builds the launch (flags, system prompt, sandbox
+            // rules) exactly as for any detached session; this loop runs it.
+            let id = crate::remote::new_id();
+            let (session, _) =
+                acc_core::session::Session::launch(req, &id, &tag, now_ms()).map_err(|e| e.to_string())?;
+            let spec = session.spec().clone();
+            (driver_for(&spec, false, &tag), spec, 0)
         }
     };
-
+    let cwd_str = spec.cwd.clone();
     let mut spec = spec;
     if let Some(p) = program {
-        spec.program = p;
+        spec.launch.program = p;
+    } else if remote.is_none() {
+        // Grok Build 2.x, which replaced the Cursor CLI, can be on PATH as
+        // `grok` only.
+        if let Some(p) = installed_as(harness) {
+            spec.launch.program = p.to_owned();
+        }
     }
-    let sandbox = sandbox.get();
-    spec.sandbox = sandbox.as_ref().map(|s| acc_core::sandbox::rules(harness, s));
     let (tx, rx) = mpsc::channel();
     let mut link = match remote {
         Some(r) => {
-            let mut record = acc_core::session::SessionSpec::new("", harness, &cwd_str, spec.clone(), 0);
-            record.sandbox = sandbox;
-            Link::Remote(r.start(record, attach.as_deref(), replay, tx.clone())?)
+            let start = match &attach {
+                Some(id) => crate::remote::Start::Attach {
+                    id: id.clone(),
+                    spec: Some(spec.clone()),
+                    replay,
+                },
+                None => crate::remote::Start::Launch(spec.clone()),
+            };
+            Link::Remote(Box::new(r.start(start, tx.clone())?))
         }
-        None => spawn_local(harness, &spec, &cwd_str, tx.clone())?,
+        None => spawn_local(harness, &spec.launch, &cwd_str, tx.clone())?,
     };
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
@@ -189,7 +185,12 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     if attach.is_none() {
         link.write(&driver.handshake())?;
     }
-    if let Some(m) = model.filter(|_| harness == Harness::Pi) {
+    // pi takes its model at runtime, not on its command line.
+    if let Some(m) = spec
+        .model
+        .clone()
+        .filter(|_| harness == Harness::Pi && attach.is_none())
+    {
         let cmd = Command::SetOption {
             id: OptionId::Model,
             value: m,
@@ -201,6 +202,9 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     // A prompt is in flight until its turn completes; stdin EOF waits for it.
     // While a rejoined session replays its history, input waits for it.
     let mut busy = attach.is_some();
+    // Replies the driver makes to a rejoined session's history aren't sent:
+    // the harness had them already, or moved on.
+    let mut replaying = attach.is_some();
     let mut eof = false;
     // Commands typed (or piped) before the harness has a session wait here
     // and are sent once `SessionStarted` arrives.
@@ -252,9 +256,18 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
                     if matches!(event, Event::TurnCompleted) {
                         busy = false;
                     }
+                    if let Link::Remote(r) = &mut link {
+                        r.record(&event);
+                    }
                     out.event(&event, driver.as_ref());
                 }
-                link.write(&driver.poll_transmit())?;
+                let transmit = driver.poll_transmit();
+                if !replaying {
+                    link.write(&transmit)?;
+                    if let Link::Remote(r) = &mut link {
+                        r.save_spec();
+                    }
+                }
                 if started {
                     for cmd in std::mem::take(&mut queued) {
                         send(driver.as_mut(), cmd, &mut link, &mut queued)?;
@@ -276,7 +289,13 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
                 }
             }
             Input::UserClosed => eof = true,
-            Input::CaughtUp => busy = false,
+            Input::CaughtUp => {
+                busy = false;
+                replaying = false;
+                if let Link::Remote(r) = &mut link {
+                    r.save_spec();
+                }
+            }
         }
         if eof && !busy {
             link.close();
@@ -300,10 +319,58 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// The fields of `req` only a launch uses, for refusing them on `--attach`.
+fn launch_flags(req: &LaunchRequest) -> LaunchRequest {
+    LaunchRequest {
+        cwd: String::new(),
+        harness: None,
+        ..req.clone()
+    }
+}
+
+/// Makes (or reuses) git worktree `name` for the repository `cwd` is in,
+/// locally or on the host, and returns the directory matching `cwd` in it.
+fn add_worktree(remote: Option<&crate::remote::Remote>, cwd: &str, name: &str) -> Result<String, String> {
+    if !acc_core::worktree::valid_name(name) {
+        return Err(format!("worktree name {name:?} must be [A-Za-z0-9_-]{{1,64}}"));
+    }
+    let script = acc_core::worktree::add_script_with(cwd, name, None, None, false);
+    let (code, out) = match remote {
+        Some(r) => {
+            let out = r.exec_raw(&script)?;
+            std::io::stderr().write_all(&out.stderr).ok();
+            (out.code, out.stdout_str())
+        }
+        None => {
+            let out = Proc::new("sh")
+                .args(["-c", &script])
+                .stderr(Stdio::inherit())
+                .output()
+                .map_err(|e| format!("sh: {e}"))?;
+            let code = out.status.code().and_then(|c| u32::try_from(c).ok());
+            (code, String::from_utf8_lossy(&out.stdout).into_owned())
+        }
+    };
+    match code {
+        Some(0) => {}
+        Some(acc_core::worktree::EXIT_NO_REPO) => {
+            return Err(format!("--worktree: {cwd} isn't in a git repository"));
+        }
+        Some(acc_core::worktree::EXIT_BAD_BRANCH) => {
+            return Err("--worktree: git refused the branch name".into());
+        }
+        code => return Err(format!("--worktree: making the worktree failed (exit {code:?})")),
+    }
+    let (dir, branch) =
+        acc_core::worktree::parse_add(&out).ok_or("the worktree script printed no directory and branch")?;
+    eprintln!("acc: worktree {name} on branch {branch} at {dir}");
+    Ok(dir)
+}
+
 /// Where the harness runs.
 enum Link {
     Local { child: Child, stdin: Option<ChildStdin> },
-    Remote(crate::remote::Link),
+    Remote(Box<crate::remote::Link>),
 }
 
 impl Link {
@@ -332,6 +399,16 @@ impl Link {
 }
 
 /// Starts the harness as a local child process forwarding its output to `tx`.
+/// The first of `harness`'s program names found on `PATH`.
+fn installed_as(harness: Harness) -> Option<&'static str> {
+    let path = std::env::var_os("PATH")?;
+    harness
+        .programs()
+        .iter()
+        .copied()
+        .find(|p| std::env::split_paths(&path).any(|d| d.join(p).is_file()))
+}
+
 fn spawn_local(
     harness: Harness,
     spec: &LaunchSpec,
@@ -351,7 +428,7 @@ fn spawn_local(
             );
             ("sh".to_owned(), vec!["-c".to_owned(), script], Vec::new())
         }
-        None => (spec.program.clone(), spec.args.clone(), spec.env.clone()),
+        None => (spec.program.clone(), spec.args.clone(), expand_home(&spec.env)),
     };
     let mut proc = Proc::new(&program);
     // Started from inside Claude Code (its Bash tool, `!`), a child Claude
@@ -504,6 +581,7 @@ fn parse_line(line: &str, driver: &dyn Driver, out: &Printer) -> Option<Command>
                 return None;
             }
         },
+        ("login", Some(m), None) => Command::Authenticate { method_id: m.into() },
         ("invoke", Some(n), a) => Command::Invoke {
             name: n.into(),
             args: a.unwrap_or("").into(),
@@ -659,6 +737,18 @@ impl Printer {
                     "  answer with :answer <option-id>   (request {request_id})"
                 ));
             }
+            Event::AuthRequired { methods, .. } => {
+                self.line("? login needed; methods:");
+                for m in methods {
+                    self.line(&format!("    {:<16} {}", m.id, m.name));
+                    if let Some(t) = &m.terminal {
+                        let mut cmd = vec![t.command.as_str()];
+                        cmd.extend(t.args.iter().map(String::as_str));
+                        self.line(&format!("    {:<16} run first: {}", "", cmd.join(" ")));
+                    }
+                }
+                self.line("  log in with :login <method-id>");
+            }
             Event::PermissionResolved { request_id } => {
                 if self.last_request.as_deref() == Some(request_id) {
                     self.last_request = None;
@@ -775,8 +865,21 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Launch env with a leading `~/` in a value expanded, as the host scripts do.
+fn expand_home(env: &[(String, String)]) -> Vec<(String, String)> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    env.iter()
+        .map(|(k, v)| match v.strip_prefix("~/") {
+            Some(rest) if !home.is_empty() => (k.clone(), format!("{home}/{rest}")),
+            _ => (k.clone(), v.clone()),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    use acc_core::claude::ClaudeDriver;
+
     use super::*;
 
     fn parse(line: &str, last_request: Option<&str>) -> Option<Command> {
@@ -807,8 +910,26 @@ mod tests {
                 args: "src/lib.rs".into()
             })
         );
+        assert_eq!(
+            parse(":login copilot-login", None),
+            Some(Command::Authenticate {
+                method_id: "copilot-login".into()
+            })
+        );
         assert_eq!(parse("", None), None);
         assert_eq!(parse(":set colour red", None), None);
+    }
+
+    #[test]
+    fn attach_refuses_only_launch_flags() {
+        let mut req = LaunchRequest {
+            harness: Some(Harness::Codex),
+            cwd: "/srv".into(),
+            ..LaunchRequest::default()
+        };
+        assert_eq!(launch_flags(&req), LaunchRequest::default());
+        req.system_prompt = Some("Be terse.".into());
+        assert_ne!(launch_flags(&req), LaunchRequest::default());
     }
 
     #[test]

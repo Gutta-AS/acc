@@ -952,10 +952,22 @@ impl Driver for PiDriver {
             } => self.answer(&request_id, &option_id)?,
             Command::Invoke { name, args } => self.invoke(name.trim_start_matches('/'), args.trim())?,
             Command::Refresh => self.handshake(),
+            Command::Authenticate { .. } => {
+                return Err(DriverError::Unsupported {
+                    harness: Harness::Pi,
+                    what: "authenticate",
+                });
+            }
             Command::Handoff { .. } => {
                 return Err(DriverError::Unsupported {
                     harness: Harness::Pi,
                     what: "handoff without a relaunch",
+                });
+            }
+            Command::SwitchAccount { .. } => {
+                return Err(DriverError::Unsupported {
+                    harness: Harness::Pi,
+                    what: "an account switch without a relaunch",
                 });
             }
         })

@@ -49,7 +49,8 @@ impl Protocol {
 pub struct LaunchSpec {
     pub program: String,
     pub args: Vec<String>,
-    /// Extra environment, e.g. `PI_PROGRAM_STATUS=1`.
+    /// Extra environment, e.g. `PI_PROGRAM_STATUS=1`. A value starting
+    /// with `~/` is expanded against the host's `$HOME`.
     pub env: Vec<(String, String)>,
     pub protocol: Protocol,
     /// Run confined by these rules (see [`crate::sandbox`]).
@@ -118,6 +119,23 @@ impl Harness {
             Harness::Pi => "pi",
             Harness::Opencode => "opencode",
             Harness::Antigravity => "agy",
+        }
+    }
+
+    /// Every executable name the harness can be installed as, in the order
+    /// [`probe_script`] looks for them; the first is [`Harness::program`].
+    /// Grok Build 2.x replaced Cursor's `agent` CLI: its installer links
+    /// `agent` and `grok` (and `cursor-agent` where that name is free), a
+    /// legacy Cursor install has `agent` and `cursor-agent`.
+    pub fn programs(self) -> &'static [&'static str] {
+        match self {
+            Harness::Cursor => &["agent", "cursor-agent", "grok"],
+            Harness::Claude => &["claude"],
+            Harness::Codex => &["codex"],
+            Harness::Copilot => &["copilot"],
+            Harness::Pi => &["pi"],
+            Harness::Opencode => &["opencode"],
+            Harness::Antigravity => &["agy"],
         }
     }
 
@@ -231,6 +249,21 @@ impl Harness {
         }
     }
 
+    /// The environment variable that moves the harness's whole config
+    /// directory (login included), which is how an account profile is
+    /// picked ([`profile_dir`]). `None` where no such variable is known
+    /// (Antigravity) or it isn't confirmed yet (opencode).
+    pub fn config_dir_env(self) -> Option<&'static str> {
+        match self {
+            Harness::Claude => Some("CLAUDE_CONFIG_DIR"),
+            Harness::Codex => Some("CODEX_HOME"),
+            Harness::Cursor => Some("CURSOR_CONFIG_DIR"),
+            Harness::Copilot => Some("COPILOT_HOME"),
+            Harness::Pi => Some("PI_CODING_AGENT_DIR"),
+            Harness::Opencode | Harness::Antigravity => None,
+        }
+    }
+
     /// Arguments that print the harness version without side effects.
     pub fn version_args(self) -> &'static [&'static str] {
         &["--version"]
@@ -244,22 +277,37 @@ impl Harness {
             Harness::Claude => ("2.1.280", "2.1.316"),
             Harness::Codex => ("0.128.0", "0.166.0"),
             Harness::Cursor => ("2026.10.01", "2026.10.22"),
-            Harness::Copilot => ("1.0.94", "1.0.105"),
+            Harness::Copilot => ("1.0.94", "1.0.127"),
             Harness::Pi => ("0.82.1", "1.4.0"),
             Harness::Opencode => ("1.18.30", "2.2.4"),
-            // agy gained `agy acp` in 1.5.0; recorded with 1.5.25.
-            Harness::Antigravity => ("1.5.0", "1.5.25"),
+            // agy gained `agy acp` in 1.5.0; recorded against 1.5.25 and 1.5.31.
+            Harness::Antigravity => ("1.5.0", "1.5.31"),
+        }
+    }
+
+    /// The tested range that applies to `version` (a `--version` line):
+    /// [`Harness::tested_versions`], except for a Grok Build 2.x CLI behind
+    /// the Cursor harness (`grok 2.0.21 (87734434fd21, public 1.0.112)
+    /// [unified]`), whose versions are not dates like the Cursor CLI's
+    /// (`2026.10.01-e373342`). Grok Build 2.0.5, 2.0.13 and 2.0.21 were run
+    /// up to the login check (`agent [--model m] [--yolo|--auto-review]
+    /// [--sandbox disabled] acp`, `initialize`, `session/new` asking for
+    /// `grok.com`); no signed-in turn has been recorded yet.
+    pub fn tested_versions_for(self, version: &str) -> (&'static str, &'static str) {
+        match (self, parse_version(version).as_deref()) {
+            (Harness::Cursor, Some([major, ..])) if *major < 1000 => ("2.0.5", "2.0.21"),
+            _ => self.tested_versions(),
         }
     }
 
     /// How a version line (`--version`'s first line, as [`parse_probe`]
-    /// reads it) compares with [`Harness::tested_versions`]. ACC drives any
-    /// version; this tells a client whether to warn.
+    /// reads it) compares with [`Harness::tested_versions_for`]. ACC drives
+    /// any version; this tells a client whether to warn.
     pub fn compat(self, version: &str) -> Compat {
         let Some(v) = parse_version(version) else {
             return Compat::Unknown;
         };
-        let (min, max) = self.tested_versions();
+        let (min, max) = self.tested_versions_for(version);
         let (min, max) = (parse_version(min), parse_version(max));
         if min.is_some_and(|min| v < min) {
             Compat::Older
@@ -287,12 +335,42 @@ pub enum Compat {
 }
 
 /// The first dotted number in a version line: `2.1.296 (Claude Code)`,
-/// `codex-cli 0.128.0`, `opencode v2.0.14`, `2026.10.01-e373342`.
+/// `codex-cli 0.128.0`, `opencode v2.0.14`, `2026.10.01-e373342`,
+/// `grok 2.0.21 (87734434fd21, public 1.0.112) [unified]`.
 fn parse_version(line: &str) -> Option<Vec<u64>> {
     line.split(|c: char| !(c.is_ascii_digit() || c == '.'))
         .map(|w| w.trim_matches('.'))
         .find(|w| w.contains('.'))
         .and_then(|w| w.split('.').map(|n| n.parse().ok()).collect())
+}
+
+/// Whether the version in `line` (read as [`parse_version`] does) is `min`
+/// or newer. An unreadable version is not.
+pub(crate) fn version_at_least(line: &str, min: &str) -> bool {
+    matches!((parse_version(line), parse_version(min)), (Some(v), Some(min)) if v >= min)
+}
+
+/// Root of account profiles, relative to `$HOME`.
+pub const PROFILE_ROOT: &str = ".acc/a";
+
+/// Whether `name` can name an account profile: `[A-Za-z0-9._-]+`, no
+/// leading dot, at most 64 bytes (one path component, safe unquoted).
+pub fn valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+/// The config directory of `harness`'s account profile `name`, as a
+/// `~/`-relative path (`~/.acc/a/claude-code/work`), which the harness is
+/// pointed at through [`Harness::config_dir_env`]. `None` when the harness
+/// has no such variable or the name isn't valid.
+pub fn profile_dir(harness: Harness, name: &str) -> Option<String> {
+    harness.config_dir_env()?;
+    valid_profile_name(name).then(|| format!("~/{PROFILE_ROOT}/{}/{name}", harness.id()))
 }
 
 /// A harness found on a host by [`probe_script`].
@@ -308,17 +386,23 @@ pub struct Availability {
 }
 
 /// Script listing which harnesses are installed on the host, using the
-/// user's login `PATH`. Parse it with [`parse_probe`].
+/// user's login `PATH`: for each harness, the first of its
+/// [`Harness::programs`] found. Parse it with [`parse_probe`].
 pub fn probe_script() -> String {
-    let programs = Harness::ALL.map(Harness::program).join(" ");
+    let programs = Harness::ALL
+        .map(|h| format!("'{}'", h.programs().join(" ")))
+        .join(" ");
     format!(
         "{prelude}\n\
          if command -v timeout >/dev/null 2>&1; then t='timeout 8'; else t=''; fi\n\
-         for p in {programs}; do\n\
+         for ps in {programs}; do\n\
+         for p in $ps; do\n\
          path=$(command -v \"$p\" 2>/dev/null) || continue\n\
          case $path in /*) ;; *) continue ;; esac\n\
          v=$($t \"$path\" --version </dev/null 2>/dev/null | head -n 1)\n\
          printf 'H\\t%s\\t%s\\t%s\\n' \"$p\" \"$path\" \"$v\"\n\
+         break\n\
+         done\n\
          done; true\n",
         prelude = crate::detached::login_path_prelude(),
     )
@@ -330,7 +414,9 @@ pub fn parse_probe(out: &str) -> Vec<Availability> {
         .filter_map(|line| {
             let mut f = line.strip_prefix("H\t")?.splitn(3, '\t');
             let program = f.next()?;
-            let harness = Harness::ALL.into_iter().find(|h| h.program() == program)?;
+            let harness = Harness::ALL
+                .into_iter()
+                .find(|h| h.programs().contains(&program))?;
             let path = f.next()?.to_owned();
             let version = f
                 .next()
@@ -348,9 +434,12 @@ pub fn parse_probe(out: &str) -> Vec<Availability> {
         .collect()
 }
 
-/// How to start a harness's ACP server (Cursor, Copilot, opencode). Lives
+/// How to start a harness's ACP server (Cursor, Copilot, opencode,
+/// Antigravity). Lives
 /// here rather than in [`crate::acp`] so launching needs no driver. Cursor takes global flags before
-/// the subcommand (`agent --model X [--yolo|--auto-review] acp`).
+/// the subcommand (`agent --model X [--yolo|--auto-review] acp`). Grok Build 2.x, which replaced
+/// the Cursor CLI, takes the same command line (its documented `grok agent stdio` is the same
+/// server); [`GROK_NO_AUTO_UPDATE`] keeps it from updating itself under a running session.
 pub fn acp_launch_spec(
     harness: Harness,
     model: Option<&str>,
@@ -358,6 +447,7 @@ pub fn acp_launch_spec(
     agent: Option<&str>,
 ) -> LaunchSpec {
     let mut args: Vec<String> = Vec::new();
+    let mut env = Vec::new();
     let model_flag = |args: &mut Vec<String>| {
         if let Some(m) = model {
             args.extend(["--model".to_owned(), m.to_owned()]);
@@ -370,6 +460,8 @@ pub fn acp_launch_spec(
                 args.push(flag.into());
             }
             args.push("acp".into());
+            let (k, v) = GROK_NO_AUTO_UPDATE;
+            env.push((k.to_owned(), v.to_owned()));
         }
         Harness::Copilot => {
             args.push("--acp".into());
@@ -387,25 +479,51 @@ pub fn acp_launch_spec(
             }
             args.push("acp".into());
         }
-        // agy: `agy acp`; login and mode are session-level.
+        // agy: `agy acp [--agent A] [--dangerously-skip-permissions]`;
+        // model, login and mode are session-level.
+        Harness::Antigravity => {
+            args.push("acp".into());
+            if let Some(a) = agent.map(str::trim).filter(|a| !a.is_empty()) {
+                args.extend(["--agent".to_owned(), a.to_owned()]);
+            }
+            if antigravity_skip_permissions(permission) {
+                args.push("--dangerously-skip-permissions".into());
+            }
+        }
         _ => args.push("acp".into()),
     }
     LaunchSpec {
         program: harness.program().to_owned(),
         args,
-        env: Vec::new(),
+        env,
         protocol: Protocol::Acp,
         sandbox: None,
     }
 }
 
-/// Cursor CLI flag for a permission / yolo mode, if any.
+/// Turns off Grok Build's update checks for the process, like its
+/// `--no-auto-update` flag, which the legacy Cursor CLI behind the same
+/// `agent` name rejects (`unknown option`); the Cursor CLI ignores the variable.
+pub const GROK_NO_AUTO_UPDATE: (&str, &str) = ("GROK_DISABLE_AUTOUPDATER", "1");
+
+/// Cursor CLI flag for a permission / yolo mode, if any. Grok Build 2.x
+/// takes the same two (`--yolo` is its `--always-approve`).
 pub fn cursor_permission_flag(permission: Option<&str>) -> Option<&'static str> {
     match permission?.trim().to_ascii_lowercase().as_str() {
         "yolo" | "force" | "unrestricted" | "run-everything" | "bypass" => Some("--yolo"),
         "auto-review" | "auto_review" | "auto" => Some("--auto-review"),
         _ => None,
     }
+}
+
+/// Whether agy should start with `--dangerously-skip-permissions`: only
+/// for yolo / bypass, not for its Auto mode (which still asks for some
+/// tools).
+pub fn antigravity_skip_permissions(permission: Option<&str>) -> bool {
+    matches!(
+        permission.map(|p| p.trim().to_ascii_lowercase()).as_deref(),
+        Some("yolo" | "force" | "unrestricted" | "run-everything" | "bypass" | "bypasspermissions")
+    )
 }
 
 /// Whether opencode should start with `--auto`.
@@ -498,6 +616,24 @@ mod tests {
         assert!(probe_script().contains("command -v"));
     }
 
+    #[test]
+    fn probe_finds_cursor_under_any_of_its_names() {
+        let out = "H\tgrok\t/u/bin/grok\tgrok 2.0.21 (87734434fd21, public 1.0.112) [unified]\n";
+        let found = parse_probe(out);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].harness, found[0].path.as_str()),
+            (Harness::Cursor, "/u/bin/grok")
+        );
+        assert_eq!(found[0].compat, Compat::Tested);
+        let found = parse_probe("H\tcursor-agent\t/u/bin/cursor-agent\t2026.10.01-e373342\n");
+        assert_eq!(found[0].harness, Harness::Cursor);
+        assert!(probe_script().contains("'agent cursor-agent grok'"));
+        for h in Harness::ALL {
+            assert_eq!(h.programs()[0], h.program(), "{h:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn probe_script_runs_under_sh() {
@@ -512,15 +648,44 @@ mod tests {
     }
 
     #[test]
+    fn version_at_least_reads_the_version_line() {
+        assert!(version_at_least("1.5.31", "1.5.31"));
+        assert!(version_at_least("agy 1.6.0", "1.5.31"));
+        assert!(version_at_least("1.10.0", "1.5.31"));
+        assert!(!version_at_least("1.5.30", "1.5.31"));
+        assert!(!version_at_least("garbage", "1.5.31"));
+    }
+
+    #[test]
     fn versions_compare_with_the_tested_range() {
         assert_eq!(Harness::Claude.compat("2.1.296 (Claude Code)"), Compat::Tested);
         assert_eq!(Harness::Claude.compat("2.1.320 (Claude Code)"), Compat::Newer);
         assert_eq!(Harness::Claude.compat("2.1.99 (Claude Code)"), Compat::Older);
         assert_eq!(Harness::Codex.compat("codex-cli 0.128.0"), Compat::Tested);
         assert_eq!(Harness::Cursor.compat("2026.10.01-e373342"), Compat::Tested);
+        // Grok Build 2.x, which replaced the Cursor CLI, numbers its versions
+        // from 2.0 instead of by date.
+        let grok = |v: &str| format!("grok {v} (87734434fd21, public 1.0.112) [unified]");
+        assert_eq!(Harness::Cursor.compat(&grok("2.0.5")), Compat::Tested);
+        assert_eq!(Harness::Cursor.compat(&grok("2.0.13")), Compat::Tested);
+        assert_eq!(Harness::Cursor.compat(&grok("2.0.21")), Compat::Tested);
+        assert_eq!(Harness::Cursor.compat(&grok("2.1.0")), Compat::Newer);
+        assert_eq!(Harness::Cursor.compat(&grok("2.0.4")), Compat::Older);
+        assert_eq!(Harness::Cursor.compat("2026.09.01-abc"), Compat::Older);
+        assert_eq!(
+            Harness::Cursor.tested_versions_for(&grok("2.0.9")),
+            ("2.0.5", "2.0.21")
+        );
+        assert_eq!(
+            Harness::Claude.tested_versions_for("2.1.296"),
+            Harness::Claude.tested_versions()
+        );
         assert_eq!(Harness::Opencode.compat("opencode v2.0.14"), Compat::Tested);
         assert_eq!(Harness::Opencode.compat("opencode v2.3.0"), Compat::Newer);
         assert_eq!(Harness::Antigravity.compat("agy 1.5.0"), Compat::Tested);
+        assert_eq!(Harness::Antigravity.compat("1.5.25"), Compat::Tested);
+        assert_eq!(Harness::Antigravity.compat("1.5.31"), Compat::Tested);
+        assert_eq!(Harness::Antigravity.compat("1.5.32"), Compat::Newer);
         assert_eq!(Harness::Pi.compat("1.1.0"), Compat::Tested);
         assert_eq!(
             Harness::Copilot.compat("GitHub Copilot CLI 1.0.95."),
@@ -585,6 +750,13 @@ mod tests {
         assert_eq!(cursor.args, ["--model", "m", "--yolo", "acp"]);
         let cursor = acp_launch_spec(Harness::Cursor, None, Some("default"), None);
         assert_eq!(cursor.args, ["acp"]);
+        // Grok Build 2.x behind `agent` must not update itself mid-session;
+        // the legacy Cursor CLI rejects `--no-auto-update`, so it is the variable.
+        assert_eq!(
+            cursor.env,
+            [("GROK_DISABLE_AUTOUPDATER".to_owned(), "1".to_owned())]
+        );
+        assert!(acp_launch_spec(Harness::Copilot, None, None, None).env.is_empty());
         let opencode = acp_launch_spec(Harness::Opencode, None, Some("auto"), None);
         assert_eq!(opencode.args, ["--auto", "acp"]);
         let opencode = acp_launch_spec(Harness::Opencode, None, Some("default"), None);
@@ -592,11 +764,43 @@ mod tests {
         // Copilot takes no spawn flag for permission.
         let copilot = acp_launch_spec(Harness::Copilot, None, Some("yolo"), None);
         assert_eq!(copilot.args, ["--acp"]);
+        let agy = acp_launch_spec(Harness::Antigravity, Some("m"), Some("yolo"), Some(" reviewer "));
+        assert_eq!(
+            agy.args,
+            ["acp", "--agent", "reviewer", "--dangerously-skip-permissions"]
+        );
+        for p in ["bypass", "bypassPermissions", " YOLO "] {
+            assert!(antigravity_skip_permissions(Some(p)), "{p:?}");
+        }
+        // Auto is a session mode that still asks; it takes no spawn flag.
+        for p in [None, Some("auto"), Some("default"), Some("accept-edits")] {
+            assert!(!antigravity_skip_permissions(p), "{p:?}");
+        }
+        let agy = acp_launch_spec(Harness::Antigravity, None, Some("auto"), Some(""));
+        assert_eq!(agy.args, ["acp"]);
     }
 
     #[test]
     fn pi_forces_program_status() {
         let spec = Harness::Pi.launch(None);
         assert!(spec.env.contains(&("PI_PROGRAM_STATUS".into(), "1".into())));
+    }
+
+    #[test]
+    fn profiles_live_under_acc_a() {
+        assert_eq!(
+            profile_dir(Harness::Codex, "work").as_deref(),
+            Some("~/.acc/a/codex/work")
+        );
+        assert_eq!(profile_dir(Harness::Codex, "../x"), None);
+        assert_eq!(profile_dir(Harness::Codex, ".hidden"), None);
+        assert_eq!(profile_dir(Harness::Antigravity, "work"), None);
+        assert!(
+            Harness::ALL
+                .iter()
+                .filter(|h| h.config_dir_env().is_some())
+                .count()
+                == 5
+        );
     }
 }

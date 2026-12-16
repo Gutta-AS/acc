@@ -11,7 +11,7 @@ use acc_core::harness as core_h;
 use acc_core::state::{self as core_st, BlockKind, RunState};
 use serde_json::Value;
 
-use crate::acc_types::{AccApproval, AccItemDetail, AccItemStatus};
+use crate::acc_types::{AccApproval, AccAuthMethod, AccItemDetail, AccItemStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum Harness {
@@ -447,6 +447,12 @@ pub enum Event {
         id: String,
         approval: AccApproval,
     },
+    /// The agent needs a login before the session opens (the state is
+    /// `BlockedAuth`); answer with `Command::Authenticate`.
+    AuthRequired {
+        message: String,
+        methods: Vec<AccAuthMethod>,
+    },
     PermissionResolved {
         request_id: String,
     },
@@ -576,6 +582,10 @@ impl From<core_ev::Event> for Event {
                 id,
                 approval: approval.into(),
             },
+            E::AuthRequired { message, methods } => Self::AuthRequired {
+                message,
+                methods: methods.into_iter().map(Into::into).collect(),
+            },
             E::PermissionResolved { request_id } => Self::PermissionResolved { request_id },
             E::Usage(u) => Self::UsageUpdated { usage: u.into() },
             E::Quota(q) => Self::QuotaUpdated { quota: q.into() },
@@ -695,12 +705,21 @@ pub enum Command {
         name: String,
         args: String,
     },
+    /// Logs in with one of `Event::AuthRequired`'s methods (ACP agents).
+    Authenticate {
+        method_id: String,
+    },
     Refresh,
     /// Continue in another harness; only a detached `AccSession` can
     /// (it answers with a relaunch).
     Handoff {
         harness: Harness,
         prompt: Option<String>,
+    },
+    /// Continue under another account profile; only a detached
+    /// `AccSession` can (it answers with a relaunch).
+    SwitchAccount {
+        account: Option<String>,
     },
 }
 
@@ -735,11 +754,13 @@ impl From<Command> for core_cmd::Command {
                 option_id,
             },
             Command::Invoke { name, args } => Self::Invoke { name, args },
+            Command::Authenticate { method_id } => Self::Authenticate { method_id },
             Command::Refresh => Self::Refresh,
             Command::Handoff { harness, prompt } => Self::Handoff {
                 harness: harness.into(),
                 prompt,
             },
+            Command::SwitchAccount { account } => Self::SwitchAccount { account },
         }
     }
 }
