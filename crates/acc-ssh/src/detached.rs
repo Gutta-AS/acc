@@ -309,6 +309,7 @@ impl Detached {
     /// Replaces the session's `spec.json` (once the harness reported its
     /// session id or a title, so [`crate::Session::revive`] can resume it).
     /// Does nothing once the session's files are gone.
+    #[cfg(feature = "drivers")]
     pub async fn write_spec(&self, spec: &acc_core::session::SessionSpec) -> Result<()> {
         // The script fails only when the directory is missing.
         self.host

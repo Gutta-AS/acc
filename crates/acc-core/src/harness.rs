@@ -346,6 +346,7 @@ fn parse_version(line: &str) -> Option<Vec<u64>> {
 
 /// Whether the version in `line` (read as [`parse_version`] does) is `min`
 /// or newer. An unreadable version is not.
+#[cfg(feature = "drivers")]
 pub(crate) fn version_at_least(line: &str, min: &str) -> bool {
     matches!((parse_version(line), parse_version(min)), (Some(v), Some(min)) if v >= min)
 }
@@ -648,6 +649,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "drivers")]
     fn version_at_least_reads_the_version_line() {
         assert!(version_at_least("1.5.31", "1.5.31"));
         assert!(version_at_least("agy 1.6.0", "1.5.31"));
