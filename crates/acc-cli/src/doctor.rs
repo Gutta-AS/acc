@@ -33,14 +33,22 @@ pub fn compat_note(h: Harness, version: &str) -> String {
 
 pub fn doctor() -> ExitCode {
     println!("harnesses");
+    let logins = crate::accounts::local_status();
     for h in Harness::ALL {
+        // Whether it is signed in, from `acc accounts`.
+        let login = crate::accounts::find(&logins, h).map_or_else(String::new, |s| {
+            let (mark, state) = crate::accounts::state_text(s);
+            // The reason is in `acc accounts`.
+            let state = state.split(':').next().unwrap_or_default();
+            format!("{mark} {state:<11}")
+        });
         let found = h
             .programs()
             .iter()
             .find_map(|p| version(p, "--version").map(|v| (*p, v)));
         match found {
             Some((program, v)) => println!(
-                "  ✓ {:<9} {:<12} {v:<32} try: acc run {}{}",
+                "  ✓ {:<9} {:<12} {v:<32} {login:<13} try: acc run {}{}",
                 name(h),
                 program,
                 name(h),

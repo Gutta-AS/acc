@@ -22,6 +22,8 @@ use acc_core::driver::DriverError;
 use acc_core::live as core_session;
 
 pub mod acc_types;
+#[cfg(feature = "accounts")]
+pub mod accounts;
 #[cfg(feature = "loadout")]
 pub mod loadout;
 mod remote;
@@ -29,6 +31,8 @@ pub mod session;
 mod types;
 
 pub use acc_types::*;
+#[cfg(feature = "accounts")]
+pub use accounts::*;
 #[cfg(feature = "loadout")]
 pub use loadout::*;
 pub use remote::*;
@@ -115,6 +119,10 @@ pub enum AccError {
     /// session id to resume.
     #[error("session {session_id} can't be recovered: its harness never reported a session id")]
     NotResumable { session_id: String },
+    /// The harness has no session by this native id to resume (lost after a
+    /// reboot, or never there). Start afresh with `AccSession.fresh_start`.
+    #[error("the harness has no session {native_id}")]
+    SessionNotFound { native_id: String },
     #[error("remote script failed (exit {exit_code:?}): {stderr}")]
     Remote { exit_code: Option<u32>, stderr: String },
     /// A detached session's spec, snapshot or agent record didn't read.
@@ -144,6 +152,7 @@ impl From<DriverError> for AccError {
             DriverError::AttachmentRejected(_) => Self::AttachmentRejected {
                 reason: e.to_string(),
             },
+            DriverError::SessionNotFound(native_id) => Self::SessionNotFound { native_id },
         }
     }
 }

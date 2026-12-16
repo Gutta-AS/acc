@@ -276,7 +276,13 @@ fn grok_build_signed_out_blocks_on_auth() {
     let mut d = AcpDriver::new(Harness::Cursor, AcpConfig::new("/home/v/proj", Start::New));
     d.handshake();
     d.on_output(GROK_OUT.as_bytes());
-    assert_eq!(d.auth_methods(), [("grok.com".to_owned(), "Cursor".to_owned())]);
+    assert_eq!(
+        d.auth_methods()
+            .iter()
+            .map(|m| (m.id.as_str(), m.name.as_str()))
+            .collect::<Vec<_>>(),
+        [("grok.com", "Cursor")]
+    );
 }
 
 #[test]
@@ -293,7 +299,12 @@ fn recorded_options_and_commands() {
     assert!(mode.current.as_deref().unwrap().starts_with("https://"));
     assert_eq!(mode.current_label(), Some("Agent"));
     assert!(d.commands().iter().any(|c| c.name == "compact"));
-    assert_eq!(d.auth_methods()[0].0, "copilot-login");
+    assert_eq!(d.auth_methods()[0].id, "copilot-login");
+    // Copilot names the login command to run in a terminal.
+    let terminal = d.auth_methods()[0].terminal.as_ref().expect("terminal-auth hint");
+    assert!(terminal.command.ends_with("/copilot"));
+    assert_eq!(terminal.args, ["login"]);
+    assert_eq!(terminal.label.as_deref(), Some("Copilot Login"));
 
     let mut d = AcpDriver::new(Harness::Opencode, AcpConfig::new("/home/v/proj", Start::New));
     d.handshake();
