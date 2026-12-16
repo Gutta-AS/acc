@@ -12,8 +12,9 @@
 //! doesn't ask in the first place: [`settings_read_script`],
 //! [`merge_settings`] and [`settings_write_script`] cover Claude Code
 //! (`.claude/settings.local.json`), Codex (`~/.codex/rules/default.rules`),
-//! Cursor (`.cursor/cli.json`) and opencode (`opencode.json`). Copilot and pi
-//! have no rules file.
+//! Cursor (`.cursor/cli.json`), opencode (`opencode.json`) and Antigravity
+//! (`~/.gemini/antigravity-cli/settings.json`). Copilot and pi have no rules
+//! file.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -140,7 +141,8 @@ fn push_path(paths: &mut Vec<String>, p: &str) {
 /// The shell command among a tool's arguments, for tools ACC has no
 /// command shape for.
 fn command_arg(input: &Value) -> Option<String> {
-    match input.get("command") {
+    // `CommandLine`: Antigravity's `run_command`.
+    match input.get("command").or_else(|| input.get("CommandLine")) {
         Some(Value::String(c)) if !c.trim().is_empty() => Some(c.clone()),
         Some(Value::Array(parts)) => {
             let words: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
@@ -297,7 +299,9 @@ fn settings_path(harness: Harness, cwd: &str) -> Option<String> {
         Harness::Codex => Some("\"$HOME\"/.codex/rules/default.rules".to_owned()),
         Harness::Cursor => Some(format!("{dir}/.cursor/cli.json")),
         Harness::Opencode => Some(format!("{dir}/opencode.json")),
-        Harness::Copilot | Harness::Pi | Harness::Antigravity => None,
+        // agy documents no per-project settings file for the CLI.
+        Harness::Antigravity => Some("\"$HOME\"/.gemini/antigravity-cli/settings.json".to_owned()),
+        Harness::Copilot | Harness::Pi => None,
     }
 }
 
@@ -322,11 +326,15 @@ pub fn settings_write_script(harness: Harness, cwd: &str) -> Option<String> {
 
 /// `existing` settings (from [`settings_read_script`]) with `rules` added,
 /// and the indexes of rules the harness has no way to say. Rules already
-/// there aren't added twice.
+/// there aren't added twice. `cwd` is the session's directory: where the
+/// settings are the user's rather than the project's (Antigravity), a
+/// rule's relative path is made absolute against it, and skipped unless
+/// `cwd` is absolute.
 pub fn merge_settings(
     harness: Harness,
     existing: &str,
     rules: &[Rule],
+    cwd: &str,
 ) -> Result<(String, Vec<usize>), SettingsError> {
     let mut skipped = Vec::new();
     match harness {
@@ -391,6 +399,39 @@ pub fn merge_settings(
             }
             Ok((pretty(&root), skipped))
         }
+        // agy: `permissions.{allow,deny,ask}` of `action(target)` rules,
+        // weighed Deny > Ask > Allow. ACC has no ask rules, so `ask` is
+        // kept as it is, except that an allow rule takes its own entry out
+        // of `ask`, where it would otherwise never apply.
+        Harness::Antigravity => {
+            let mut root = parse_object(existing)?;
+            let perms = object_at(&mut root, "permissions");
+            for (i, rule) in rules.iter().enumerate() {
+                let Some(entry) = antigravity_rule(rule, cwd) else {
+                    skipped.push(i);
+                    continue;
+                };
+                let key = match rule.decision {
+                    Decision::Allow => "allow",
+                    Decision::Deny => "deny",
+                };
+                let list = perms.entry(key).or_insert_with(|| json!([]));
+                if !list.is_array() {
+                    *list = json!([]);
+                }
+                if let Some(list) = list.as_array_mut()
+                    && !list.iter().any(|v| v.as_str() == Some(&entry))
+                {
+                    list.push(Value::String(entry.clone()));
+                }
+                if rule.decision == Decision::Allow
+                    && let Some(ask) = perms.get_mut("ask").and_then(Value::as_array_mut)
+                {
+                    ask.retain(|v| v.as_str() != Some(&entry));
+                }
+            }
+            Ok((pretty(&root), skipped))
+        }
         Harness::Codex => {
             let mut out = existing.to_owned();
             if !out.is_empty() && !out.ends_with('\n') {
@@ -423,7 +464,7 @@ pub fn merge_settings(
             }
             Ok((out, skipped))
         }
-        h @ (Harness::Copilot | Harness::Pi | Harness::Antigravity) => Err(SettingsError::Unsupported(h)),
+        h @ (Harness::Copilot | Harness::Pi) => Err(SettingsError::Unsupported(h)),
     }
 }
 
@@ -470,6 +511,43 @@ fn claude_rule(rule: &Rule) -> Option<String> {
         (Some(t), Some(ToolKind::Other | ToolKind::Mcp), None, None) if !t.contains(['*', '?']) => {
             Some(t.to_owned())
         }
+        _ => None,
+    }
+}
+
+/// A rule in Antigravity CLI's `permissions` syntax (`command(git)`,
+/// `read_file(/dir)`, `write_file(*)`, `read_url(*)`, `mcp(*)`). Its paths
+/// are files or whole directories, not globs: `dir/**` becomes `dir`, and
+/// other wildcards can't be said.
+fn antigravity_rule(rule: &Rule, cwd: &str) -> Option<String> {
+    let kind = rule.tool.as_deref().map(ToolKind::of);
+    let path = |p: &str| -> Option<String> {
+        let p = p.trim();
+        let p = p.strip_suffix("/**").unwrap_or(p);
+        if p == "**" || p == "*" {
+            return Some("*".into());
+        }
+        let p = p.strip_prefix("./").unwrap_or(p);
+        if p.is_empty() || p.contains(['*', '?', '[', '(', ')']) {
+            return None;
+        }
+        if p.starts_with('/') {
+            return Some(p.to_owned());
+        }
+        let cwd = cwd.trim_end_matches('/');
+        (cwd.starts_with('/')).then(|| format!("{cwd}/{p}"))
+    };
+    match (rule.tool.as_deref(), kind, &rule.command, &rule.path) {
+        (_, None | Some(ToolKind::Shell), Some(c), None) if !c.trim().is_empty() => {
+            Some(format!("command({})", c.trim()))
+        }
+        (_, Some(ToolKind::Shell), None, None) => Some("command(*)".into()),
+        (_, Some(ToolKind::Edit), None, Some(p)) => Some(format!("write_file({})", path(p)?)),
+        (_, Some(ToolKind::Read), None, Some(p)) => Some(format!("read_file({})", path(p)?)),
+        (_, Some(ToolKind::Edit), None, None) => Some("write_file(*)".into()),
+        (_, Some(ToolKind::Read), None, None) => Some("read_file(*)".into()),
+        (_, Some(ToolKind::Fetch), None, None) => Some("read_url(*)".into()),
+        (Some(t), Some(ToolKind::Mcp), None, None) if t.eq_ignore_ascii_case("mcp") => Some("mcp(*)".into()),
         _ => None,
     }
 }
@@ -660,6 +738,7 @@ mod tests {
             Harness::Claude,
             r#"{"model":"opus","permissions":{"allow":["Bash(npm test:*)"]}}"#,
             &rules,
+            "/w",
         )
         .unwrap();
         let v: Value = serde_json::from_str(&claude).unwrap();
@@ -671,35 +750,75 @@ mod tests {
         assert_eq!(v["permissions"]["deny"], json!(["WebFetch"]));
         assert!(skipped.is_empty());
 
-        let (codex, skipped) = merge_settings(Harness::Codex, "# mine\n", &rules).unwrap();
+        let (codex, skipped) = merge_settings(Harness::Codex, "# mine\n", &rules, "/w").unwrap();
         assert_eq!(
             codex,
             "# mine\nprefix_rule(pattern = [\"npm\", \"test\"], decision = \"allow\")\n"
         );
         assert_eq!(skipped, [1, 2]);
-        let (again, _) = merge_settings(Harness::Codex, &codex, &rules).unwrap();
+        let (again, _) = merge_settings(Harness::Codex, &codex, &rules, "/w").unwrap();
         assert_eq!(again, codex);
 
-        let (cursor, _) = merge_settings(Harness::Cursor, "", &rules).unwrap();
+        let (cursor, _) = merge_settings(Harness::Cursor, "", &rules, "/w").unwrap();
         let v: Value = serde_json::from_str(&cursor).unwrap();
         assert_eq!(
             v["permissions"]["allow"],
             json!(["Shell(npm test)", "Write(src/**)"])
         );
 
-        let (oc, skipped) =
-            merge_settings(Harness::Opencode, r#"{"permission":{"bash":"ask"}}"#, &rules).unwrap();
+        let (oc, skipped) = merge_settings(
+            Harness::Opencode,
+            r#"{"permission":{"bash":"ask"}}"#,
+            &rules,
+            "/w",
+        )
+        .unwrap();
         let v: Value = serde_json::from_str(&oc).unwrap();
         assert_eq!(v["permission"]["bash"]["*"], "ask");
         assert_eq!(v["permission"]["bash"]["npm test *"], "allow");
         assert_eq!(v["permission"]["webfetch"], "deny");
         assert_eq!(skipped, [1]);
         assert!(matches!(
-            merge_settings(Harness::Opencode, "{ // mine\n}", &rules),
+            merge_settings(Harness::Opencode, "{ // mine\n}", &rules, "/w"),
             Err(SettingsError::Unreadable(_))
         ));
+        let (agy, skipped) = merge_settings(
+            Harness::Antigravity,
+            r#"{"agentMode":"auto","permissions":{"ask":["command(*)","command(npm test)"]}}"#,
+            &rules,
+            "/w",
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&agy).unwrap();
+        assert_eq!(v["agentMode"], "auto");
         assert_eq!(
-            merge_settings(Harness::Pi, "", &rules),
+            v["permissions"]["allow"],
+            json!(["command(npm test)", "write_file(/w/src)"])
+        );
+        assert_eq!(v["permissions"]["deny"], json!(["read_url(*)"]));
+        // Deny > Ask > Allow: the allowed command leaves `ask`.
+        assert_eq!(v["permissions"]["ask"], json!(["command(*)"]));
+        assert!(skipped.is_empty());
+        let (_, skipped) = merge_settings(Harness::Antigravity, "", &rules, "~/p").unwrap();
+        assert_eq!(skipped, [1], "a relative path needs the session's directory");
+        let (_, skipped) = merge_settings(
+            Harness::Antigravity,
+            "",
+            &[
+                rule(Decision::Deny, Some("read"), Some("/home/u/.aws/**"), None),
+                rule(Decision::Allow, Some("edit"), Some("src/*.rs"), None),
+            ],
+            "/w",
+        )
+        .unwrap();
+        assert_eq!(skipped, [1]);
+        assert!(
+            settings_write_script(Harness::Antigravity, "/w")
+                .unwrap()
+                .contains("\"$HOME\"/.gemini/antigravity-cli/settings.json")
+        );
+        assert_eq!(
+            merge_settings(Harness::Pi, "", &rules, "/w"),
             Err(SettingsError::Unsupported(Harness::Pi))
         );
         assert!(settings_read_script(Harness::Copilot, "/w").is_none());

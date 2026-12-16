@@ -51,7 +51,10 @@ use crate::command::{
     offer_option, validate_attachments,
 };
 use crate::driver::{Driver, DriverError};
-use crate::event::{Cost, Event, ItemId, ItemKind, PermissionOption, PermissionOptionKind, Plan, Usage};
+use crate::event::{
+    AuthMethod, Cost, Event, ItemId, ItemKind, PermissionOption, PermissionOptionKind, Plan, TerminalAuth,
+    Usage,
+};
 use crate::harness::{Harness, LaunchSpec};
 use crate::image::{self, ImageRef};
 use crate::item::ItemFeed;
@@ -73,6 +76,12 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const MAX_EARLY: usize = 1024;
 /// ACP "authentication required".
 const AUTH_REQUIRED: i64 = -32000;
+/// ACP "resource not found": a request for a session the agent doesn't
+/// have. Antigravity sends it for `session/load` and `session/resume` from
+/// 1.5.15 (earlier: -32603), and for `session/prompt`, `session/set_model`,
+/// `session/set_mode` and `session/set_config_option` from 1.5.23
+/// (earlier: -32602).
+const RESOURCE_NOT_FOUND: i64 = -32002;
 /// How opencode titles a session it hasn't named yet (`New session - <ISO time>`).
 const PLACEHOLDER_TITLE: &str = "New session - ";
 /// How long the agent has to stay silent before a turn it started on its
@@ -114,8 +123,10 @@ pub struct AcpConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<String>,
     /// Client system prompt (`systemPrompt`, `append` mode) sent when the
-    /// session opens; the session fails to open if the agent doesn't
-    /// advertise `sessionCapabilities.systemPrompt`.
+    /// session opens, for agents that advertise it
+    /// (`sessionCapabilities.systemPrompt`, or Antigravity's
+    /// `_meta.antigravity.systemPrompt.append`). Other agents get it ahead
+    /// of the text of a new session's first prompt instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     /// MCP servers for this session only, sent as `mcpServers` whenever a
@@ -310,11 +321,16 @@ pub struct AcpDriver {
     /// How a prompt sent during a turn reaches it.
     #[serde(default, deserialize_with = "Steering::from_snapshot")]
     steering: Steering,
-    /// `sessionCapabilities.systemPrompt`: `systemPrompt` (append mode) is
-    /// accepted by the session requests.
+    /// `sessionCapabilities.systemPrompt` (or Antigravity's
+    /// `_meta.antigravity.systemPrompt.append`): `systemPrompt` (append
+    /// mode) is accepted by the session requests.
     #[serde(default)]
     system_prompt: bool,
-    auth_methods: Vec<(String, String)>,
+    #[serde(deserialize_with = "auth_methods_compat")]
+    auth_methods: Vec<AuthMethod>,
+    /// Whether the launch system prompt goes in a prompt instead.
+    #[serde(default)]
+    injected_prompt: Injection,
 
     session_id: Option<String>,
     /// The agent has named the active session.
@@ -322,6 +338,9 @@ pub struct AcpDriver {
     titled: bool,
     /// `session/load` is replaying history; don't treat it as live activity.
     replaying: bool,
+    /// The session to resume that the agent said it doesn't have.
+    #[serde(default)]
+    missing_session: Option<String>,
     opts: OptionState,
     harness_commands: Vec<CommandEntry>,
     commands: Vec<CommandEntry>,
@@ -399,6 +418,63 @@ fn yes() -> bool {
     true
 }
 
+/// One entry of `initialize`'s `authMethods`, with the
+/// `_meta["terminal-auth"]` hint Copilot (and Zed's convention) adds.
+fn auth_method(m: &Value) -> Option<AuthMethod> {
+    let id = m.get("id")?.as_str()?.to_owned();
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    let terminal = m.pointer("/_meta/terminal-auth").and_then(|t| {
+        Some(TerminalAuth {
+            command: text(t, "command")?,
+            args: t
+                .get("args")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a.as_str().map(str::to_owned))
+                .collect(),
+            env: t
+                .get("env")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                .collect(),
+            label: text(t, "label"),
+        })
+    });
+    Some(AuthMethod {
+        name: text(m, "name").unwrap_or_else(|| id.clone()),
+        description: text(m, "description"),
+        terminal,
+        id,
+    })
+}
+
+/// Reads `auth_methods` from snapshots taken before they were typed, when
+/// they were `(id, name)` pairs.
+fn auth_methods_compat<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<AuthMethod>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Typed(AuthMethod),
+        Pair(String, String),
+    }
+    let stored: Vec<Stored> = serde::Deserialize::deserialize(d)?;
+    Ok(stored
+        .into_iter()
+        .map(|m| match m {
+            Stored::Typed(m) => m,
+            Stored::Pair(id, name) => AuthMethod {
+                id,
+                name,
+                description: None,
+                terminal: None,
+            },
+        })
+        .collect())
+}
+
 impl AcpDriver {
     /// A driver for one of the ACP-native harnesses.
     pub fn new(harness: Harness, cfg: AcpConfig) -> Self {
@@ -428,10 +504,12 @@ impl AcpDriver {
             close_session: false,
             steering: Steering::None,
             system_prompt: false,
+            injected_prompt: Injection::No,
             auth_methods: Vec::new(),
             session_id: None,
             titled: false,
             replaying: false,
+            missing_session: None,
             opts,
             harness_commands: Vec::new(),
             commands: Vec::new(),
@@ -475,8 +553,8 @@ impl AcpDriver {
         &self.opts.config
     }
 
-    /// `(id, name)` of the agent's authentication methods, from `initialize`.
-    pub fn auth_methods(&self) -> &[(String, String)] {
+    /// The agent's authentication methods, from `initialize`.
+    pub fn auth_methods(&self) -> &[AuthMethod] {
         &self.auth_methods
     }
 
@@ -493,7 +571,7 @@ impl AcpDriver {
     }
 
     /// Runs one of the agent's [`Self::auth_methods`], then opens the session.
-    /// Some methods (Cursor `cursor_login`) open a browser on the host, so
+    /// Some methods (Cursor `cursor_login`, Grok Build `grok.com`) open a browser on the host, so
     /// this is only sent when the user asks for it.
     pub fn authenticate(&mut self, method_id: &str) -> Vec<u8> {
         self.request(
@@ -527,14 +605,20 @@ impl AcpDriver {
         line(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
     }
 
-    /// Params of a `session/new`, `session/load` or `session/resume`: the
-    /// launch system prompt rides along in `append` mode.
+    /// Params of a `session/new`, `session/load`, `session/resume` or
+    /// `session/fork`: the launch system prompt rides along in `append`
+    /// mode, unless it goes in the first prompt instead.
     fn session_params(&self, session_id: Option<&str>) -> Value {
         let mut p = json!({ "cwd": self.cfg.cwd, "mcpServers": self.mcp_servers() });
         if let Some(id) = session_id {
             p["sessionId"] = json!(id);
         }
-        if let Some(text) = &self.cfg.system_prompt {
+        if let Some(text) = self
+            .cfg
+            .system_prompt
+            .as_ref()
+            .filter(|_| self.injected_prompt == Injection::No)
+        {
             p["systemPrompt"] = json!({
                 "mode": "append",
                 "content": [{ "type": "text", "text": text }],
@@ -572,7 +656,13 @@ impl AcpDriver {
     /// carries no text block.
     fn prompt(&mut self, text: &str, attachments: &[Attachment]) -> Result<Vec<u8>, DriverError> {
         let sid = self.require_session()?;
-        let prompt = prompt_blocks(text, attachments);
+        let prompt = match self.cfg.system_prompt.as_deref() {
+            Some(system) if self.injected_prompt == Injection::Due => {
+                self.injected_prompt = Injection::Yes;
+                prompt_blocks(&inject_system_prompt(system, text), attachments)
+            }
+            _ => prompt_blocks(text, attachments),
+        };
         let bytes = self.request(
             "session/prompt",
             json!({ "sessionId": sid, "prompt": prompt }),
@@ -747,6 +837,8 @@ impl AcpDriver {
         let r = result.cloned().unwrap_or(Value::Null);
         match kind {
             Pending::Initialize => self.on_initialized(&r, out),
+            // Logging in again on an open session changes nothing else.
+            Pending::Authenticate if self.phase != Phase::NeedsAuth => {}
             Pending::Authenticate => {
                 self.phase = Phase::Opening;
                 let bytes = self.open_session();
@@ -755,6 +847,14 @@ impl AcpDriver {
             Pending::NewSession | Pending::Fork => {
                 let sid = r.get("sessionId").and_then(Value::as_str).map(str::to_owned);
                 if let Some(sid) = sid {
+                    // A fork has the history that carried it already.
+                    if self.injected_prompt != Injection::No {
+                        self.injected_prompt = if matches!(kind, Pending::NewSession) {
+                            Injection::Due
+                        } else {
+                            Injection::Yes
+                        };
+                    }
                     self.on_session_open(sid, &r, out);
                 } else {
                     self.fail("agent returned no sessionId", out);
@@ -836,11 +936,11 @@ impl AcpDriver {
                 let methods = self
                     .auth_methods
                     .iter()
-                    .map(|(id, _)| id.as_str())
+                    .map(|m| m.id.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
                 let msg = if methods.is_empty() {
-                    message
+                    message.clone()
                 } else {
                     format!("{message} (methods: {methods})")
                 };
@@ -851,12 +951,54 @@ impl AcpDriver {
                     Some(msg),
                     out,
                 );
+                out.push(Event::AuthRequired {
+                    message,
+                    methods: self.auth_methods.clone(),
+                });
             }
-            Pending::Initialize
-            | Pending::Authenticate
-            | Pending::NewSession
-            | Pending::Load { .. }
-            | Pending::Resume { .. } => {
+            Pending::Load { session_id } | Pending::Resume { session_id }
+                if code == Some(RESOURCE_NOT_FOUND) =>
+            {
+                self.replaying = false;
+                self.session_gone(session_id, out);
+            }
+            // The open session went away under us (Antigravity 1.5.23
+            // checks the session first and answers -32002; before, it said
+            // -32602 as if the prompt or the option were wrong).
+            Pending::Prompt | Pending::SetConfig | Pending::SetMode { .. } | Pending::SetModel { .. }
+                if code == Some(RESOURCE_NOT_FOUND) && self.session_id.is_some() =>
+            {
+                if matches!(kind, Pending::Prompt) {
+                    self.echoed_turns = self.echoed_turns.saturating_sub(1);
+                    self.turn_open = false;
+                    self.close_turn_items(out);
+                }
+                let sid = self.session_id.clone().unwrap_or_default();
+                self.session_gone(sid, out);
+                if matches!(kind, Pending::Prompt) {
+                    out.push(Event::TurnCompleted);
+                }
+            }
+            // A failed or cancelled login leaves the session waiting for
+            // another try.
+            Pending::Authenticate if self.phase == Phase::NeedsAuth => {
+                let message = format!("authentication failed: {message}");
+                self.set_state(
+                    RunState::Blocked {
+                        kind: BlockKind::Auth,
+                    },
+                    Some(message.clone()),
+                    out,
+                );
+                out.push(Event::AuthRequired {
+                    message,
+                    methods: self.auth_methods.clone(),
+                });
+            }
+            Pending::Authenticate => out.push(Event::Notice {
+                message: format!("authentication failed: {message}"),
+            }),
+            Pending::Initialize | Pending::NewSession | Pending::Load { .. } | Pending::Resume { .. } => {
                 self.replaying = false;
                 self.fail(&message, out);
             }
@@ -894,6 +1036,15 @@ impl AcpDriver {
         }
     }
 
+    /// The agent says it has no session `session_id`: report
+    /// [`DriverError::SessionNotFound`] (through [`Driver::failure`] too),
+    /// since nothing more can happen on it.
+    fn session_gone(&mut self, session_id: String, out: &mut Vec<Event>) {
+        let err = DriverError::SessionNotFound(session_id.clone());
+        self.missing_session = Some(session_id);
+        self.fail(&err.to_string(), out);
+    }
+
     fn fail(&mut self, message: &str, out: &mut Vec<Event>) {
         self.phase = Phase::Failed;
         self.queued_prompts.clear();
@@ -916,11 +1067,13 @@ impl AcpDriver {
             return;
         }
         if self.cfg.system_prompt.is_some() && self.cfg.start != Start::Attach && !self.system_prompt {
-            self.fail(
-                "agent doesn't advertise sessionCapabilities.systemPrompt, so it can't take a system prompt",
-                out,
-            );
-            return;
+            // Cursor, Copilot and opencode take no `systemPrompt`.
+            self.injected_prompt = Injection::Yes;
+            out.push(Event::Notice {
+                message:
+                    "The agent takes no system prompt, so it goes ahead of each new session's first prompt"
+                        .into(),
+            });
         }
         self.phase = Phase::Opening;
         let bytes = self.open_session();
@@ -958,17 +1111,17 @@ impl AcpDriver {
         } else {
             Steering::None
         };
-        self.system_prompt = has("systemPrompt");
+        self.system_prompt = has("systemPrompt")
+            || caps
+                .pointer("/_meta/antigravity/systemPrompt/append")
+                .and_then(Value::as_bool)
+                == Some(true);
         self.auth_methods = r
             .get("authMethods")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|m| {
-                let id = m.get("id")?.as_str()?.to_owned();
-                let name = m.get("name").and_then(Value::as_str).unwrap_or(&id).to_owned();
-                Some((id, name))
-            })
+            .filter_map(auth_method)
             .collect();
         self.rebuild_commands();
     }
@@ -995,7 +1148,12 @@ impl AcpDriver {
         });
         out.push(Event::OptionsChanged);
         self.refresh_palette(out);
-        self.set_state(RunState::Idle, None, out);
+        // A prompt the agent asked while `session/load` replayed (Antigravity
+        // 1.5.15 asks a running session's open prompts again) still waits.
+        let blocked = matches!(self.state, Some((RunState::Blocked { .. }, _)));
+        if !blocked || self.permissions.is_empty() {
+            self.set_state(RunState::Idle, None, out);
+        }
         // In order, so a child's announcement precedes its own updates.
         for (sid, msg) in std::mem::take(&mut self.early) {
             if self.session_id.as_deref() == Some(sid.as_str()) || self.subagents.contains_key(&sid) {
@@ -1530,6 +1688,10 @@ impl AcpDriver {
         let Some((id, _)) = &self.open_item else { return };
         match content.get("text").and_then(Value::as_str) {
             Some(text) if content.get("type").and_then(Value::as_str) == Some("text") => {
+                let text = match self.cfg.system_prompt.as_deref() {
+                    Some(system) if kind == ItemKind::UserMessage => strip_system_prompt(system, text),
+                    _ => text,
+                };
                 self.items.delta(id.clone(), text.to_owned(), out);
             }
             // Images, audio and resources ride along as updates to the item.
@@ -2408,6 +2570,10 @@ impl Driver for AcpDriver {
         serde_json::to_value(self).ok()
     }
 
+    fn failure(&self) -> Option<DriverError> {
+        self.missing_session.clone().map(DriverError::SessionNotFound)
+    }
+
     /// The ACP entry point. Resume happens in-protocol ([`Start::Resume`]),
     /// so `resume` doesn't change the command line.
     fn launch(&self, _resume: Option<&str>) -> LaunchSpec {
@@ -2512,9 +2678,11 @@ impl Driver for AcpDriver {
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter(|v| v.get("type").and_then(Value::as_str) == Some("user.message"))
             .filter_map(|v| {
-                v.pointer("/data/content")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
+                let text = v.pointer("/data/content").and_then(Value::as_str)?;
+                Some(match self.cfg.system_prompt.as_deref() {
+                    Some(system) => strip_system_prompt(system, text).to_owned(),
+                    None => text.to_owned(),
+                })
             })
             .collect();
     }
@@ -2751,12 +2919,8 @@ impl AcpDriver {
                     return Err(self.unsupported("fork"));
                 }
                 let sid = self.require_session()?;
-                let cwd = self.cfg.cwd.clone();
-                Ok(self.request(
-                    "session/fork",
-                    json!({ "sessionId": sid, "cwd": cwd, "mcpServers": self.mcp_servers() }),
-                    Pending::Fork,
-                ))
+                let params = self.session_params(Some(&sid));
+                Ok(self.request("session/fork", params, Pending::Fork))
             }
             Command::Compact { hint } => self.slash(
                 &["compact", "summarize", "compress"],
@@ -2775,10 +2939,20 @@ impl AcpDriver {
             Command::Review => self.slash(&["review"], "", "review"),
             Command::Shell { .. } => Err(self.unsupported("shell commands")),
             Command::Invoke { name, args } => self.invoke(&name, &args),
+            Command::Authenticate { method_id } => {
+                if self.phase == Phase::Initializing || self.phase == Phase::Failed {
+                    return Err(DriverError::NotStarted);
+                }
+                if !self.auth_methods.iter().any(|m| m.id == method_id) {
+                    return Err(DriverError::InvalidOption(method_id));
+                }
+                Ok(self.authenticate(&method_id))
+            }
             // ACP agents push commands, options and usage as they change;
             // there is nothing to ask for.
             Command::Refresh => Ok(Vec::new()),
             Command::Handoff { .. } => Err(self.unsupported("handoff without a relaunch")),
+            Command::SwitchAccount { .. } => Err(self.unsupported("an account switch without a relaunch")),
             Command::SetOption { id, value } => self.set_option(id, value),
             Command::AnswerPermission {
                 request_id,
@@ -2823,6 +2997,33 @@ fn prompt_blocks(text: &str, attachments: &[Attachment]) -> Vec<Value> {
         prompt.push(json!({ "type": "image", "mimeType": a.media_type, "data": a.data }));
     }
     prompt
+}
+
+/// Whether the launch system prompt goes ahead of a new session's first
+/// prompt, for agents that take no `systemPrompt`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Injection {
+    /// The agent takes `systemPrompt`, or there is none.
+    #[default]
+    No,
+    /// It goes in a prompt, and the session has had it.
+    Yes,
+    /// It goes in a prompt, and the next `session/prompt` carries it.
+    Due,
+}
+
+/// A new session's first prompt text, with the launch system prompt ahead
+/// of it, for agents that take no `systemPrompt`.
+fn inject_system_prompt(system: &str, text: &str) -> String {
+    format!("<system-prompt>\n{system}\n</system-prompt>\n\n{text}")
+}
+
+/// `text` without the system prompt [`inject_system_prompt`] put ahead of
+/// it, so a replayed or repeated first prompt shows as the user wrote it.
+fn strip_system_prompt<'a>(system: &str, text: &'a str) -> &'a str {
+    let head = inject_system_prompt(system, "");
+    text.strip_prefix(head.as_str()).unwrap_or(text)
 }
 
 /// `native` holds the prompt's image refs ([`image::native`]).

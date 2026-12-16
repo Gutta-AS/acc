@@ -3,9 +3,21 @@
 version = 4
 
 [[package]]
+name = "acc-accounts"
+version = "0.8.0"
+dependencies = [
+ "acc-core",
+ "base64",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "acc-cli"
 version = "0.8.0"
 dependencies = [
+ "acc-accounts",
  "acc-core",
  "acc-ssh",
  "serde_json",
@@ -28,6 +40,7 @@ dependencies = [
 name = "acc-ffi"
 version = "0.8.0"
 dependencies = [
+ "acc-accounts",
  "acc-core",
  "acc-loadout",
  "acc-ssh",
@@ -76,6 +89,7 @@ dependencies = [
 name = "acc-wasm"
 version = "0.8.0"
 dependencies = [
+ "acc-accounts",
  "acc-core",
  "acc-loadout",
  "js-sys",

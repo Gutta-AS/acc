@@ -24,6 +24,7 @@ into ordinary ACC sessions.
 |---|---|
 | `crates/acc-core` | Sans-IO core: harness catalogue, drivers, event stream, commands/options, live sessions (`live`) and detached sessions (`session`: launch, attach with replay, transcript, permissions, snapshots), typed items and diffs, detached-session and fan-in scripts, and across harnesses: one permission policy, a git worktree per session, per-turn checkpoints of the files with rewind, handoff to another harness, usage added up per account and day, and host-side events while no client is connected. Feature `drivers` (default) is the driver side; without it the crate is the host side alone (harness catalogue, detached-session scripts, sandboxing, worktrees, watch), for embedders that provision workspaces but never drive an agent |
 | `crates/acc-loadout` | Skills and MCP servers in every harness's own places (sans-IO scripts and pure functions, depends on `acc-core`). `acc-ffi` and `acc-wasm` include it by default; `--no-default-features` leaves it out |
+| `crates/acc-accounts` | Accounts for every harness: whether each one on a host is signed in, as whom and on which plan (offline, no secrets printed), signing in and out with the harness's own commands, and account profiles (`~/.acc/a/<harness>/<name>`) that a session runs under with `LaunchRequest::account` and moves between with `Command::SwitchAccount`. Sans-IO scripts and pure functions like `acc-loadout`; `acc-ffi` and `acc-wasm` include it by default (feature `accounts`) |
 | `crates/acc-ssh` | Daemonless SSH transport (pure-Rust russh): run any driver on a host over plain SSH, surviving dropped connections; `generate_key` for a key of the embedder's own, and `Host::local` (feature `local`) for this machine's sessions with `sh` instead of SSH. Feature `drivers` (default) adds `Session`; without it the crate is `Host` and `Detached` alone |
 | `crates/acc-ffi` | UniFFI bindings for Swift and Kotlin (`staticlib` + `cdylib`): the live `Session`, SSH sessions, and the detached-session byte pump (`AccSession`, `AccFanIn` and the host scripts) |
 | `crates/acc-wasm` | wasm-bindgen bindings for browsers and Node: the same objects and functions as `acc-ffi` except the SSH transport (a test keeps them in step), records as plain JS objects in the core's serde shapes, bytes as `Uint8Array` |
@@ -37,6 +38,10 @@ cargo test --workspace
 
 # What can ACC drive on this machine?
 cargo run -q -p acc-cli -- doctor
+
+# Which harnesses are signed in, here or on a host?
+cargo run -q -p acc-cli -- accounts
+cargo run -q -p acc-cli -- accounts --ssh user@host
 
 # Start Claude Code detached on a host, nothing installed there:
 cargo run -q -p acc-cli -- script launch claude s1 ~/project | ssh host sh
@@ -101,10 +106,20 @@ the one on `PATH`). `:help` lists the commands: `:answer allow` for a permission
 `:interrupt`, `:compact`, `:new`, `:fork`, `:refresh`, `:set model <m>`, `:invoke <name>`,
 `:commands`, `:options`. Ctrl-D ends the session after the current turn.
 
+The launch takes what an app's launch request does: `--permission` (Claude permission mode, Codex
+profile or approval policy, Cursor `yolo`, opencode `auto`, Copilot `allow_all`), `--agent` (a
+Copilot persona), `--system-prompt TEXT` (appended to the harness's own),
+`--deny-instead-of-prompting` (Claude denies tool calls that would wait on a prompt) and
+`--worktree NAME`, which runs it in git worktree `~/.acc/w/NAME` on branch `acc/NAME`, made from
+the directory's repository (or reused). `acc decode <harness>` reads a harness's output, such as a
+session log, on stdin and prints its events as NDJSON.
+
 ```sh
 acc run claude ~/project
 echo "Reply with: hello from acc" | acc run claude .    # one-shot smoke test
 acc run codex . --model gpt-5.5 --json
+acc run claude . --worktree fix-login --permission acceptEdits --system-prompt "Be terse."
+acc decode agy < out.ndjson
 ```
 
 **On another machine, over SSH.** Add `--ssh [user@]host[:port]` and the harness runs detached
@@ -118,6 +133,7 @@ acc run claude ~/project --ssh me@devbox            # prints the id to rejoin wi
 acc ssh-sessions me@devbox                          # detached sessions on that host
 acc run claude --ssh me@devbox --attach <id>        # rejoin, from the laptop or anywhere
 acc ssh-sessions me@devbox --stop <id> --prune      # stop one, clean up ended ones
+acc ssh-sessions me@devbox --revive <id>            # start an ended one again, resuming it
 ```
 
 **Sandbox it.** `--sandbox` confines the harness with Seatbelt on macOS and bubblewrap on Linux,

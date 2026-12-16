@@ -68,6 +68,13 @@ pub enum Command {
         name: String,
         args: String,
     },
+    /// Log in with one of the methods of [`crate::Event::AuthRequired`]
+    /// (ACP `authenticate`); the session opens once the agent accepts it.
+    /// Some methods open a browser on the agent's host (Cursor
+    /// `cursor_login`). Only ACP agents take it.
+    Authenticate {
+        method_id: String,
+    },
     Refresh,
     /// Continue the conversation in another harness, on the same directory:
     /// a detached session answers with [`crate::session::Outbound::Relaunch`],
@@ -77,6 +84,16 @@ pub enum Command {
         harness: crate::harness::Harness,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
+    },
+    /// Continue the conversation in the same harness under another account
+    /// profile (`None`: its default login), for when one account's quota
+    /// runs out: a detached session answers with
+    /// [`crate::session::Outbound::Relaunch`] that resumes the harness's
+    /// own session where it can. acc never switches by itself; the client
+    /// decides (see `acc-accounts`). Drivers alone can't.
+    SwitchAccount {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
     },
 }
 

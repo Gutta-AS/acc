@@ -24,6 +24,10 @@ test('makes session ids and lists the harnesses', () => {
     harnesses().map((h) => h.harness),
     ['claude', 'codex', 'cursor', 'copilot', 'pi', 'opencode', 'antigravity'],
   )
+  assert.deepStrictEqual(
+    harnesses().find((h) => h.harness === 'cursor').programs,
+    ['agent', 'cursor-agent', 'grok'],
+  )
 })
 
 test('errors carry the kind as code', () => {
