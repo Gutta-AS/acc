@@ -81,6 +81,15 @@ impl Remote {
             .ok_or_else(|| format!("no session {id:?} on the host (see acc ssh-sessions)"))
     }
 
+    /// Runs `script` on the host and returns its stdout.
+    pub fn exec(&self, script: &str) -> Result<String, String> {
+        let out = self
+            .rt
+            .block_on(self.host.exec(script, b""))
+            .map_err(|e| e.to_string())?;
+        Ok(out.stdout_str())
+    }
+
     /// Absolute path of `cwd` on the host (relative paths are from `$HOME`).
     pub fn resolve_cwd(&self, cwd: &str) -> Result<String, String> {
         let script = format!("cd {} && pwd", acc_core::shell::quote(cwd));

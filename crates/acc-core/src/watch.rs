@@ -116,6 +116,10 @@ function field(k,   m) {
   } else {
     if ($0 ~ /"method": *"session\/request_permission"/) {
       st = "blocked"; kind = "permission"; det = field("title")
+    } else if ($0 ~ /"method": *"elicitation\/create"/) {
+      if ($0 !~ /"mode": *"/ || $0 ~ /"mode": *"form"/) { st = "blocked"; kind = "question"; det = field("message") }
+    } else if ($0 ~ /"stopReason": *"error"/) {
+      st = "error"
     } else if ($0 ~ /"stopReason": *"/ && $0 !~ /"stopReason": *"cancelled"/) {
       st = "done"
     }
@@ -396,6 +400,31 @@ mod sh_tests {
         let (events, home) = follow("pi", Harness::Pi, pi, None);
         assert!(events.iter().any(|e| e.state == HostState::Blocked), "{events:?}");
         assert!(events.iter().any(|e| e.state == HostState::Done), "{events:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn acp_questions_block_and_failed_turns_are_errors() {
+        let agy = include_str!("../tests/fixtures/acp/antigravity-1.5.25.out.ndjson");
+        let (events, home) = follow("agy", Harness::Antigravity, agy, None);
+        let question = events
+            .iter()
+            .find(|e| e.kind == Some(BlockKind::Question))
+            .unwrap_or_else(|| panic!("the ask_question form blocks: {events:?}"));
+        assert_eq!(question.state, HostState::Blocked);
+        assert_eq!(question.detail.as_deref(), Some("The agent has a question."));
+        let _ = std::fs::remove_dir_all(&home);
+
+        // A URL elicitation is declined at once, so nothing waits on it.
+        let log = concat!(
+            r#"{"jsonrpc":"2.0","id":3,"method":"elicitation/create","params":{"mode":"url","sessionId":"s1","message":"Log in","url":"https://x","elicitationId":"e"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"error","error":{"code":-32603,"message":"Provider unavailable"}}}"#,
+            "\n",
+        );
+        let (events, home) = follow("acp-error", Harness::Opencode, log, None);
+        let states: Vec<_> = events.iter().map(|e| e.state).collect();
+        assert_eq!(states, [HostState::Error, HostState::Exited], "{events:?}");
         let _ = std::fs::remove_dir_all(&home);
     }
 }
