@@ -2987,6 +2987,32 @@ fn system_prompt_goes_in_the_first_prompt_when_the_agent_cant_take_it() {
 }
 
 #[test]
+fn a_first_slash_command_stays_a_command_and_the_system_prompt_waits() {
+    let mut cfg = AcpConfig::new("/tmp", Start::New);
+    cfg.system_prompt = Some("Be brief.".into());
+    let mut d = AcpDriver::new(Harness::Opencode, cfg);
+    let init = one(&d.handshake());
+    feed(&mut d, &[result(init["id"].clone(), init_result(json!({})))]);
+    let new = one(&d.poll_transmit());
+    feed(
+        &mut d,
+        &[result(new["id"].clone(), opencode_session("s1", "mock/mock-1"))],
+    );
+    let _ = d.poll_transmit();
+    let c = one(&d.command(Command::Compact { hint: None }).expect("compact"));
+    assert_eq!(c["params"]["prompt"][0]["text"], "/compact");
+    feed(
+        &mut d,
+        &[result(c["id"].clone(), json!({ "stopReason": "end_turn" }))],
+    );
+    let first = one(&d.command(Command::prompt("hi")).expect("prompt"));
+    assert_eq!(
+        first["params"]["prompt"][0]["text"],
+        "<system-prompt>\nBe brief.\n</system-prompt>\n\nhi"
+    );
+}
+
+#[test]
 fn a_replayed_first_prompt_hides_the_injected_system_prompt() {
     let mut cfg = AcpConfig::new(
         "/tmp",
@@ -3759,4 +3785,33 @@ fn a_session_lost_while_open_is_reported_as_not_found() {
         }]
     );
     assert_eq!(d.failure(), None);
+}
+
+#[test]
+fn a_prompt_to_the_session_new_just_closed_does_not_lose_the_new_one() {
+    let caps = json!({ "sessionCapabilities": { "close": {} } });
+    let mut d = ready_opencode(caps);
+    let msgs = sent(&d.command(Command::New).expect("new"));
+    assert_eq!(msgs[0]["method"], "session/close");
+    // Sent before session/new answers, so it still goes to the closed s1.
+    let prompt = one(&d.command(Command::prompt("go")).expect("prompt"));
+    assert_eq!(prompt["params"]["sessionId"], "s1");
+    feed(
+        &mut d,
+        &[
+            result(msgs[0]["id"].clone(), json!({})),
+            error_reply(prompt["id"].clone(), -32002, "Resource not found: s1"),
+            result(msgs[1]["id"].clone(), opencode_session("s2", "mock/mock-1")),
+        ],
+    );
+    assert_eq!(d.failure(), None);
+    let next = one(&d.command(Command::prompt("again")).expect("prompt"));
+    assert_eq!(next["params"]["sessionId"], "s2");
+    // Once s2 is open, -32002 for it is a lost session again.
+    let events = feed(
+        &mut d,
+        &[error_reply(next["id"].clone(), -32002, "Resource not found: s2")],
+    );
+    assert!(states(&events).contains(&RunState::Error));
+    assert_eq!(d.failure(), Some(DriverError::SessionNotFound("s2".into())));
 }

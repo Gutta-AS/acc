@@ -312,10 +312,8 @@ impl Detached {
     #[cfg(feature = "drivers")]
     pub async fn write_spec(&self, spec: &acc_core::session::SessionSpec) -> Result<()> {
         // The script fails only when the directory is missing.
-        self.host
-            .exec(&self.dir.write_spec_script(&spec.to_json()), b"")
-            .await
-            .map(drop)
+        let exec = self.dir.write_spec_exec(&spec.to_json());
+        self.host.exec(&exec.script, &exec.stdin).await.map(drop)
     }
 
     pub async fn status(&self) -> Result<Status> {
