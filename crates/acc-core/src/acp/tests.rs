@@ -2485,14 +2485,154 @@ fn system_prompt_on_resume_and_not_without_one() {
 }
 
 #[test]
-fn system_prompt_fails_the_session_when_the_agent_cant_take_it() {
+fn system_prompt_rides_on_fork_and_antigravity_meta_counts() {
+    let mut cfg = AcpConfig::new("/tmp", Start::New);
+    cfg.system_prompt = Some("Be brief.".into());
+    let mut d = AcpDriver::new(Harness::Antigravity, cfg);
+    let init = one(&d.handshake());
+    // agy 1.5.25 advertises it only under `_meta.antigravity`.
+    let events = feed(
+        &mut d,
+        &[result(
+            init["id"].clone(),
+            init_result(json!({
+                "sessionCapabilities": { "fork": {} },
+                "_meta": { "antigravity": { "systemPrompt": { "append": true } } },
+            })),
+        )],
+    );
+    assert!(!events.iter().any(|e| matches!(e, Event::Notice { .. })));
+    let new = one(&d.poll_transmit());
+    assert_eq!(new["params"]["systemPrompt"]["content"][0]["text"], "Be brief.");
+    feed(
+        &mut d,
+        &[result(new["id"].clone(), antigravity_session("s1", "default"))],
+    );
+    let _ = d.poll_transmit();
+    let fork = one(&d.command(Command::Fork).expect("fork"));
+    assert_eq!(fork["method"], "session/fork");
+    assert_eq!(fork["params"]["sessionId"], "s1");
+    assert_eq!(fork["params"]["systemPrompt"]["mode"], "append");
+    // The prompt itself carries nothing extra.
+    let prompt = one(&d.command(Command::prompt("hi")).expect("prompt"));
+    assert_eq!(prompt["params"]["prompt"][0]["text"], "hi");
+}
+
+#[test]
+fn system_prompt_goes_in_the_first_prompt_when_the_agent_cant_take_it() {
     let mut cfg = AcpConfig::new("/tmp", Start::New);
     cfg.system_prompt = Some("Be brief.".into());
     let mut d = AcpDriver::new(Harness::Opencode, cfg);
     let init = one(&d.handshake());
-    let events = feed(&mut d, &[result(init["id"].clone(), init_result(json!({})))]);
-    assert!(states(&events).contains(&RunState::Error));
-    assert!(d.poll_transmit().is_empty());
+    let events = feed(
+        &mut d,
+        &[result(
+            init["id"].clone(),
+            init_result(json!({ "sessionCapabilities": { "fork": {} } })),
+        )],
+    );
+    assert!(!states(&events).contains(&RunState::Error));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Notice { message } if message.contains("system prompt")))
+    );
+    let new = one(&d.poll_transmit());
+    assert_eq!(new["method"], "session/new");
+    assert!(new["params"].get("systemPrompt").is_none());
+    // A prompt sent before the session opens is the first one, too.
+    assert!(d.command(Command::prompt("hi")).expect("queued").is_empty());
+    feed(
+        &mut d,
+        &[result(new["id"].clone(), opencode_session("s1", "mock/mock-1"))],
+    );
+    let first = sent(&d.poll_transmit())
+        .into_iter()
+        .find(|m| m["method"] == "session/prompt")
+        .expect("first prompt");
+    let injected = "<system-prompt>\nBe brief.\n</system-prompt>\n\nhi";
+    assert_eq!(first["params"]["prompt"][0]["text"], injected);
+    // The user sees what they wrote, even if the agent repeats it.
+    let mut events = d.take_events();
+    events.extend(feed(
+        &mut d,
+        &[
+            update("s1", text_chunk("user_message_chunk", injected)),
+            result(first["id"].clone(), json!({ "stopReason": "end_turn" })),
+        ],
+    ));
+    assert_eq!(prompts(&events), [("prompt-1".to_owned(), "hi".to_owned())]);
+    // Only the first prompt carries it; a fork keeps its history, so it doesn't either.
+    let second = one(&d.command(Command::prompt("more")).expect("prompt"));
+    assert_eq!(second["params"]["prompt"][0]["text"], "more");
+    feed(
+        &mut d,
+        &[result(second["id"].clone(), json!({ "stopReason": "end_turn" }))],
+    );
+    let fork = one(&d.command(Command::Fork).expect("fork"));
+    assert!(fork["params"].get("systemPrompt").is_none());
+    feed(
+        &mut d,
+        &[result(fork["id"].clone(), opencode_session("s2", "mock/mock-1"))],
+    );
+    let _ = d.poll_transmit();
+    let in_fork = one(&d.command(Command::prompt("forked")).expect("prompt"));
+    assert_eq!(in_fork["params"]["prompt"][0]["text"], "forked");
+    feed(
+        &mut d,
+        &[result(in_fork["id"].clone(), json!({ "stopReason": "end_turn" }))],
+    );
+    // /new opens a fresh session, whose first prompt carries it again.
+    let new = one(&d.command(Command::New).expect("new"));
+    feed(
+        &mut d,
+        &[result(new["id"].clone(), opencode_session("s3", "mock/mock-1"))],
+    );
+    let _ = d.poll_transmit();
+    let again = one(&d.command(Command::prompt("x")).expect("prompt"));
+    assert_eq!(
+        again["params"]["prompt"][0]["text"],
+        "<system-prompt>\nBe brief.\n</system-prompt>\n\nx"
+    );
+}
+
+#[test]
+fn a_replayed_first_prompt_hides_the_injected_system_prompt() {
+    let mut cfg = AcpConfig::new(
+        "/tmp",
+        Start::Resume {
+            session_id: "s9".into(),
+        },
+    );
+    cfg.system_prompt = Some("Be brief.".into());
+    let mut d = AcpDriver::new(Harness::Cursor, cfg);
+    let init = one(&d.handshake());
+    feed(
+        &mut d,
+        &[result(
+            init["id"].clone(),
+            init_result(json!({ "loadSession": true })),
+        )],
+    );
+    let load = one(&d.poll_transmit());
+    assert!(load["params"].get("systemPrompt").is_none());
+    let events = feed(
+        &mut d,
+        &[
+            update(
+                "s9",
+                text_chunk(
+                    "user_message_chunk",
+                    "<system-prompt>\nBe brief.\n</system-prompt>\n\nhi",
+                ),
+            ),
+            result(load["id"].clone(), json!({})),
+        ],
+    );
+    assert_eq!(prompts(&events), [("item-1".to_owned(), "hi".to_owned())]);
+    // A loaded session had its first prompt already.
+    let prompt = one(&d.command(Command::prompt("next")).expect("prompt"));
+    assert_eq!(prompt["params"]["prompt"][0]["text"], "next");
 }
 
 /// The `native` of item `id`'s start.
@@ -2859,4 +2999,231 @@ fn updates_of_an_unannounced_session_are_ignored() {
         !ev.iter().any(|e| matches!(e, Event::ItemStarted { .. })),
         "{ev:#?}"
     );
+}
+
+fn error_reply(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// A resuming driver that has sent `session/load` (or `session/resume`).
+fn resuming(harness: Harness, caps: Value) -> (AcpDriver, Value) {
+    let mut d = driver(
+        harness,
+        Start::Resume {
+            session_id: "gone".into(),
+        },
+    );
+    d.handshake();
+    feed(&mut d, &[result("acc-0", init_result(caps))]);
+    let open = one(&d.poll_transmit());
+    (d, open)
+}
+
+#[test]
+fn a_session_the_agent_does_not_have_is_reported_as_not_found() {
+    // Antigravity 1.5.15 answers an unknown id with -32002.
+    for (caps, method) in [
+        (json!({ "loadSession": true }), "session/load"),
+        (
+            json!({ "sessionCapabilities": { "resume": {} } }),
+            "session/resume",
+        ),
+    ] {
+        let (mut d, open) = resuming(Harness::Antigravity, caps);
+        assert_eq!(open["method"], method);
+        let events = feed(
+            &mut d,
+            &[error_reply(
+                open["id"].clone(),
+                -32002,
+                "Resource not found: gone",
+            )],
+        );
+        let Some(Event::StateChanged(s)) = events.first() else {
+            panic!("{events:?}")
+        };
+        assert_eq!(s.state, RunState::Error);
+        assert_eq!(s.message.as_deref(), Some("the harness has no session gone"));
+        assert_eq!(d.failure(), Some(DriverError::SessionNotFound("gone".into())));
+        assert!(!d.replaying);
+        // It survives a snapshot.
+        let back: AcpDriver = serde_json::from_value(d.snapshot().expect("snapshot")).expect("restore");
+        assert_eq!(back.failure(), d.failure());
+    }
+
+    // Other errors (and Antigravity before 1.5.15, which said -32603) stay generic.
+    let (mut d, open) = resuming(Harness::Antigravity, json!({ "loadSession": true }));
+    let events = feed(
+        &mut d,
+        &[error_reply(open["id"].clone(), -32603, "Internal error")],
+    );
+    assert_eq!(states(&events), [RunState::Error]);
+    assert_eq!(d.failure(), None);
+    // -32002 for a new session isn't about a session to resume.
+    let mut d = driver(Harness::Antigravity, Start::New);
+    d.handshake();
+    feed(&mut d, &[result("acc-0", init_result(json!({})))]);
+    let new = one(&d.poll_transmit());
+    feed(&mut d, &[error_reply(new["id"].clone(), -32002, "nope")]);
+    assert_eq!(d.failure(), None);
+}
+
+#[test]
+fn a_prompt_asked_again_while_loading_still_waits_after_the_reply() {
+    // Antigravity 1.5.15 replays history, asks the running session's open
+    // prompts again, and only then answers `session/load`.
+    let (mut d, open) = resuming(Harness::Antigravity, json!({ "loadSession": true }));
+    let events = feed(
+        &mut d,
+        &[
+            update("gone", text_chunk("user_message_chunk", "clean up")),
+            update(
+                "gone",
+                json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "rm -rf build", "kind": "execute" }),
+            ),
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+            "sessionId": "gone", "toolCall": { "toolCallId": "t1", "title": "rm -rf build", "kind": "execute" },
+            "options": [{ "optionId": "allow-once", "name": "Allow", "kind": "allow_once" }] } }),
+            result(open["id"].clone(), antigravity_session("gone", "default")),
+        ],
+    );
+    assert_eq!(
+        states(&events),
+        [RunState::Blocked {
+            kind: BlockKind::Permission
+        }],
+        "the replay is not live work and the reply doesn't clear the prompt"
+    );
+    assert!(events.iter().any(|e| matches!(e, Event::SessionStarted { .. })));
+    let answer = one(&d
+        .command(Command::AnswerPermission {
+            request_id: "7".into(),
+            option_id: "allow-once".into(),
+        })
+        .expect("answer"));
+    assert_eq!(answer["id"], 7);
+    assert_eq!(answer["result"]["outcome"]["optionId"], "allow-once");
+
+    // Without a prompt waiting, the reply leaves the session idle.
+    let (mut d, open) = resuming(Harness::Antigravity, json!({ "loadSession": true }));
+    let events = feed(
+        &mut d,
+        &[
+            update("gone", text_chunk("user_message_chunk", "hi")),
+            result(open["id"].clone(), antigravity_session("gone", "default")),
+        ],
+    );
+    assert_eq!(states(&events), [RunState::Idle]);
+}
+
+/// An open Antigravity session `s1`: config options for mode, legacy
+/// `modes`/`models` when `legacy`.
+fn open_antigravity_with(legacy: bool) -> AcpDriver {
+    let mut d = driver(Harness::Antigravity, Start::New);
+    let init = one(&d.handshake());
+    feed(&mut d, &[result(init["id"].clone(), init_result(json!({})))]);
+    let new = one(&d.poll_transmit());
+    let session = if legacy {
+        json!({ "sessionId": "s1",
+            "modes": { "currentModeId": "default",
+                "availableModes": [{ "id": "default", "name": "Default" }, { "id": "auto", "name": "Auto" }] },
+            "models": { "currentModelId": "m1",
+                "availableModels": [{ "modelId": "m1" }, { "modelId": "m2" }] } })
+    } else {
+        antigravity_session("s1", "default")
+    };
+    feed(&mut d, &[result(new["id"].clone(), session)]);
+    d.poll_transmit();
+    d
+}
+
+fn set_option(d: &mut AcpDriver, id: OptionId, value: &str) -> Value {
+    one(&d
+        .command(Command::SetOption {
+            id,
+            value: value.into(),
+        })
+        .expect("set"))
+}
+
+#[test]
+fn a_session_lost_while_open_is_reported_as_not_found() {
+    // Antigravity 1.5.23 checks the session first and answers -32002 for one
+    // it doesn't have (it used to say -32602, like a bad prompt or option).
+    type Send = fn(&mut AcpDriver) -> Value;
+    let cases: [(bool, &str, Send); 4] = [
+        (false, "session/prompt", |d| {
+            one(&d.command(Command::prompt("go")).expect("prompt"))
+        }),
+        (false, "session/set_config_option", |d| {
+            set_option(d, OptionId::Mode, "auto")
+        }),
+        (true, "session/set_mode", |d| {
+            set_option(d, OptionId::Mode, "auto")
+        }),
+        (true, "session/set_model", |d| {
+            set_option(d, OptionId::Model, "m2")
+        }),
+    ];
+    for (legacy, method, send) in cases {
+        let mut d = open_antigravity_with(legacy);
+        let req = send(&mut d);
+        assert_eq!(req["method"], method);
+        let events = feed(
+            &mut d,
+            &[error_reply(req["id"].clone(), -32002, "Resource not found: s1")],
+        );
+        let errors: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::StateChanged(s) => Some((s.state.clone(), s.message.clone())),
+                _ => None,
+            })
+            .filter(|(s, _)| *s == RunState::Error)
+            .collect();
+        assert_eq!(
+            errors,
+            [(RunState::Error, Some("the harness has no session s1".to_owned()))],
+            "{method}: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Notice { .. })),
+            "{method}: not a rejected option: {events:?}"
+        );
+        assert_eq!(
+            events.last() == Some(&Event::TurnCompleted),
+            method == "session/prompt",
+            "{method}: {events:?}"
+        );
+        assert_eq!(
+            d.failure(),
+            Some(DriverError::SessionNotFound("s1".into())),
+            "{method}"
+        );
+        let back: AcpDriver = serde_json::from_value(d.snapshot().expect("snapshot")).expect("restore");
+        assert_eq!(back.failure(), d.failure());
+    }
+
+    // -32602 (Antigravity before 1.5.23) stays a failed prompt or a
+    // rejected option.
+    let mut d = open_antigravity_with(false);
+    let prompt = one(&d.command(Command::prompt("go")).expect("prompt"));
+    let events = feed(
+        &mut d,
+        &[error_reply(prompt["id"].clone(), -32602, "Invalid params")],
+    );
+    assert!(states(&events).contains(&RunState::Error));
+    assert_eq!(d.failure(), None);
+    let set = set_option(&mut d, OptionId::Mode, "auto");
+    let events = feed(
+        &mut d,
+        &[error_reply(set["id"].clone(), -32602, "Invalid params")],
+    );
+    assert_eq!(
+        events,
+        [Event::Notice {
+            message: "Couldn't change the setting: Invalid params".into()
+        }]
+    );
+    assert_eq!(d.failure(), None);
 }
