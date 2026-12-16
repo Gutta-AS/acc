@@ -593,6 +593,8 @@ mod tests {
     #[test]
     fn launch_attach_feed_round_trip_through_ffi_types() {
         let req = AccLaunchRequest {
+            account: None,
+            allow_account_switch: false,
             sandbox: None,
             require_sandbox: false,
             deny_instead_of_prompting: false,
@@ -641,6 +643,8 @@ mod tests {
     #[test]
     fn event_json_is_opt_in() {
         let req = AccLaunchRequest {
+            account: None,
+            allow_account_switch: false,
             sandbox: None,
             require_sandbox: false,
             deny_instead_of_prompting: false,
@@ -698,6 +702,8 @@ mod tests {
             headers: HashMap::new(),
         };
         let req = |spend_cap, mcp_servers| AccLaunchRequest {
+            account: None,
+            allow_account_switch: false,
             sandbox: None,
             require_sandbox: false,
             deny_instead_of_prompting: false,
@@ -770,6 +776,8 @@ mod tests {
     #[test]
     fn images_cross_as_bytes_and_oversized_ones_are_rejected() {
         let req = AccLaunchRequest {
+            account: None,
+            allow_account_switch: false,
             sandbox: None,
             require_sandbox: false,
             deny_instead_of_prompting: false,
@@ -831,6 +839,8 @@ mod tests {
     fn subagents_cross_the_ffi() {
         const SUB: &[u8] = include_bytes!("../../acc-core/tests/fixtures/claude/subagents.ndjson");
         let req = AccLaunchRequest {
+            account: None,
+            allow_account_switch: false,
             sandbox: None,
             require_sandbox: false,
             deny_instead_of_prompting: false,
@@ -884,6 +894,8 @@ mod tests {
     fn snapshots_restore_through_ffi() {
         let s = AccSession::launch(
             AccLaunchRequest {
+                account: None,
+                allow_account_switch: false,
                 sandbox: None,
                 require_sandbox: false,
                 deny_instead_of_prompting: false,
@@ -931,6 +943,8 @@ mod tests {
             include_bytes!("../../acc-core/tests/fixtures/claude/background-agent-wakes.ndjson");
         let s = AccSession::launch(
             AccLaunchRequest {
+                account: None,
+                allow_account_switch: false,
                 sandbox: None,
                 require_sandbox: false,
                 deny_instead_of_prompting: false,
@@ -979,6 +993,8 @@ mod tests {
             .collect();
         let s = AccSession::launch(
             AccLaunchRequest {
+                account: None,
+                allow_account_switch: false,
                 sandbox: None,
                 require_sandbox: false,
                 deny_instead_of_prompting: false,

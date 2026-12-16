@@ -29,8 +29,9 @@
                 │
    bindings: acc-ffi (Swift, Kotlin) · acc-wasm (JS) · acc-node (Node) · acc-cli
 
-acc-loadout sits beside acc-core: skills and MCP config, still sans-IO.
-acc-ffi and acc-wasm include it unless built with `--no-default-features`.
+acc-loadout and acc-accounts sit beside acc-core: skills and MCP config,
+and sign-in and account profiles, still sans-IO. acc-ffi and acc-wasm
+include them unless built with `--no-default-features`.
 ```
 
 **Sans-IO.** Drivers are pure state machines: harness bytes in, `Event`s out; `Command`s in, bytes
@@ -515,6 +516,10 @@ reads the whole filesystem except credentials (`~/.ssh` but its `config` and `kn
 git directory (`git rev-parse --git-common-dir`, so commits from worktrees work), temporary
 directories, package caches and the harness's own state (`sandbox::state_paths`: `~/.claude` and
 `~/.claude.json`, `~/.codex`, `~/.cursor`, `~/.copilot`, `~/.pi`, opencode's XDG directories).
+A session under an account profile (`LaunchRequest::account`) can also write that profile's
+directory, `~/.acc/a/<harness>/<name>`, where its login lives. The harness's own credentials stay
+readable, as they must for it to sign in; only credentials of other tools are hidden. Credential
+environment variables (`ANTHROPIC_API_KEY`, `GH_TOKEN`, ...) pass through unchanged.
 `ssh-agent` and `gh` keep working, so agents can still push and open PRs, and the network stays
 on. `Preset::ReadOnly` drops the workspace. Seatbelt can't nest, so under it Codex gets
 `-c sandbox_mode="danger-full-access"`, Claude `--settings '{"sandbox":{"enabled":false}}'`, Copilot
@@ -586,6 +591,55 @@ Codex (`[mcp_servers.<name>]`), Cursor (`mcp.json`, `url`, `disabled`), Copilot
 (`mcp-config.json`, `type: local`, `tools`), opencode (`opencode.json(c)`, `mcp`, `command` as an
 array, `enabled`) and pi (`~/.pi/agent/mcp.json`, `.pi/mcp.json`, `enabled`, no SSE); Claude's and
 Copilot's files can't keep a disabled server, so `set_enabled` is `Unsupported` there.
+
+**Accounts.** `acc-accounts` owns sign-in, beside the core and in the same script-plus-pure-function
+shape as `acc-loadout`; `acc-ffi` and `acc-wasm` re-export it with the `accounts` feature, on by
+default. acc never switches accounts by itself: it reports, and relaunches when the client asks.
+
+*Status.* `status::status_script` checks every harness in one offline run, each block guarded by
+`command -v` and `timeout 8`, and `status::parse` turns its tab-separated lines into a
+`LoginStatus` per harness (state, method, identity, organization, plan, provider, expiry, which
+credential variables are set, and whether the answer came from a command or from files). Claude
+answers with `claude auth status --json` (older versions: its credential file and the account in
+`.claude.json`), Codex with `codex login status` plus the claims of the `id_token` in `auth.json`,
+pi with `pi auth check --no-refresh --offline` for its default provider, and Antigravity with
+`agy login --status`. Cursor (whose `agent status` asks the network and always exits 0), Copilot
+(no status command; the token is in the keyring, so it is `Unknown` unless `config.json` names a
+user) and opencode (`opencode auth list` can hang; its `opencode.db` is read with `sqlite3
+-readonly`, else the legacy `auth.json`) are read from their files. **No secret leaves the host:**
+scripts print named fields only (`sed`/`awk`, no `jq`), match Codex's status text on the host so a
+redacted key prefix stays there, and print only the payload segment of Codex's `id_token`. The
+shell tests plant canary tokens in fake credential files and assert none reaches stdout.
+
+*Signing in.* `signin::methods` says what each harness offers: a terminal flow
+(`signin::terminal_command`, to run in a PTY on the host, with a device-code or paste-the-URL
+variant for hosts without a browser), a key on stdin (`signin::api_key_script`: Codex
+`login --with-api-key`, Copilot `login --with-token`; the other CLIs store no key that way, so they
+are `Unsupported`), or ACP `authenticate` inside a session. The key travels only as the script's
+stdin, never in a command line, launch env or `spec.json`. `signin::signout_script` runs the
+harness's own logout (Copilot, pi and opencode have none that runs unattended). Clients re-run the
+status script to confirm.
+
+*Profiles.* A profile is a config directory per harness and name, `~/.acc/a/<harness>/<name>/`
+(`harness::profile_dir`), selected with the harness's own variable (`Harness::config_dir_env`:
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CURSOR_CONFIG_DIR`, `COPILOT_HOME`, `PI_CODING_AGENT_DIR`;
+opencode and Antigravity have none known, so they are `Unsupported`). `profile::create_script`
+symlinks every entry of the default home into it except the login files (Claude `.credentials.json`
+and `.claude.json`, Codex and pi `auth.json`, Cursor `auth.json` and `cli-config.json`, Copilot
+`config.json`), so instructions, settings, skills and native sessions stay shared, which also keeps
+`~/.claude` instructions loading under `CLAUDE_CONFIG_DIR` since Claude 2.1.347.
+`LaunchRequest::account` puts the variable in the launch env (a `~/` value is expanded on the
+host), keeps the name in `spec.json`, and revivals and relaunches carry it. `Command::SwitchAccount`
+answers with `Outbound::Relaunch` under the other profile, replacing the session: Claude, Codex and
+pi resume their own session (they find it through the shared links; Claude gets
+`--allow-account-switch` on that relaunch only), while the ACP agents start a new session primed
+with `handoff::primer`, since they keep sessions per config directory. `UsageRecord::profile` lets
+`usage::roll_up` tell apart sessions whose harness names no account, and `headroom::headroom`
+ranks a harness's profiles by the fullest quota window, for a client to offer.
+
+Not yet verified: macOS (whether Claude, Copilot and Cursor get a Keychain entry per profile),
+whether the ACP agents can load a session made under another profile, and opencode's data-directory
+variable.
 
 `detached::fan_in_script` follows any number of logs and transcripts on one SSH channel, tagged per
 file, with byte offsets so a restarted follower resumes without loss; closing the channel takes all

@@ -164,6 +164,12 @@ pub struct CodexDriver {
     commands: Vec<CommandEntry>,
     options: Vec<OptionDef>,
     transmit: Vec<u8>,
+    /// The account id from `account/rateLimits/read` and the plan from
+    /// `account/updated`, for quota updates that don't carry them.
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    plan: Option<String>,
 }
 
 impl Default for CodexDriver {
@@ -199,6 +205,8 @@ impl CodexDriver {
             queued_prompts: Vec::new(),
             commands: Vec::new(),
             options: Vec::new(),
+            account: None,
+            plan: None,
             transmit: Vec::new(),
         };
         d.rebuild_commands();
@@ -358,9 +366,11 @@ impl CodexDriver {
                 out.push(Event::OptionsChanged);
             }
             Req::RateLimits => {
-                let account = owned(&result, "accountId");
+                if let Some(account) = owned(&result, "accountId") {
+                    self.account = Some(account);
+                }
                 if let Some(snapshot) = result.get("rateLimits") {
-                    out.push(Event::Quota(quota(snapshot, account)));
+                    out.push(Event::Quota(self.quota(snapshot)));
                 }
             }
             Req::Skills => {
@@ -581,8 +591,13 @@ impl CodexDriver {
             }
             "account/rateLimits/updated" => {
                 if let Some(snapshot) = p.get("rateLimits") {
-                    out.push(Event::Quota(quota(snapshot, None)));
+                    out.push(Event::Quota(self.quota(snapshot)));
                 }
+            }
+            // The login changed (`{authMode, planType}`): later quota
+            // updates carry the new plan.
+            "account/updated" => {
+                self.plan = owned(&p, "planType");
             }
             "error" if ours => {
                 let msg = p.get("error").and_then(turn_error);
@@ -690,7 +705,6 @@ impl CodexDriver {
             | "hook/started"
             | "hook/completed"
             | "mcpServer/startupStatus/updated"
-            | "account/updated"
             | "app/list/updated"
             | "thread/goal/updated"
             | "thread/goal/cleared"
@@ -1531,6 +1545,7 @@ impl Driver for CodexDriver {
                 }
             }
             Command::Handoff { .. } => Err(unsupported("handoff without a relaunch")),
+            Command::SwitchAccount { .. } => Err(unsupported("an account switch without a relaunch")),
             Command::Refresh => {
                 let mut out = self.request("account/rateLimits/read", Value::Null, Req::RateLimits);
                 self.models.clear();
@@ -1720,6 +1735,18 @@ fn final_text(item: &Value) -> Option<String> {
         _ => None,
     };
     text.filter(|t| !t.is_empty())
+}
+
+impl CodexDriver {
+    /// A quota snapshot, with the account and plan the driver knows when
+    /// the snapshot leaves them out.
+    fn quota(&self, snapshot: &Value) -> Quota {
+        let mut q = quota(snapshot, self.account.clone());
+        if q.plan.is_none() {
+            q.plan.clone_from(&self.plan);
+        }
+        q
+    }
 }
 
 fn quota(snapshot: &Value, account: Option<String>) -> Quota {

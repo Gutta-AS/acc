@@ -27,10 +27,14 @@ use acc_core::state::SessionState;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
+#[cfg(feature = "accounts")]
+pub mod accounts;
 #[cfg(feature = "loadout")]
 pub mod loadout;
 pub mod session;
 
+#[cfg(feature = "accounts")]
+pub use accounts::*;
 #[cfg(feature = "loadout")]
 pub use loadout::*;
 pub use session::*;
@@ -277,12 +281,16 @@ export interface UsageRecord {
   buckets: { start_ms: number; spend: Spend }[];
   quota?: Quota;
   quota_at_ms?: number;
+  /** The account profile the session ran under. */
+  profile?: string;
 }
 
 export interface UsageRollup {
   total: Spend;
   accounts: {
     harness: HarnessId;
+    /** The account profile its sessions ran under; absent for the default login. */
+    profile?: string;
     account: string | null;
     plan: string | null;
     sessions: number;
@@ -341,7 +349,9 @@ export type Command =
   | { type: "answer_permission"; request_id: string; option_id: string }
   | { type: "invoke"; name: string; args: string }
   | { type: "refresh" }
-  | { type: "handoff"; harness: HarnessId; prompt?: string | null };
+  | { type: "handoff"; harness: HarnessId; prompt?: string | null }
+  /** Continue under another account profile (`null`: the default login); a detached session answers with a relaunch. */
+  | { type: "switch_account"; account?: string | null };
 
 export interface CommandEntry {
   name: string;
