@@ -608,6 +608,11 @@ impl AcpDriver {
     /// Params of a `session/new`, `session/load`, `session/resume` or
     /// `session/fork`: the launch system prompt rides along in `append`
     /// mode, unless it goes in the first prompt instead.
+    ///
+    /// Antigravity 1.5.26+ loads the session MCP servers' tools lazily
+    /// (`call_mcp_tool`) unless asked for eager loading in `_meta`. ACC
+    /// doesn't ask: the lazy call names its server and tool apart, while an
+    /// eager one is `mcp_<server>_<tool>`, ambiguous once a name has an `_`.
     fn session_params(&self, session_id: Option<&str>) -> Value {
         let mut p = json!({ "cwd": self.cfg.cwd, "mcpServers": self.mcp_servers() });
         if let Some(id) = session_id {

@@ -486,6 +486,12 @@ value is ever on a command line (the harness's `~` in a session-file argument is
 `Unsupported` instead of dropping it. Stdio servers go everywhere:
 Codex as `config` overrides (one `mcp_servers.<name>` key each, so the user's servers stay) on `thread/start`,
 `resume` and `fork`, and ACP agents the list as `mcpServers` on `session/new`, `load`, `resume` and `fork`.
+Antigravity (1.5.26 and later) loads these servers' tools lazily: the model calls them through one
+`call_mcp_tool` tool (input `ServerName`, `ToolName`, `Arguments`), which ACC shows as a `Tool` item of kind
+`mcp` named `mcp__<server>__<tool>` with the tool's own arguments as its input, in items and permission
+requests alike. ACC doesn't ask for eager loading (`_meta.antigravity.eagerMcpServers`): an eager call is
+named `mcp_<server>_<tool>`, which can't be split back when a name has an underscore, and carries an extra
+`toolSummary` argument.
 pi (0.99 and later) reads no per-launch MCP config, so it loads an extension that registers them for the session:
 the launch script writes it to `~/.acc/pi/session-mcp.ts` (one file for every session), pi gets `-e` with that path
 and the servers as JSON in `ACC_MCP_SERVERS`, and they are `direct`, so the model sees their tools without
