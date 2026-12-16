@@ -75,7 +75,7 @@ channel.onData { bytes in
     channel.write(got.transmit)
     for event in got.events { ui.apply(event) }
 }
-channel.write(try session.send(command: .prompt(text: "hi")))
+channel.write(try session.send(command: .prompt(text: "hi", attachments: [])))
 ```
 
 Or let the library do the SSH too (pure Rust, nothing installed on the host). Sessions survive the
@@ -86,7 +86,7 @@ let host = try SshHost(config: SshConfig(host: "devbox", port: 22, user: "me",
     auth: .privateKey(key: pem, passphrase: nil), hostKey: .fingerprints(fingerprints: [pinned])))
 let session = try await host.launchSession(id: "s1", config: SessionConfig(
     harness: .claude, cwd: "/home/me/project", opening: .new))
-try await session.send(command: .prompt(text: "hi"))
+try await session.send(command: .prompt(text: "hi", attachments: []))
 while true { for event in try await session.nextEvents() { ui.apply(event) } }
 ```
 
@@ -96,22 +96,26 @@ Everything below runs in a plain terminal. Install the CLI once:
 
 ```sh
 cargo install --path crates/acc-cli    # puts `acc` in ~/.cargo/bin
-acc doctor                             # harnesses found here and their versions
+acc doctor                             # harnesses found here, their versions and sign-in
 ```
 
 **Drive a harness.** `acc run <harness> [dir]` starts it headlessly through its ACC driver
 (`claude`, `codex`, `pi`, `cursor`, `copilot`, `opencode`, `agy`). Type prompts; events print as
 readable lines (`--json` prints the raw event stream, `--program PATH` runs another binary than
 the one on `PATH`). `:help` lists the commands: `:answer allow` for a permission prompt,
-`:interrupt`, `:compact`, `:new`, `:fork`, `:refresh`, `:set model <m>`, `:invoke <name>`,
-`:commands`, `:options`. Ctrl-D ends the session after the current turn.
+`:interrupt`, `:compact`, `:new`, `:fork`, `:refresh`, `:set model <m>` (or `effort`, `mode`,
+`permission`), `:invoke <name>`, `:login <method-id>` (an ACP agent's sign-in), `:commands`,
+`:options`. A prompt typed while a turn runs is sent at once; harnesses that can be steered add it
+to that turn (see docs/ARCHITECTURE.md, Steering). Ctrl-D ends the session after the current turn.
 
 The launch takes what an app's launch request does: `--permission` (Claude permission mode, Codex
 profile or approval policy, Cursor `yolo`, opencode `auto`, Copilot `allow_all`), `--agent` (a
 Copilot persona), `--system-prompt TEXT` (appended to the harness's own),
-`--deny-instead-of-prompting` (Claude denies tool calls that would wait on a prompt) and
-`--worktree NAME`, which runs it in git worktree `~/.acc/w/NAME` on branch `acc/NAME`, made from
-the directory's repository (or reused). `acc decode <harness>` reads a harness's output, such as a
+`--deny-instead-of-prompting` (Claude denies tool calls that would wait on a prompt),
+`--ask-for-plan` (asks the agent to keep a to-do list; its progress, such as `3/7 · step`, shows
+beside the state), `--account NAME` (an account profile, see below) and `--worktree NAME`, which
+runs it in git worktree `~/.acc/w/NAME` on branch `acc/NAME`, made from the directory's
+repository (or reused). `acc decode <harness>` reads a harness's output, such as a
 session log, on stdin and prints its events as NDJSON.
 
 ```sh
@@ -120,6 +124,19 @@ echo "Reply with: hello from acc" | acc run claude .    # one-shot smoke test
 acc run codex . --model gpt-5.5 --json
 acc run claude . --worktree fix-login --permission acceptEdits --system-prompt "Be terse."
 acc decode agy < out.ndjson
+```
+
+**Accounts.** `acc accounts` shows which harnesses are signed in, as whom and on which plan
+(offline, no secrets printed; `--ssh` for a host). `acc accounts login <harness>` and `logout` run
+the harness's own sign-in (`--headless` for a device code or URL to open elsewhere). An account
+profile is a second login for a harness: `acc accounts profile add <harness> <name>` makes
+`~/.acc/a/<harness>/<name>`, `--profile NAME` signs it in, and `acc run <harness> --account NAME`
+runs under it. `acc accounts help` lists the rest.
+
+```sh
+acc accounts profile add claude work
+acc accounts login claude --profile work
+acc run claude ~/project --account work
 ```
 
 **On another machine, over SSH.** Add `--ssh [user@]host[:port]` and the harness runs detached
