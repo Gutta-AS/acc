@@ -187,12 +187,21 @@ pub struct UsageRecord {
     /// When it reported `quota`, ms since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_at_ms: Option<u64>,
+    /// The account profile the session ran under
+    /// ([`crate::session::LaunchRequest::account`]), so sessions whose
+    /// harness names no account are still told apart by profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 /// Spending on one account (or plan, when the harness names no account).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountUsage {
     pub harness: Harness,
+    /// The account profile its sessions ran under (`None`: the default
+    /// login).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub account: Option<String>,
     pub plan: Option<String>,
     pub sessions: u32,
@@ -254,11 +263,12 @@ pub fn roll_up(records: &[UsageRecord], utc_offset_minutes: i32) -> UsageRollup 
             .quota
             .as_ref()
             .map_or((None, None), |q| (q.account.clone(), q.plan.clone()));
-        // Sessions name the account, or else only the plan they are on.
+        // Sessions name the account, or else only the profile and plan
+        // they are on.
         let same = |a: &Account| {
             a.usage.harness == r.harness
                 && a.usage.account == account
-                && (account.is_some() || a.usage.plan == plan)
+                && (account.is_some() || (a.usage.profile == r.profile && a.usage.plan == plan))
         };
         let i = match accounts.iter().position(same) {
             Some(i) => i,
@@ -266,6 +276,7 @@ pub fn roll_up(records: &[UsageRecord], utc_offset_minutes: i32) -> UsageRollup 
                 accounts.push(Account {
                     usage: AccountUsage {
                         harness: r.harness,
+                        profile: r.profile.clone(),
                         account: account.clone(),
                         plan: plan.clone(),
                         sessions: 0,
@@ -446,6 +457,7 @@ mod tests {
             buckets: s.buckets(),
             quota: None,
             quota_at_ms: None,
+            profile: None,
         };
         let r = roll_up(&[record.clone(), record], 0);
         assert_eq!(r.total.other_costs.get("AI Credits"), Some(&11.0));
@@ -502,6 +514,7 @@ mod tests {
                 buckets: a.buckets(),
                 quota: Some(quota(40.0)),
                 quota_at_ms: Some(late + 3_600_000),
+                profile: None,
             },
             UsageRecord {
                 session_id: "b".into(),
@@ -509,6 +522,7 @@ mod tests {
                 buckets: b.buckets(),
                 quota: Some(quota(30.0)),
                 quota_at_ms: Some(late),
+                profile: None,
             },
             UsageRecord {
                 session_id: "c".into(),
@@ -516,6 +530,7 @@ mod tests {
                 buckets: c.buckets(),
                 quota: None,
                 quota_at_ms: None,
+                profile: None,
             },
         ];
         let utc = roll_up(&records, 0);
@@ -558,6 +573,7 @@ mod tests {
                 ..Quota::default()
             }),
             quota_at_ms: Some(at),
+            profile: None,
         };
         let used = |records: &[UsageRecord]| {
             roll_up(records, 0).accounts[0].quota.as_ref().unwrap().windows[0].used_percent
@@ -579,5 +595,28 @@ mod tests {
         assert_eq!(civil_date(-1), "1969-12-31");
         assert_eq!(civil_date(20_741), "2026-10-15");
         assert_eq!(civil_date(11_016), "2000-02-29");
+    }
+
+    #[test]
+    fn sessions_without_an_account_are_told_apart_by_profile() {
+        let record = |id: &str, profile: Option<&str>| UsageRecord {
+            session_id: id.into(),
+            harness: Harness::Claude,
+            buckets: Vec::new(),
+            quota: None,
+            quota_at_ms: None,
+            profile: profile.map(str::to_owned),
+        };
+        let r = roll_up(
+            &[
+                record("a", None),
+                record("b", Some("work")),
+                record("c", Some("work")),
+            ],
+            0,
+        );
+        assert_eq!(r.accounts.len(), 2);
+        assert_eq!(r.accounts[1].profile.as_deref(), Some("work"));
+        assert_eq!(r.accounts[1].sessions, 2);
     }
 }

@@ -100,14 +100,11 @@ fn codex_home() -> &'static str {
 }
 
 /// Where `harness` reads skills at `scope`, or `None` when it has no such
-/// directory there. Codex, Cursor, Copilot and opencode read a project's
-/// `.agents/skills` directly, and pi reads `~/.agents/skills` too.
+/// directory there. Codex, Cursor, Copilot, opencode and Antigravity read a
+/// project's `.agents/skills` directly, and pi and Antigravity (1.5.16+)
+/// read `~/.agents/skills` too.
 pub fn skill_place(harness: Harness, scope: &Scope) -> Option<SkillPlace> {
     let own = |dir: String| SkillPlace { dir, native: false };
-    // Where agy reads skills isn't known to ACC.
-    if harness == Harness::Antigravity {
-        return None;
-    }
     let place = match scope {
         Scope::User => match harness {
             Harness::Claude => own(format!("{}/skills", claude_home())),
@@ -115,7 +112,10 @@ pub fn skill_place(harness: Harness, scope: &Scope) -> Option<SkillPlace> {
             Harness::Cursor => own("\"$HOME\"/.cursor/skills".into()),
             Harness::Copilot => own("\"$HOME\"/.copilot/skills".into()),
             Harness::Opencode => own(format!("{}/opencode/skills", config_home())),
-            Harness::Antigravity => return None,
+            Harness::Antigravity => SkillPlace {
+                dir: "\"$HOME\"/.gemini/skills".into(),
+                native: true,
+            },
             Harness::Pi => SkillPlace {
                 dir: "\"$HOME\"/.pi/agent/skills".into(),
                 native: true,
@@ -125,11 +125,15 @@ pub fn skill_place(harness: Harness, scope: &Scope) -> Option<SkillPlace> {
             let store = scope.store();
             match harness {
                 Harness::Claude => own(format!("{}/.claude/skills", scope.base())),
-                Harness::Codex | Harness::Cursor | Harness::Copilot | Harness::Opencode => SkillPlace {
+                // agy doesn't read a project's `.gemini/skills` (1.5.30).
+                Harness::Codex
+                | Harness::Cursor
+                | Harness::Copilot
+                | Harness::Opencode
+                | Harness::Antigravity => SkillPlace {
                     dir: store,
                     native: true,
                 },
-                Harness::Antigravity => return None,
                 Harness::Pi => SkillPlace {
                     dir: format!("{}/.pi/skills", scope.base()),
                     native: true,
@@ -141,7 +145,8 @@ pub fn skill_place(harness: Harness, scope: &Scope) -> Option<SkillPlace> {
 }
 
 /// Shell lines that set `f` to `harness`'s MCP config file at `scope`, or
-/// `None` when it has none there (Copilot has no project file).
+/// `None` when it has none there (Copilot and Antigravity have no project
+/// file).
 pub(crate) fn mcp_config_script(harness: Harness, scope: &Scope) -> Option<String> {
     let base = scope.base();
     let file = match (scope, harness) {
@@ -150,12 +155,12 @@ pub(crate) fn mcp_config_script(harness: Harness, scope: &Scope) -> Option<Strin
         (Scope::User, Harness::Cursor) => "f=\"$HOME\"/.cursor/mcp.json".to_owned(),
         (Scope::User, Harness::Copilot) => "f=\"$HOME\"/.copilot/mcp-config.json".to_owned(),
         (Scope::User, Harness::Pi) => "f=\"$HOME\"/.pi/agent/mcp.json".to_owned(),
-        (_, Harness::Antigravity) => return None,
+        (Scope::User, Harness::Antigravity) => "f=\"$HOME\"/.gemini/config/mcp_config.json".to_owned(),
         (Scope::User, Harness::Opencode) => opencode_file(&format!("{}/opencode", config_home())),
         (Scope::Project { .. }, Harness::Claude) => format!("f={base}/.mcp.json"),
         (Scope::Project { .. }, Harness::Codex) => format!("f={base}/.codex/config.toml"),
         (Scope::Project { .. }, Harness::Cursor) => format!("f={base}/.cursor/mcp.json"),
-        (Scope::Project { .. }, Harness::Copilot) => return None,
+        (Scope::Project { .. }, Harness::Copilot | Harness::Antigravity) => return None,
         (Scope::Project { .. }, Harness::Pi) => format!("f={base}/.pi/mcp.json"),
         (Scope::Project { .. }, Harness::Opencode) => opencode_file(&base),
     };
@@ -220,6 +225,17 @@ mod tests {
         let claude = skill_place(Harness::Claude, &Scope::User).unwrap_or_else(|| unreachable!());
         assert!(!claude.native && claude.dir.contains("CLAUDE_CONFIG_DIR"));
         assert!(mcp_config_script(Harness::Copilot, &Scope::Project { dir: "/w".into() }).is_none());
+        let agy = skill_place(Harness::Antigravity, &Scope::User).unwrap_or_else(|| unreachable!());
+        assert!(agy.native && agy.dir == "\"$HOME\"/.gemini/skills");
+        let agy = skill_place(Harness::Antigravity, &Scope::Project { dir: "/w".into() })
+            .unwrap_or_else(|| unreachable!());
+        assert!(agy.native && agy.dir == "/w/.agents/skills");
+        assert!(
+            mcp_config_script(Harness::Antigravity, &Scope::User)
+                .unwrap_or_default()
+                .contains("/.gemini/config/mcp_config.json")
+        );
+        assert!(mcp_config_script(Harness::Antigravity, &Scope::Project { dir: "/w".into() }).is_none());
         assert!(
             mcp_config_script(Harness::Opencode, &Scope::User)
                 .unwrap_or_default()

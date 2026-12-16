@@ -125,7 +125,13 @@ pub fn state_paths(harness: Harness) -> &'static [&'static str] {
             "~/.local/share/claude",
         ],
         Harness::Codex => &["~/.codex"],
-        Harness::Cursor => &["~/.cursor", "~/.config/cursor", "~/.local/share/cursor-agent"],
+        // `~/.grok`: Grok Build 2.x, which replaced the Cursor CLI.
+        Harness::Cursor => &[
+            "~/.cursor",
+            "~/.config/cursor",
+            "~/.local/share/cursor-agent",
+            "~/.grok",
+        ],
         Harness::Copilot => &["~/.copilot", "~/.config/github-copilot"],
         Harness::Pi => &["~/.pi"],
         Harness::Opencode => &[
@@ -342,12 +348,18 @@ pub fn argv_script(rules: &Rules, spec: &LaunchSpec) -> String {
          *) acc_sb=\"none no sandbox on $(uname -s)\" ;;\n\
          esac\n",
     );
-    let mut cmd: Vec<String> = Vec::new();
-    if !spec.env.is_empty() {
-        cmd.push("env".into());
-        cmd.extend(spec.env.iter().map(|(k, v)| format!("{k}={v}")));
-    }
-    cmd.push(spec.program.clone());
+    // `env K=V`, with a leading `~/` in a value expanded on the host.
+    let env: String = if spec.env.is_empty() {
+        String::new()
+    } else {
+        let vars: Vec<String> = spec
+            .env
+            .iter()
+            .map(|(k, v)| format!("{}={}", quote(k), quote_path(v)))
+            .collect();
+        format!(" env {}", vars.join(" "))
+    };
+    let mut cmd: Vec<String> = vec![spec.program.clone()];
     // The flags go last, or before the subcommand that takes none.
     let split = rules
         .seatbelt_before
@@ -357,7 +369,7 @@ pub fn argv_script(rules: &Rules, spec: &LaunchSpec) -> String {
     let (head, tail) = spec.args.split_at(split);
     cmd.extend(head.iter().cloned());
     s.push_str(&format!(
-        "set -- \"$@\" {}\n",
+        "set -- \"$@\"{env} {}\n",
         join_args(cmd.iter().map(String::as_str))
     ));
     if !rules.seatbelt_args.is_empty() {
@@ -551,7 +563,7 @@ mod tests {
             )),
         );
         assert!(cursor.contains(
-            "set -- \"$@\" nice agent --model gpt-5\n\
+            "set -- \"$@\" env GROK_DISABLE_AUTOUPDATER=1 nice agent --model gpt-5\n\
              if [ \"$acc_sb\" = seatbelt ]; then set -- \"$@\" --sandbox disabled; fi\n\
              set -- \"$@\" acp\n"
         ));

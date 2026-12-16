@@ -103,10 +103,12 @@ impl ToolKind {
         let t = tool.to_ascii_lowercase();
         match t.as_str() {
             "bash" | "shell" | "execute" | "exec_command" | "local_shell" | "run_terminal_cmd"
-            | "terminal" | "commandexecution" => ToolKind::Shell,
+            | "terminal" | "commandexecution" | "run_command" => ToolKind::Shell,
             "edit" | "write" | "multiedit" | "notebookedit" | "apply_patch" | "patch" | "filechange"
-            | "delete" | "move" => ToolKind::Edit,
-            "read" | "glob" | "grep" | "ls" | "view" | "search" | "find" | "list" => ToolKind::Read,
+            | "delete" | "move" | "write_file" | "edit_file" => ToolKind::Edit,
+            "read" | "glob" | "grep" | "ls" | "view" | "search" | "find" | "list" | "read_file" => {
+                ToolKind::Read
+            }
             "webfetch" | "fetch" | "websearch" | "web_search" => ToolKind::Fetch,
             _ if t.starts_with("mcp") => ToolKind::Mcp,
             _ => ToolKind::Other,
@@ -472,9 +474,11 @@ fn content_text(v: &Value) -> Option<String> {
 fn subject(input: &Value) -> String {
     for key in [
         "command",
+        "CommandLine",
         "file_path",
         "path",
         "filePath",
+        "Path",
         "pattern",
         "url",
         "query",
@@ -530,7 +534,8 @@ fn tool_of(name: &str, kind: ToolKind, input: &Value, output: Option<String>) ->
 /// The files a tool's arguments name.
 fn input_paths(input: &Value) -> Vec<String> {
     let mut paths = Vec::new();
-    for key in ["file_path", "path", "filePath", "notebook_path"] {
+    // `Path`: Antigravity's `read_file`, `write_file` and `edit_file`.
+    for key in ["file_path", "path", "filePath", "notebook_path", "Path"] {
         if let Some(p) = str_at(input, key) {
             push_path(&mut paths, p);
         }
@@ -1134,22 +1139,29 @@ fn acp(kind: ItemKind, ext: &Value, text: &str) -> ItemDetail {
         .get("content")
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice);
-    let diffs: Vec<FileDiff> = content
+    let acp_kind = str_at(ext, "kind").unwrap_or("other");
+    let mut diffs: Vec<FileDiff> = content
         .iter()
         .filter(|c| str_at(c, "type") == Some("diff"))
-        .map(|c| {
-            let path = str_at(c, "path").unwrap_or_default();
-            let new = str_at(c, "newText").unwrap_or_default();
-            match c.get("oldText").and_then(Value::as_str) {
-                Some(old) => FileDiff::from_texts(path, old, new, FileChangeKind::Update),
-                None => FileDiff::new(path.to_owned(), FileChangeKind::Add, whole(new, LineTag::Add)),
-            }
-        })
+        .map(|c| acp_diff(c, acp_kind == "delete"))
         .collect();
+    // A delete without a diff to show: the files it removes.
+    if diffs.is_empty() && acp_kind == "delete" {
+        for loc in ext
+            .get("locations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(p) = str_at(loc, "path").filter(|p| !p.is_empty()) {
+                diffs.push(FileDiff::new(p.to_owned(), FileChangeKind::Delete, Vec::new()));
+            }
+        }
+    }
     // The tool's name when the agent gives one (opencode 2.2: `shell`,
-    // `patch`, `read`, ...); otherwise ACP's tool kind (`read`, `edit`,
-    // `execute`, ...) is the closest it has.
-    let acp_kind = str_at(ext, "kind").unwrap_or("other");
+    // `patch`, `read`, ...; Antigravity: `run_command`, `read_file`, ...);
+    // otherwise ACP's tool kind (`read`, `edit`, `execute`, ...) is the
+    // closest it has.
     let name = str_at(ext, "name").filter(|n| !n.is_empty()).unwrap_or(acp_kind);
     let tool_kind = match ToolKind::of(name) {
         ToolKind::Other => ToolKind::of(acp_kind),
@@ -1169,7 +1181,9 @@ fn acp(kind: ItemKind, ext: &Value, text: &str) -> ItemDetail {
         .join("\n");
     let raw_out = ext.get("rawOutput").and_then(content_text);
     let output = if output.is_empty() { raw_out } else { Some(output) };
-    if kind == ItemKind::Subagent {
+    // A tool call not started yet (an approval's preview) is a subagent by
+    // what it says, as it would be when it starts.
+    if kind == ItemKind::Subagent || (kind == ItemKind::ToolCall && acp_is_subagent(ext)) {
         return acp_subagent(name, ext, output, text);
     }
     let title = owned(ext, "title").unwrap_or_default();
@@ -1180,8 +1194,11 @@ fn acp(kind: ItemKind, ext: &Value, text: &str) -> ItemDetail {
     if kind == ItemKind::CommandExecution || acp_kind == "execute" || tool_kind == ToolKind::Shell {
         return ItemDetail::Command {
             tool: name.to_owned(),
-            command: owned(&input, "command").unwrap_or(title),
-            cwd: owned(&input, "cwd"),
+            // Antigravity's `run_command`: `CommandLine`, `Cwd`.
+            command: owned(&input, "command")
+                .or_else(|| owned(&input, "CommandLine"))
+                .unwrap_or(title),
+            cwd: owned(&input, "cwd").or_else(|| owned(&input, "Cwd")),
             output: output.unwrap_or_else(|| text.to_owned()),
             exit_code: ext
                 .pointer("/rawOutput/exitCode")
@@ -1208,6 +1225,27 @@ fn acp(kind: ItemKind, ext: &Value, text: &str) -> ItemDetail {
         input,
         output,
         paths,
+    }
+}
+
+/// One ACP `diff` content block. No `oldText` is a new file; a `null`
+/// `newText`, or an empty one in a `delete` tool call, removes the file.
+fn acp_diff(c: &Value, deleting: bool) -> FileDiff {
+    let path = str_at(c, "path").unwrap_or_default().to_owned();
+    let old = c.get("oldText").and_then(Value::as_str);
+    let new = c.get("newText").and_then(Value::as_str);
+    match (old, new) {
+        (Some(old), None) => FileDiff::new(path, FileChangeKind::Delete, whole(old, LineTag::Remove)),
+        (Some(old), Some("")) if deleting => {
+            FileDiff::new(path, FileChangeKind::Delete, whole(old, LineTag::Remove))
+        }
+        (None, _) if deleting => FileDiff::new(path, FileChangeKind::Delete, Vec::new()),
+        (Some(old), Some(new)) => FileDiff::from_texts(&path, old, new, FileChangeKind::Update),
+        (None, new) => FileDiff::new(
+            path,
+            FileChangeKind::Add,
+            whole(new.unwrap_or_default(), LineTag::Add),
+        ),
     }
 }
 
@@ -1495,6 +1533,85 @@ mod tests {
         };
         assert_eq!(files[0].hunks[0].old_start, 1);
         assert_eq!((files[0].added, files[0].removed), (1, 1));
+    }
+
+    #[test]
+    fn acp_delete_diffs_remove_the_file() {
+        let ext = json!({"toolCallId": "t", "kind": "delete", "title": "Delete a.txt",
+            "content": [{"type": "diff", "path": "/w/a.txt", "oldText": "1\n2\n", "newText": ""}]});
+        let ItemDetail::FileChange { files, .. } =
+            detail(Harness::Antigravity, ItemKind::FileChange, &ext, "")
+        else {
+            panic!("file change")
+        };
+        assert_eq!(
+            (files[0].kind, files[0].added, files[0].removed),
+            (FileChangeKind::Delete, 0, 2)
+        );
+        // A null `newText` deletes whatever the tool kind.
+        let ext = json!({"kind": "edit",
+            "content": [{"type": "diff", "path": "/w/b.txt", "oldText": "x\n", "newText": null}]});
+        let ItemDetail::FileChange { files, .. } = detail(Harness::Cursor, ItemKind::FileChange, &ext, "")
+        else {
+            panic!("file change")
+        };
+        assert_eq!((files[0].kind, files[0].removed), (FileChangeKind::Delete, 1));
+        // A delete with no diff is the files it names.
+        let ext = json!({"kind": "delete", "locations": [{"path": "/w/c.txt"}]});
+        let ItemDetail::FileChange { files, .. } =
+            detail(Harness::Antigravity, ItemKind::FileChange, &ext, "")
+        else {
+            panic!("file change")
+        };
+        assert_eq!(
+            (files[0].path.as_str(), files[0].kind),
+            ("/w/c.txt", FileChangeKind::Delete)
+        );
+    }
+
+    #[test]
+    fn antigravity_tools_by_name_and_input() {
+        assert_eq!(ToolKind::of("run_command"), ToolKind::Shell);
+        assert_eq!(ToolKind::of("read_file"), ToolKind::Read);
+        assert_eq!(ToolKind::of("write_file"), ToolKind::Edit);
+        assert_eq!(ToolKind::of("edit_file"), ToolKind::Edit);
+        // The title is a summary agy writes; the command is `CommandLine`.
+        let run = json!({"toolCallId": "c", "name": "run_command", "kind": "execute",
+            "title": "Run Echo Acc Live Test",
+            "rawInput": {"CommandLine": "echo hi", "Cwd": "/w", "WaitMsBeforeAsync": 5000}});
+        assert_eq!(acp_tool_kind(&run), ItemKind::CommandExecution);
+        let ItemDetail::Command { command, cwd, .. } =
+            detail(Harness::Antigravity, ItemKind::CommandExecution, &run, "")
+        else {
+            panic!("command")
+        };
+        assert_eq!((command.as_str(), cwd.as_deref()), ("echo hi", Some("/w")));
+        let read = json!({"name": "read_file", "kind": "read", "rawInput": {"Path": "/w/a.txt"}});
+        let ItemDetail::Tool {
+            kind, paths, title, ..
+        } = detail(Harness::Antigravity, ItemKind::ToolCall, &read, "")
+        else {
+            panic!("tool")
+        };
+        assert_eq!(
+            (kind, paths.as_slice(), title.as_str()),
+            (ToolKind::Read, &["/w/a.txt".to_owned()][..], "/w/a.txt")
+        );
+        let write = json!({"name": "write_file", "kind": "edit", "rawInput": {"Path": "/w/n.txt"}});
+        assert_eq!(acp_tool_kind(&write), ItemKind::FileChange);
+        // An approval for `invoke_subagent` before its call starts.
+        let sub = json!({"toolCallId": "s", "name": "invoke_subagent", "kind": "other",
+            "title": "Run invoke_subagent",
+            "rawInput": {"Prompt": "say hi", "Role": "Greeter", "TypeName": "self"}});
+        let ItemDetail::Subagent { agent, prompt, .. } =
+            ItemFeed::new(Harness::Antigravity).preview(Some("s"), ItemKind::ToolCall, &sub)
+        else {
+            panic!("subagent")
+        };
+        assert_eq!(
+            (agent.as_deref(), prompt.as_deref()),
+            (Some("Greeter"), Some("say hi"))
+        );
     }
 
     #[test]

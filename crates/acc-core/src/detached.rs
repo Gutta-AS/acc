@@ -168,7 +168,8 @@ impl SessionDir {
         let env = spec
             .env
             .iter()
-            .map(|(k, v)| format!("{k}={}", quote(v)))
+            // A leading `~/` is expanded on the host (account profile dirs).
+            .map(|(k, v)| format!("{k}={}", quote_path(v)))
             .collect::<Vec<_>>()
             .join(" ");
         let cmd =
