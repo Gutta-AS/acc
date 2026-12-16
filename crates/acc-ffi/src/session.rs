@@ -539,7 +539,7 @@ pub fn permission_settings_read_exec(harness: AccHarness, cwd: String) -> Option
 
 /// Adds `rules` to the settings `existing` (from
 /// `permission_settings_read_exec`) and writes them back, so the harness
-/// stops asking: Claude, Codex, Cursor and opencode.
+/// stops asking: Claude, Codex, Cursor, opencode and Antigravity.
 #[uniffi::export]
 pub fn permission_settings_write_exec(
     harness: AccHarness,
@@ -549,7 +549,7 @@ pub fn permission_settings_write_exec(
 ) -> Result<AccSettingsWrite, AccError> {
     let h = harness.into();
     let rules: Vec<_> = rules.into_iter().map(Into::into).collect();
-    let (text, skipped) = policy::merge_settings(h, &existing, &rules).map_err(|e| match e {
+    let (text, skipped) = policy::merge_settings(h, &existing, &rules, &cwd).map_err(|e| match e {
         policy::SettingsError::Unsupported(_) => AccError::Unsupported {
             reason: e.to_string(),
         },
