@@ -12,7 +12,7 @@ use std::time::Duration;
 use acc_ssh as ssh;
 
 use crate::{AccError, Command, Event, Harness, LaunchSpec, OptionDef, SessionConfig, SessionState};
-use crate::{AccItem, CommandEntry, acc_types::item, core_session_config};
+use crate::{AccItem, AccProgress, CommandEntry, acc_types::item, core_session_config};
 
 impl From<ssh::Error> for AccError {
     fn from(e: ssh::Error) -> Self {
@@ -347,6 +347,11 @@ impl RemoteSession {
     pub fn children(&self, parent: String) -> Vec<AccItem> {
         self.inner
             .with_core(|c| c.transcript().children(&parent).map(item).collect())
+    }
+
+    /// Where the agent is in its work: its plans, goal and activity.
+    pub fn progress(&self) -> AccProgress {
+        self.inner.with_core(|c| c.progress().into())
     }
 
     /// Waits for the next events, reconnecting as needed. After the harness

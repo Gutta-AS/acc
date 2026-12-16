@@ -283,6 +283,11 @@ impl AccSession {
         lock(&self.inner).usage().clone().into()
     }
 
+    /// Where the agent is in its work: its plans, goal and activity.
+    pub fn progress(&self) -> AccProgress {
+        lock(&self.inner).progress().into()
+    }
+
     pub fn quota(&self) -> Option<AccQuota> {
         lock(&self.inner).quota().cloned().map(Into::into)
     }
@@ -597,6 +602,7 @@ mod tests {
             require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
+            ask_for_plan: false,
             mcp_servers: vec![],
             spend_cap: None,
             checkpoints: false,
@@ -645,6 +651,7 @@ mod tests {
             require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
+            ask_for_plan: false,
             mcp_servers: vec![],
             spend_cap: None,
             checkpoints: false,
@@ -702,6 +709,7 @@ mod tests {
             require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
+            ask_for_plan: false,
             mcp_servers,
             spend_cap,
             checkpoints: false,
@@ -774,6 +782,7 @@ mod tests {
             require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
+            ask_for_plan: false,
             mcp_servers: vec![],
             spend_cap: None,
             checkpoints: false,
@@ -835,6 +844,7 @@ mod tests {
             require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
+            ask_for_plan: false,
             mcp_servers: vec![],
             spend_cap: None,
             checkpoints: false,
@@ -888,6 +898,7 @@ mod tests {
                 require_sandbox: false,
                 deny_instead_of_prompting: false,
                 system_prompt: None,
+                ask_for_plan: false,
                 mcp_servers: vec![],
                 spend_cap: None,
                 checkpoints: false,
@@ -935,6 +946,7 @@ mod tests {
                 require_sandbox: false,
                 deny_instead_of_prompting: false,
                 system_prompt: None,
+                ask_for_plan: false,
                 mcp_servers: vec![],
                 spend_cap: None,
                 checkpoints: false,
@@ -983,6 +995,7 @@ mod tests {
                 require_sandbox: false,
                 deny_instead_of_prompting: false,
                 system_prompt: None,
+                ask_for_plan: false,
                 mcp_servers: vec![],
                 spend_cap: None,
                 checkpoints: false,

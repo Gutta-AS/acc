@@ -41,6 +41,7 @@ use crate::harness::{Harness, LaunchSpec, Launcher};
 use crate::item::ItemDetail;
 use crate::pi::PiDriver;
 use crate::policy::{Decision, Policy, Request};
+use crate::progress::Progress;
 use crate::sandbox::{Applied, Sandbox};
 use crate::state::{BlockKind, RunState, SessionState, StateSource, StateTracker};
 use crate::transcript::{ItemChange, Transcript};
@@ -51,7 +52,7 @@ pub const SPEC_VERSION: u32 = 1;
 
 /// Version of [`Session::snapshot`]. Bump it whenever a driver's state
 /// changes meaning without changing shape; older snapshots are then refused.
-pub const SNAPSHOT_VERSION: u32 = 3;
+pub const SNAPSHOT_VERSION: u32 = 4;
 
 /// After this long without news, a lower-fidelity state source may override.
 const STALE_MS: u64 = 30_000;
@@ -125,6 +126,15 @@ pub struct LaunchRequest {
     /// and carried over to relaunches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    /// Ask the agent to keep a to-do list, so [`Session::progress`] has a
+    /// plan to show: one sentence ([`crate::progress::ASK_FOR_PLAN`]) after
+    /// `system_prompt`, through the same channel. Claude also gets its task
+    /// tools allowed (`claude -p` leaves them out otherwise). An ACP agent
+    /// that can't take a system prompt runs without it and says so in a
+    /// Notice; it never fails a launch. pi has no to-do tool and is not
+    /// asked. Kept in `spec.json` and carried over to relaunches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask_for_plan: bool,
     /// MCP servers for this session only, next to the ones the harness has
     /// configured: Claude takes them as `--mcp-config`, Codex as `config`
     /// overrides of the thread (`mcp_servers.<name>`), ACP agents in
@@ -342,6 +352,9 @@ pub struct SessionSpec {
     /// See [`LaunchRequest::system_prompt`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    /// See [`LaunchRequest::ask_for_plan`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask_for_plan: bool,
     /// See [`LaunchRequest::mcp_servers`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<SessionMcpServer>,
@@ -379,6 +392,7 @@ impl SessionSpec {
             require_sandbox: false,
             deny_instead_of_prompting: false,
             system_prompt: None,
+            ask_for_plan: false,
             mcp_servers: Vec::new(),
             spend_cap: None,
             checkpoints: false,
@@ -479,6 +493,7 @@ pub struct Session {
     alive: bool,
     tracker: StateTracker,
     transcript: Transcript,
+    progress: Progress,
     usage: Usage,
     /// Every [`Usage`] event added up over time, for [`crate::usage::roll_up`].
     spending: Spending,
@@ -518,6 +533,7 @@ struct Snapshot<'a> {
     offset: u64,
     tracker: Cow<'a, StateTracker>,
     transcript: Cow<'a, Transcript>,
+    progress: Cow<'a, Progress>,
     usage: Cow<'a, Usage>,
     #[serde(default)]
     spending: Option<Cow<'a, Spending>>,
@@ -568,7 +584,10 @@ pub(crate) fn driver_for(spec: &SessionSpec, attach: bool, tag: &str) -> Box<dyn
                 model: spec.model.clone(),
                 approval_policy,
                 permissions,
-                developer_instructions: spec.system_prompt.clone(),
+                developer_instructions: crate::progress::with_ask_for_plan(
+                    spec.system_prompt.as_deref(),
+                    spec.ask_for_plan,
+                ),
                 mcp_servers: spec.mcp_servers.clone(),
                 client_tag: Some(tag.to_owned()),
             }))
@@ -585,6 +604,7 @@ pub(crate) fn driver_for(spec: &SessionSpec, attach: bool, tag: &str) -> Box<dyn
             cfg.model = spec.model.clone();
             cfg.permission = spec.permission.clone();
             cfg.system_prompt = spec.system_prompt.clone();
+            cfg.ask_for_plan = spec.ask_for_plan;
             cfg.mcp_servers = spec.mcp_servers.clone();
             cfg.agent = spec.agent.clone();
             Box::new(AcpDriver::new(h, cfg))
@@ -692,6 +712,7 @@ impl Session {
             require_sandbox: req.require_sandbox,
             deny_instead_of_prompting: req.deny_instead_of_prompting,
             system_prompt: req.system_prompt.clone().filter(|p| !p.trim().is_empty()),
+            ask_for_plan: req.ask_for_plan,
             mcp_servers: req.mcp_servers.clone(),
             spend_cap: req.spend_cap,
             checkpoints: req.checkpoints,
@@ -708,11 +729,18 @@ impl Session {
             _ => driver.launch(spec.resume.as_deref()),
         };
         // Claude and pi take it on the command line (the others get it in
-        // their protocol, see `driver_for`).
-        if let (Harness::Claude | Harness::Pi, Some(prompt)) = (harness, &spec.system_prompt) {
+        // their protocol, see `driver_for`). pi has no to-do tool to ask for.
+        let ask = harness == Harness::Claude && spec.ask_for_plan;
+        let prompt = crate::progress::with_ask_for_plan(spec.system_prompt.as_deref(), ask);
+        if let (Harness::Claude | Harness::Pi, Some(prompt)) = (harness, prompt) {
             spec.launch
                 .args
-                .extend(["--append-system-prompt".to_owned(), prompt.clone()]);
+                .extend(["--append-system-prompt".to_owned(), prompt]);
+        }
+        if ask {
+            spec.launch
+                .args
+                .push(format!("--allowedTools={}", crate::progress::CLAUDE_TASK_TOOLS));
         }
         // A file in the session directory, written from the launch's stdin,
         // so neither headers nor env values show on a command line.
@@ -779,6 +807,7 @@ impl Session {
             alive: true,
             tracker: StateTracker::new(STALE_MS),
             transcript: Transcript::new(),
+            progress: Progress::new(),
             usage: Usage::default(),
             spending: Spending::new(harness),
             quota: None,
@@ -837,6 +866,7 @@ impl Session {
             require_sandbox: spec.require_sandbox,
             deny_instead_of_prompting: spec.deny_instead_of_prompting,
             system_prompt: spec.system_prompt.clone(),
+            ask_for_plan: spec.ask_for_plan,
             mcp_servers: spec.mcp_servers.clone(),
             spend_cap: spec.spend_cap,
             checkpoints: spec.checkpoints,
@@ -860,6 +890,7 @@ impl Session {
             alive: false,
             tracker: StateTracker::new(STALE_MS),
             transcript: Transcript::new(),
+            progress: Progress::new(),
             usage: Usage::default(),
             spending: Spending::new(spec.harness),
             quota: None,
@@ -890,6 +921,7 @@ impl Session {
             offset: self.offset,
             tracker: Cow::Borrowed(&self.tracker),
             transcript: Cow::Borrowed(&self.transcript),
+            progress: Cow::Borrowed(&self.progress),
             usage: Cow::Borrowed(&self.usage),
             spending: Some(Cow::Borrowed(&self.spending)),
             quota: Cow::Borrowed(&self.quota),
@@ -942,6 +974,7 @@ impl Session {
             alive: false,
             tracker: snap.tracker.into_owned(),
             transcript: snap.transcript.into_owned(),
+            progress: snap.progress.into_owned(),
             usage: snap.usage.into_owned(),
             spending: snap
                 .spending
@@ -1360,6 +1393,7 @@ impl Session {
             require_sandbox: self.spec.require_sandbox,
             deny_instead_of_prompting: self.spec.deny_instead_of_prompting,
             system_prompt: self.spec.system_prompt.clone(),
+            ask_for_plan: self.spec.ask_for_plan,
             mcp_servers: self.spec.mcp_servers.clone(),
             spend_cap: self.spec.spend_cap,
             checkpoints: self.spec.checkpoints,
@@ -1396,6 +1430,7 @@ impl Session {
             sandbox: self.spec.sandbox.clone(),
             require_sandbox: self.spec.require_sandbox,
             system_prompt: self.spec.system_prompt.clone(),
+            ask_for_plan: self.spec.ask_for_plan,
             mcp_servers: self.spec.mcp_servers.clone(),
             // Unless the new harness doesn't count in that unit.
             spend_cap: self.spec.spend_cap.filter(|c| c.flag(to).is_some()),
@@ -1442,6 +1477,11 @@ impl Session {
 
     pub fn transcript(&self) -> &Transcript {
         &self.transcript
+    }
+
+    /// Where the agent is in its work: its plans, goal and activity.
+    pub fn progress(&self) -> &Progress {
+        &self.progress
     }
 
     pub fn usage(&self) -> &Usage {
@@ -1560,6 +1600,7 @@ impl Session {
         self.replay_until = None;
         self.tracker = StateTracker::new(STALE_MS);
         self.transcript = Transcript::new();
+        self.progress = Progress::new();
         self.usage = Usage::default();
         self.spending = Spending::new(self.spec.harness);
         self.quota = None;
@@ -1606,7 +1647,18 @@ impl Session {
         }));
         self.apply(events, replay, now_ms, out);
         let closed = self.transcript.close_running();
-        out.extend(completions(closed, &self.transcript, replay));
+        let done = completions(closed, &self.transcript, replay);
+        self.fold_progress(&done, now_ms);
+        out.extend(done);
+    }
+
+    /// Folds updates into [`Session::progress`], dated like usage: by the
+    /// clock live, by the session's start (or the item's own time) in replay.
+    fn fold_progress(&mut self, updates: &[Update], now_ms: u64) {
+        for u in updates {
+            let at = if u.replay { self.spec.created_ms } else { now_ms };
+            self.progress.apply(&u.event, at, u.replay);
+        }
     }
 
     fn apply(&mut self, events: Vec<Event>, replay: bool, now_ms: u64, out: &mut Vec<Update>) {
@@ -1686,8 +1738,12 @@ impl Session {
                 _ => {}
             }
             let closed = self.transcript.settle(&event);
-            out.extend(completions(closed, &self.transcript, replay));
+            let done = completions(closed, &self.transcript, replay);
+            self.fold_progress(&done, now_ms);
+            out.extend(done);
             let item = self.transcript.apply(&event);
+            let at = if replay { self.spec.created_ms } else { now_ms };
+            self.progress.apply(&event, at, replay);
             if self.spec.title.is_none()
                 && let Some(ItemChange::Completed { id }) = &item
                 && let Some(it) = self.transcript.get(id)
@@ -1770,6 +1826,7 @@ mod tests {
 
     const CLAUDE_PERMISSION: &str = include_str!("../tests/fixtures/claude/permission-deny.ndjson");
     const CLAUDE_HI: &str = include_str!("../tests/fixtures/claude/hi-and-controls.ndjson");
+    const CLAUDE_TASKS: &str = include_str!("../tests/fixtures/claude/tasks-2.1.332.ndjson");
     const CODEX_HANDSHAKE: &str = include_str!("../tests/fixtures/codex/handshake.ndjson");
     const PI_TURN: &str = include_str!("../tests/fixtures/pi/rpc-turn-with-dialog.jsonl");
     const CURSOR: &str = include_str!("../tests/fixtures/acp/cursor-2026.10.01.out.ndjson");
@@ -1913,6 +1970,36 @@ mod tests {
         let (s, _) = Session::launch(r, "sp2", "t", 0).unwrap();
         assert!(s.spec().system_prompt.is_none());
         assert!(!s.spec().launch.args.iter().any(|a| a == "--append-system-prompt"));
+    }
+
+    #[test]
+    fn ask_for_plan_joins_the_system_prompt_and_survives_relaunch() {
+        use crate::progress::{ASK_FOR_PLAN, CLAUDE_TASK_TOOLS};
+        let with = |h: Harness, prompt: Option<&str>| {
+            let mut r = req(h);
+            r.system_prompt = prompt.map(Into::into);
+            r.ask_for_plan = true;
+            Session::launch(r, "ap1", "t", 0).unwrap()
+        };
+        let (s, _) = with(Harness::Claude, Some("Be brief."));
+        let args = &s.spec().launch.args;
+        let i = args.iter().position(|a| a == "--append-system-prompt").unwrap();
+        assert_eq!(args[i + 1], format!("Be brief.\n\n{ASK_FOR_PLAN}"));
+        assert!(args.contains(&format!("--allowedTools={CLAUDE_TASK_TOOLS}")));
+        assert!(s.relaunch(false, None).ask_for_plan);
+        let spec = SessionSpec::from_json(&s.spec().to_json()).unwrap();
+        assert!(spec.ask_for_plan);
+        let spec = SessionSpec {
+            native_id: Some("n".into()),
+            ..spec
+        };
+        assert!(Session::revive(&spec, "t").is_ok_and(|(s, _)| s.spec().ask_for_plan));
+        // pi has no to-do tool: its system prompt stays as given.
+        let (s, _) = with(Harness::Pi, None);
+        assert!(!s.spec().launch.args.iter().any(|a| a == "--append-system-prompt"));
+        let (mut s, _) = with(Harness::Codex, None);
+        let t = String::from_utf8(s.take_transmit()).unwrap();
+        assert!(t.contains(ASK_FOR_PLAN), "{t}");
     }
 
     fn mcp_server() -> SessionMcpServer {
@@ -2622,6 +2709,7 @@ mod tests {
         assert!(!b.is_replaying());
         assert_eq!(b.transcript().items(), full.transcript().items(), "{h:?}");
         assert_eq!(b.usage(), full.usage(), "{h:?}");
+        assert_eq!(b.progress(), full.progress(), "{h:?}");
         assert_eq!(b.commands(), full.commands(), "{h:?}");
         assert_eq!(b.options(), full.options(), "{h:?}");
         if !sent.is_empty() {
@@ -2633,6 +2721,7 @@ mod tests {
     fn restored_snapshot_reads_on_like_a_full_replay() {
         restored_matches_full_read(Harness::Claude, CLAUDE_HI);
         restored_matches_full_read(Harness::Claude, CLAUDE_PERMISSION);
+        restored_matches_full_read(Harness::Claude, CLAUDE_TASKS);
         restored_matches_full_read(Harness::Codex, CODEX_HANDSHAKE);
         restored_matches_full_read(Harness::Pi, PI_TURN);
         restored_matches_full_read(
@@ -2686,6 +2775,49 @@ mod tests {
         assert!(!b.is_alive());
         assert_eq!(b.state().map(|s| &s.state), Some(&RunState::Exited));
         assert_eq!(b.spec().title, a.spec().title);
+    }
+
+    #[test]
+    fn progress_follows_the_task_list_and_survives_a_restore() {
+        use crate::progress::PlanCounts;
+        let (a, _) = attached(Harness::Claude, CLAUDE_TASKS, true);
+        let p = a.progress();
+        assert_eq!(
+            p.counts(),
+            Some(PlanCounts {
+                completed: 3,
+                in_progress: 0,
+                total: 3
+            })
+        );
+        assert_eq!(p.percent(), Some(100));
+        assert_eq!(p.current_step(), None);
+        assert_eq!(p.activity.turns, 1);
+        // ToolSearch, three creates and six updates.
+        assert_eq!(p.activity.items_completed, 10);
+        assert_eq!(p.activity.turn_started_ms, None);
+        assert_eq!(p.activity.current, None);
+        let b = Session::restore(&a.snapshot().unwrap(), a.spec().clone()).unwrap();
+        assert_eq!(b.progress(), p);
+
+        // Read live, the same events give the same plan and counts.
+        let mut live = crate::live::Session::new(crate::live::SessionConfig::new(Harness::Claude, "/w"));
+        live.receive(CLAUDE_TASKS.as_bytes(), 50);
+        let l = live.progress();
+        assert_eq!((&l.plan, &l.goal), (&p.plan, &p.goal));
+        assert_eq!(
+            (
+                l.activity.turns,
+                l.activity.items_completed,
+                l.activity.items_failed
+            ),
+            (
+                p.activity.turns,
+                p.activity.items_completed,
+                p.activity.items_failed
+            )
+        );
+        assert_eq!(l.activity.last_activity_ms, Some(50));
     }
 
     #[test]

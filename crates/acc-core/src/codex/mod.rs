@@ -38,8 +38,8 @@ use crate::command::{
 };
 use crate::driver::{Driver, DriverError};
 use crate::event::{
-    Event, ItemKind, Panel, PanelAction, PanelRow, PanelSection, PermissionOption, PermissionOptionKind,
-    Plan, Quota, QuotaWindow, Usage,
+    Event, Goal, GoalStatus, ItemKind, Panel, PanelAction, PanelRow, PanelSection, PermissionOption,
+    PermissionOptionKind, Plan, Quota, QuotaWindow, Usage,
 };
 use crate::harness::{Harness, LaunchSpec};
 use crate::image;
@@ -648,10 +648,23 @@ impl CodexDriver {
                     });
                 }
             }
-            "turn/plan/updated" if ours => out.push(Event::Plan(Plan {
-                explanation: owned(&p, "explanation").filter(|e| !e.is_empty()),
-                ..Plan::from_list(p.get("plan"), "step")
-            })),
+            "turn/plan/updated" => {
+                // A subagent thread's plan belongs to its collab item.
+                let parent = self.parent_for(&p);
+                if ours || parent.is_some() {
+                    out.push(Event::Plan(Plan {
+                        explanation: owned(&p, "explanation").filter(|e| !e.is_empty()),
+                        parent,
+                        ..Plan::from_list(p.get("plan"), "step")
+                    }));
+                }
+            }
+            "thread/goal/updated" if ours => {
+                if let Some(goal) = p.get("goal").and_then(goal_of) {
+                    out.push(Event::Goal { goal: Some(goal) });
+                }
+            }
+            "thread/goal/cleared" if ours => out.push(Event::Goal { goal: None }),
             "thread/name/updated" if ours => {
                 if let Some(title) = title_at(&p, "threadName") {
                     out.push(Event::TitleChanged { title });
@@ -682,7 +695,6 @@ impl CodexDriver {
             | "thread/name/updated"
             | "thread/settings/updated"
             | "turn/diff/updated"
-            | "turn/plan/updated"
             | "item/reasoning/summaryPartAdded"
             | "item/commandExecution/terminalInteraction"
             | "item/fileChange/patchUpdated"
@@ -1679,6 +1691,19 @@ fn initial_text(item: &Value) -> Option<String> {
 
 /// A `TurnError`'s message on one line, named by its `codexErrorInfo` where
 /// the kind says more than the message (0.166).
+/// A `ThreadGoal`: `objective`, `status`, `tokensUsed`, `tokenBudget`,
+/// `timeUsedSeconds`. `None` without an objective.
+fn goal_of(g: &Value) -> Option<Goal> {
+    let n = |k: &str| g.get(k).and_then(Value::as_u64);
+    Some(Goal {
+        objective: owned(g, "objective").filter(|o| !o.trim().is_empty())?,
+        status: GoalStatus::parse(str_at(g, "status")),
+        tokens_used: n("tokensUsed"),
+        token_budget: n("tokenBudget"),
+        time_used_s: n("timeUsedSeconds"),
+    })
+}
+
 fn turn_error(err: &Value) -> Option<String> {
     let msg = str_at(err, "message").filter(|m| !m.is_empty());
     // Unit kinds are strings; kinds with fields are one-key objects.

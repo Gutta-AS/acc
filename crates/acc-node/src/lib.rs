@@ -584,4 +584,10 @@ impl RemoteSession {
         self.inner
             .with_core(|c| to_js(&c.transcript().top_level().collect::<Vec<_>>()))
     }
+
+    /// Where the agent is in its work: its plans, goal and activity.
+    #[napi(ts_return_type = "Progress")]
+    pub fn progress(&self) -> Result<Value> {
+        self.inner.with_core(|c| to_js(&c.progress().view()))
+    }
 }

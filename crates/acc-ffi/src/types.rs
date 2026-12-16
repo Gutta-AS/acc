@@ -479,6 +479,11 @@ pub enum Event {
     Plan {
         plan_json: String,
     },
+    /// The goal the agent works toward across turns, as
+    /// `acc_core::event::Goal` JSON; `None` clears it.
+    Goal {
+        goal_json: Option<String>,
+    },
     /// The turn's aggregated unified diff so far.
     TurnDiff {
         turn_id: Option<String>,
@@ -581,6 +586,9 @@ impl From<core_ev::Event> for Event {
             },
             E::Plan(plan) => Self::Plan {
                 plan_json: serde_json::to_string(&plan).unwrap_or_default(),
+            },
+            E::Goal { goal } => Self::Goal {
+                goal_json: goal.and_then(|g| serde_json::to_string(&g).ok()),
             },
             E::TurnDiff { turn_id, diff } => Self::TurnDiff { turn_id, diff },
         }

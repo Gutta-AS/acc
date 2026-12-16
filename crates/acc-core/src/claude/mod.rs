@@ -47,6 +47,9 @@ use crate::ndjson::{Frame, LineFramer};
 use crate::state::{BlockKind, RunState, SessionState, StateSource};
 use crate::wire::{self, f64_at, owned, str_at, title_at, u64_at};
 
+mod tasks;
+use tasks::TaskList;
+
 /// Permission modes Claude accepts at runtime. `bypassPermissions` only works
 /// when the process was started with a bypass flag, so it is offered only
 /// when it is already the current mode.
@@ -216,6 +219,9 @@ pub struct ClaudeDriver {
     /// CLI's own synthetic messages, they show as user messages.
     #[serde(default)]
     relayed: VecDeque<String>,
+    /// The session's task list (`TaskCreate` / `TaskUpdate`).
+    #[serde(default)]
+    task_list: TaskList,
 }
 
 impl Default for ClaudeDriver {
@@ -255,6 +261,7 @@ impl ClaudeDriver {
             title_requested: false,
             unanswered_annotations: false,
             relayed: VecDeque::new(),
+            task_list: TaskList::default(),
         };
         d.rebuild_options(None, None);
         d.set_commands(&[]);
@@ -676,13 +683,16 @@ impl ClaudeDriver {
                     let ext =
                         json!({"name": name, "input": block.get("input").cloned().unwrap_or(Value::Null)});
                     let kind = tool_kind(name);
-                    // The main conversation's to-do list; subagents keep their own.
-                    if name == "TodoWrite" && top_level {
-                        out.push(Event::Plan(Plan::from_list(
-                            block.pointer("/input/todos"),
-                            "content",
-                        )));
+                    // The to-do list of the conversation it's in: a
+                    // subagent's belongs to its Agent call.
+                    if name == "TodoWrite" {
+                        out.push(Event::Plan(
+                            Plan::from_list(block.pointer("/input/todos"), "content")
+                                .with_parent(parent_of(v)),
+                        ));
                     }
+                    self.task_list
+                        .call(&id, name, block.get("input").unwrap_or(&Value::Null));
                     self.open_tools.insert(id.clone(), kind);
                     self.items.start(id, kind, parent_of(v), ext, out);
                 }
@@ -717,6 +727,15 @@ impl ClaudeDriver {
                             continue;
                         };
                         self.resolve_tool(&id, out);
+                        let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                        if let Some(plan) = self.task_list.result(
+                            &id,
+                            is_error,
+                            v.get("tool_use_result").filter(|r| r.is_object()),
+                            block.get("content").unwrap_or(&Value::Null),
+                        ) {
+                            out.push(Event::Plan(plan));
+                        }
                         let Some(kind) = self.open_tools.get(&id).copied() else {
                             continue;
                         };

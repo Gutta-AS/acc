@@ -1242,6 +1242,14 @@ fn collab_spawn_is_a_subagent_and_child_thread_items_belong_to_it() {
             .any(|e| matches!(e, Event::ItemStarted { id, parent: Some(p), .. }
         if id == "child_cmd" && p == "call_spawn"))
     );
+    // The child thread's plan is the subagent's.
+    let ev = feed(
+        &mut d,
+        json!({"method": "turn/plan/updated", "params": {"threadId": child, "turnId": "c1",
+            "plan": [{"step": "Count", "status": "inProgress"}]}}),
+    );
+    assert!(ev.iter().any(|e| matches!(e, Event::Plan(p)
+        if p.parent.as_deref() == Some("call_spawn") && p.entries[0].content == "Count")));
     // The child's turn doesn't move the parent's state.
     let ev = feed(
         &mut d,
@@ -1308,4 +1316,39 @@ fn restored_transcripts_keep_history_image_refs() {
         t.get("i1").unwrap().images,
         [crate::image::ImageRef::of_bytes(Some("image/png"), b"PNG")]
     );
+}
+
+#[test]
+fn thread_goal_is_set_and_cleared() {
+    let mut d = started();
+    let events = feed(
+        &mut d,
+        json!({"method": "thread/goal/updated", "params": {"threadId": THREAD, "turnId": null,
+            "goal": {"threadId": THREAD, "objective": "Make CI green", "status": "budgetLimited",
+                "createdAt": 1, "updatedAt": 2, "timeUsedSeconds": 90, "tokensUsed": 1200,
+                "tokenBudget": 1000}}}),
+    );
+    assert_eq!(
+        events,
+        [Event::Goal {
+            goal: Some(Goal {
+                objective: "Make CI green".into(),
+                status: GoalStatus::BudgetLimited,
+                tokens_used: Some(1200),
+                token_budget: Some(1000),
+                time_used_s: Some(90),
+            })
+        }]
+    );
+    let events = feed(
+        &mut d,
+        json!({"method": "thread/goal/cleared", "params": {"threadId": THREAD}}),
+    );
+    assert_eq!(events, [Event::Goal { goal: None }]);
+    // Another thread's goal isn't this session's.
+    let other = feed(
+        &mut d,
+        json!({"method": "thread/goal/cleared", "params": {"threadId": "other"}}),
+    );
+    assert!(other.is_empty());
 }

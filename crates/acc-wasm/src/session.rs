@@ -301,6 +301,12 @@ impl AccSession {
         js(self.inner.usage())
     }
 
+    /// Where the agent is in its work: its plans, goal and activity.
+    #[wasm_bindgen(unchecked_return_type = "Progress")]
+    pub fn progress(&self) -> JsValue {
+        progress(self.inner.progress())
+    }
+
     /// `Quota` JSON, or `null`.
     pub fn quota(&self) -> JsValue {
         js(&self.inner.quota())
@@ -401,6 +407,11 @@ impl AccSession {
 
 pub(crate) fn items<'a>(it: impl Iterator<Item = &'a acc_core::transcript::Item>) -> JsValue {
     js(&it.collect::<Vec<_>>())
+}
+
+/// A session's `Progress` with its derived counts, percent and current step.
+pub(crate) fn progress(p: &acc_core::progress::Progress) -> JsValue {
+    js(&p.view())
 }
 
 /// One line of a followed file.

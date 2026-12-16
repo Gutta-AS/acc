@@ -136,6 +136,87 @@ export interface Quota {
   windows: QuotaWindow[];
 }
 
+export type PlanStatus = "pending" | "in_progress" | "completed";
+
+export interface PlanEntry {
+  content: string;
+  status: PlanStatus;
+  /** Only ACP agents rank their entries. */
+  priority?: "high" | "medium" | "low";
+  /** The harness's id for the entry, where it has one (Claude's tasks). */
+  id?: string;
+  /** How the entry reads while in progress ("Running tests"). */
+  active?: string;
+}
+
+/** The agent's to-do list, whole. */
+export interface Plan {
+  entries: PlanEntry[];
+  /** Why the plan is what it is, when the harness says (Codex). */
+  explanation?: string;
+  /** The `subagent` item this plan belongs to; absent for the main conversation's. */
+  parent?: string;
+}
+
+export interface Goal {
+  objective: string;
+  status: "active" | "paused" | "blocked" | "usage_limited" | "budget_limited" | "complete";
+  tokens_used?: number;
+  token_budget?: number;
+  time_used_s?: number;
+}
+
+export interface PlanCounts {
+  completed: number;
+  in_progress: number;
+  total: number;
+}
+
+/** Where the agent is in its work, from `progress()`. */
+export interface Progress {
+  goal: Goal | null;
+  /** The main conversation's to-do list. */
+  plan: Plan | null;
+  /** Each running subagent's to-do list, by its `subagent` item id. */
+  subagent_plans: Record<string, Plan>;
+  activity: {
+    turns: number;
+    /** Tool calls, commands, file changes and subagent runs that finished. */
+    items_completed: number;
+    items_failed: number;
+    /** The newest running item of the main conversation, in a line. */
+    current: { id: string; kind: ItemKind; label: string } | null;
+    /** When the running turn began (ms since the Unix epoch); null between turns. */
+    turn_started_ms: number | null;
+    /** When the session last did anything (ms since the Unix epoch). */
+    last_activity_ms: number | null;
+  };
+  counts: PlanCounts | null;
+  /** How much of the main plan is done, 0–100. */
+  percent: number | null;
+  /** The main plan's entry in progress, else the first pending one. */
+  current_step: PlanEntry | null;
+}
+
+export interface PanelAction {
+  label: string;
+  command: string;
+  args: string;
+  prompt?: string;
+  destructive?: boolean;
+}
+
+/** A dialog's content: sections of rows, each with optional actions. */
+export interface Panel {
+  id: string;
+  title: string;
+  sections: {
+    title?: string;
+    rows: { label: string; value?: string; detail?: string; actions?: PanelAction[] }[];
+    actions?: PanelAction[];
+  }[];
+}
+
 export type Hook = { type: "command"; command: string } | { type: "webhook"; url: string };
 
 /** One event a session follower recorded while no client was connected. */
@@ -226,6 +307,11 @@ export type Event =
   | { type: "commands_changed" }
   | { type: "options_changed" }
   | { type: "notice"; message: string }
+  | ({ type: "panel" } & Panel)
+  | ({ type: "plan" } & Plan)
+  /** `goal: null` clears it. */
+  | { type: "goal"; goal: Goal | null }
+  | { type: "turn_diff"; turn_id?: string; diff: string }
   | { type: "turn_completed" }
   | { type: "exited"; code: number | null }
   | { type: "unrecognized"; raw: string }
@@ -311,6 +397,7 @@ export interface SessionSpec {
   require_sandbox?: boolean;
   deny_instead_of_prompting?: boolean;
   system_prompt?: string;
+  ask_for_plan?: boolean;
   mcp_servers?: SessionMcpServer[];
   /** Spend cap passed as the harness's launch flag: Claude in `usd`, Copilot in `credits`. */
   spend_cap?: { amount: number; unit: "usd" | "credits" };
@@ -376,6 +463,8 @@ export interface LaunchRequest {
   deny_instead_of_prompting?: boolean;
   /** Appended to the harness's own system prompt. */
   system_prompt?: string | null;
+  /** Ask the agent to keep a to-do list (one sentence after the system prompt); skipped on pi and on ACP agents that can't take a system prompt. */
+  ask_for_plan?: boolean;
   mcp_servers?: SessionMcpServer[];
   /** Claude in `usd`, Copilot in `credits`; other harnesses can't take one. */
   spend_cap?: { amount: number; unit: "usd" | "credits" } | null;
@@ -532,6 +621,8 @@ export declare class RemoteSession {
   items(): Item[];
   /** Items that didn't run inside a subagent. */
   topLevelItems(): Item[];
+  /** Where the agent is in its work: its plans, goal and activity. */
+  progress(): Progress;
 }
 
 /** An ed25519 key: `privateKey` for `auth.privateKey`, `publicKey` for `authorized_keys`. */

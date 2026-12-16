@@ -14,6 +14,7 @@ use crate::driver::{Driver, DriverError};
 use crate::event::Event;
 use crate::harness::{Harness, LaunchSpec};
 use crate::pi::PiDriver;
+use crate::progress::Progress;
 use crate::state::{SessionState, StateTracker};
 use crate::transcript::Transcript;
 
@@ -89,6 +90,8 @@ pub struct Session {
     start_model: Option<String>,
     /// Every item the events so far described.
     transcript: Transcript,
+    /// Plans, goal and activity folded from the same events.
+    progress: Progress,
     /// When the harness last sent output, for [`Session::tick`].
     last_output_ms: Option<u64>,
     /// The first prompt of a [`Session::launched`] session, for a harness
@@ -153,7 +156,7 @@ impl Session {
                 cfg.client_tag = client_tag;
                 let d = AcpDriver::new(harness, cfg);
                 let spec = d.launch(None);
-                (AnyDriver::Acp(d), spec)
+                (AnyDriver::Acp(Box::new(d)), spec)
             }
         };
         launch.sandbox = sandbox.map(|s| crate::sandbox::rules(harness, &s));
@@ -165,6 +168,7 @@ impl Session {
             launch,
             start_model,
             transcript: Transcript::new(),
+            progress: Progress::new(),
             last_output_ms: None,
             pending_prompt: None,
         }
@@ -196,6 +200,7 @@ impl Session {
                 .then(|| spec.model.clone())
                 .flatten(),
             transcript: Transcript::new(),
+            progress: Progress::new(),
             last_output_ms: None,
             pending_prompt: prompt,
         }
@@ -252,7 +257,7 @@ impl Session {
         for mut event in got {
             let opened = matches!(event, Event::SessionStarted { .. });
             self.note(&mut event, now_ms);
-            self.follow(event, &mut events);
+            self.follow(event, now_ms, &mut events);
             if opened && let Some(prompt) = self.pending_prompt.take() {
                 let d = self.driver.get_mut();
                 match d.command(prompt) {
@@ -264,6 +269,7 @@ impl Session {
                         Event::Notice {
                             message: format!("Couldn't send the first prompt: {e}"),
                         },
+                        now_ms,
                         &mut events,
                     ),
                 }
@@ -294,7 +300,7 @@ impl Session {
         let mut events = Vec::with_capacity(got.len());
         for mut event in got {
             self.note(&mut event, now_ms);
-            self.follow(event, &mut events);
+            self.follow(event, now_ms, &mut events);
         }
         events
     }
@@ -318,8 +324,8 @@ impl Session {
         });
         self.note(&mut state, now_ms);
         let mut events = Vec::new();
-        self.follow(state, &mut events);
-        self.follow(Event::Exited { code }, &mut events);
+        self.follow(state, now_ms, &mut events);
+        self.follow(Event::Exited { code }, now_ms, &mut events);
         events
     }
 
@@ -329,14 +335,22 @@ impl Session {
         &self.transcript
     }
 
+    /// Where the agent is in its work: its plans, goal and activity.
+    pub fn progress(&self) -> &Progress {
+        &self.progress
+    }
+
     /// Applies `event` to the transcript and passes it on, after completions
     /// for the items it leaves unfinished for good (a turn ended without
     /// completing every tool call), so the events tell the same story.
-    fn follow(&mut self, event: Event, out: &mut Vec<Event>) {
+    fn follow(&mut self, event: Event, now_ms: u64, out: &mut Vec<Event>) {
         for change in self.transcript.settle(&event) {
-            out.push(self.transcript.completion(&change));
+            let done = self.transcript.completion(&change);
+            self.progress.apply(&done, now_ms, false);
+            out.push(done);
         }
         self.transcript.apply(&event);
+        self.progress.apply(&event, now_ms, false);
         out.push(event);
     }
 
@@ -387,7 +401,7 @@ enum AnyDriver {
     Claude(ClaudeDriver),
     Codex(CodexDriver),
     Pi(PiDriver),
-    Acp(AcpDriver),
+    Acp(Box<AcpDriver>),
     Boxed(BoxedDriver),
 }
 
@@ -405,7 +419,7 @@ impl AnyDriver {
             AnyDriver::Claude(d) => d,
             AnyDriver::Codex(d) => d,
             AnyDriver::Pi(d) => d,
-            AnyDriver::Acp(d) => d,
+            AnyDriver::Acp(d) => d.as_ref(),
             AnyDriver::Boxed(d) => d.0.as_ref(),
         }
     }
@@ -415,7 +429,7 @@ impl AnyDriver {
             AnyDriver::Claude(d) => d,
             AnyDriver::Codex(d) => d,
             AnyDriver::Pi(d) => d,
-            AnyDriver::Acp(d) => d,
+            AnyDriver::Acp(d) => d.as_mut(),
             AnyDriver::Boxed(d) => d.0.as_mut(),
         }
     }

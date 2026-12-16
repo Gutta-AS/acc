@@ -354,6 +354,11 @@ impl Session {
             .map(item)
             .collect()
     }
+
+    /// Where the agent is in its work: its plans, goal and activity.
+    pub fn progress(&self) -> AccProgress {
+        lock(&self.inner).progress().into()
+    }
 }
 
 // ---------------------------------------------------------------------------

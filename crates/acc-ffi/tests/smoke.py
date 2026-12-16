@@ -78,6 +78,11 @@ def main() -> None:
     state = session.state()
     assert state is not None and state.source == acc.StateSource.NATIVE and state.observed_at_ms > 1_000
 
+    # Activity without a plan: the denied Bash call failed.
+    progress = session.progress()
+    assert progress.activity.turns >= 1 and progress.activity.items_failed >= 1, progress
+    assert progress.plan is None and progress.percent is None and progress.counts is None
+
     try:
         session.send(acc.Command.ANSWER_PERMISSION(request_id="nope", option_id="x"))
         raise AssertionError("expected an error")

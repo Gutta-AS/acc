@@ -20,6 +20,8 @@ usage:
   acc run <harness> [cwd] [--resume ID] [--model M] [--program PATH] [--json]
                                         drive a harness headlessly (claude, codex, pi, cursor,
                                         copilot, opencode, agy); type prompts or :help on stdin
+      [--ask-for-plan]                  ask the agent to keep a to-do list; its progress
+                                        (3/7 · step) shows beside the state
       [--sandbox [workspace|read-only]] [--sandbox-write PATH]... [--sandbox-hide PATH]...
       [--sandbox-show-credentials]
                                         confine it (Seatbelt on macOS, bubblewrap on Linux): write

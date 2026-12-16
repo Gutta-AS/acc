@@ -25,6 +25,7 @@ use acc_core::event::{ItemKind, PlanStatus};
 use acc_core::harness::LaunchSpec;
 use acc_core::item::ItemDetail;
 use acc_core::pi::PiDriver;
+use acc_core::progress::{self, Progress};
 use acc_core::sandbox::{Preset, Sandbox};
 use acc_core::state::RunState;
 use acc_core::{Event, Harness};
@@ -61,6 +62,7 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
     let mut ssh = crate::remote::Options::default();
     let mut attach = None;
     let mut sandbox = SandboxFlags::default();
+    let mut ask_for_plan = false;
     let mut it = args.iter().copied().peekable();
     while let Some(arg) = it.next() {
         if sandbox.take(arg, &mut it)? {
@@ -76,6 +78,7 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
             "--identity" => ssh.identity = Some(value()?),
             "--insecure" => ssh.insecure = true,
             "--attach" => attach = Some(value()?),
+            "--ask-for-plan" => ask_for_plan = true,
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag:?}")),
             dir => dir.clone_into(&mut cwd),
         }
@@ -113,7 +116,14 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
                 auto_title: resume.is_none() && attach.is_none(),
                 ..ClaudeConfig::default()
             });
-            let spec = d.launch(resume.as_deref());
+            let mut spec = d.launch(resume.as_deref());
+            if ask_for_plan {
+                spec.args.extend([
+                    "--append-system-prompt".to_owned(),
+                    progress::ASK_FOR_PLAN.to_owned(),
+                    format!("--allowedTools={}", progress::CLAUDE_TASK_TOOLS),
+                ]);
+            }
             (Box::new(d), spec)
         }
         Harness::Codex => {
@@ -121,6 +131,7 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
                 resume: resume.clone(),
                 cwd: Some(cwd_str.clone()),
                 model: model.take(),
+                developer_instructions: progress::with_ask_for_plan(None, ask_for_plan),
                 ..CodexConfig::default()
             });
             let spec = d.launch(None);
@@ -128,6 +139,9 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
         }
         // pi takes its model at runtime; set below once it is up.
         Harness::Pi => {
+            if ask_for_plan {
+                eprintln!("acc: pi has no to-do tool; --ask-for-plan does nothing for it");
+            }
             let d = PiDriver::new();
             let spec = d.launch(resume.as_deref());
             (Box::new(d), spec)
@@ -142,6 +156,7 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
             let mut cfg = AcpConfig::new(&cwd_str, start);
             cfg.model = model.take();
             cfg.client_tag = format!("cli{}", std::process::id());
+            cfg.ask_for_plan = ask_for_plan;
             let d = AcpDriver::new(harness, cfg);
             let spec = d.launch(None);
             (Box::new(d), spec)
@@ -159,6 +174,7 @@ pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
         Some(r) => {
             let mut record = acc_core::session::SessionSpec::new("", harness, &cwd_str, spec.clone(), 0);
             record.sandbox = sandbox;
+            record.ask_for_plan = ask_for_plan;
             Link::Remote(r.start(record, attach.as_deref(), replay, tx.clone())?)
         }
         None => spawn_local(harness, &spec, &cwd_str, tx.clone())?,
@@ -551,6 +567,8 @@ struct Printer {
     /// Streaming text is on an unfinished line.
     mid_line: bool,
     last_request: Option<String>,
+    /// Plans and activity, for the progress shown beside the state.
+    progress: Progress,
 }
 
 impl Printer {
@@ -561,6 +579,7 @@ impl Printer {
             kinds: HashMap::new(),
             mid_line: false,
             last_request: None,
+            progress: Progress::new(),
         }
     }
 
@@ -576,6 +595,7 @@ impl Printer {
         if let Event::PermissionRequested { request_id, .. } = event {
             self.last_request = Some(request_id.clone());
         }
+        self.progress.apply(event, now_ms(), false);
         if self.json {
             println!("{}", serde_json::to_string(event).unwrap_or_default());
             return;
@@ -608,7 +628,13 @@ impl Printer {
                     RunState::Exited => "exited".to_owned(),
                 };
                 let msg = s.message.as_deref().map(|m| format!(": {m}")).unwrap_or_default();
-                self.line(&format!("[state {state}{msg}]"));
+                let at = match status_line(&self.progress) {
+                    Some(p) if matches!(s.state, RunState::Working { .. } | RunState::Blocked { .. }) => {
+                        format!(" · {p}")
+                    }
+                    _ => String::new(),
+                };
+                self.line(&format!("[state {state}{msg}{at}]"));
             }
             Event::ItemStarted { id, kind, detail, .. } => {
                 self.kinds.insert(id.clone(), *kind);
@@ -694,7 +720,14 @@ impl Printer {
                 }
             }
             Event::Plan(plan) => {
-                self.line("☰ plan");
+                let head = match &plan.parent {
+                    Some(parent) => format!("☰ plan of subagent {parent}"),
+                    None => match status_line(&self.progress) {
+                        Some(p) if self.progress.plan.is_some() => format!("☰ plan {p}"),
+                        _ => "☰ plan".to_owned(),
+                    },
+                };
+                self.line(&head);
                 for e in &plan.entries {
                     let mark = match e.status {
                         PlanStatus::Pending => ' ',
@@ -704,6 +737,11 @@ impl Printer {
                     self.line(&format!("  [{mark}] {}", e.content));
                 }
             }
+            Event::Goal { goal: Some(g) } => {
+                let status = format!("{:?}", g.status).to_lowercase();
+                self.line(&format!("◎ goal ({status}): {}", g.objective));
+            }
+            Event::Goal { goal: None } => self.line("◎ goal cleared"),
             Event::Exited { code } => self.line(&format!(
                 "● exited ({})",
                 code.map_or("signal".into(), |c| c.to_string())
@@ -728,6 +766,22 @@ impl Printer {
             | Event::Unrecognized { .. }
             | Event::Native { .. } => {}
         }
+    }
+}
+
+/// Where the agent is, in a few words: `3/7 · Running tests` with a plan,
+/// else what it is doing right now.
+fn status_line(p: &Progress) -> Option<String> {
+    match (p.counts(), p.current_step()) {
+        (Some(c), Some(step)) => {
+            let text = match (&step.active, step.status) {
+                (Some(active), PlanStatus::InProgress) => active,
+                _ => &step.content,
+            };
+            Some(format!("{}/{} · {}", c.completed, c.total, truncate(text)))
+        }
+        (Some(c), None) => Some(format!("{}/{}", c.completed, c.total)),
+        (None, _) => p.activity.current.as_ref().map(|c| truncate(&c.label)),
     }
 }
 
