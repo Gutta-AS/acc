@@ -11,7 +11,7 @@ use acc_core::harness as core_h;
 use acc_core::state::{self as core_st, BlockKind, RunState};
 use serde_json::Value;
 
-use crate::acc_types::{AccItemDetail, AccItemStatus};
+use crate::acc_types::{AccApproval, AccAuthMethod, AccItemDetail, AccItemStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum Harness {
@@ -438,6 +438,20 @@ pub enum Event {
         /// The harness's own tool input or request parameters as JSON; a
         /// question's questions.
         native_json: Option<String>,
+        /// Who the harness says decides it (`User` when its auto review
+        /// escalated the call), when it says.
+        approval: Option<AccApproval>,
+    },
+    /// Who decided whether a tool item runs without asking.
+    ItemApproval {
+        id: String,
+        approval: AccApproval,
+    },
+    /// The agent needs a login before the session opens (the state is
+    /// `BlockedAuth`); answer with `Command::Authenticate`.
+    AuthRequired {
+        message: String,
+        methods: Vec<AccAuthMethod>,
     },
     PermissionResolved {
         request_id: String,
@@ -474,8 +488,8 @@ pub enum Event {
     Panel {
         panel_json: String,
     },
-    /// The agent's to-do list, replacing the previous one, as
-    /// `acc_core::event::Plan` JSON.
+    /// The agent's to-do list, replacing the previous one with the same
+    /// id, as `acc_core::event::Plan` JSON.
     Plan {
         plan_json: String,
     },
@@ -483,6 +497,10 @@ pub enum Event {
     /// `acc_core::event::Goal` JSON; `None` clears it.
     Goal {
         goal_json: Option<String>,
+    },
+    /// The plan with this id was cancelled; only sent for a known plan.
+    PlanRemoved {
+        id: String,
     },
     /// The turn's aggregated unified diff so far.
     TurnDiff {
@@ -551,7 +569,9 @@ impl From<core_ev::Event> for Event {
                 item_id,
                 detail,
                 native,
+                approval,
             } => Self::PermissionRequested {
+                approval: approval.map(Into::into),
                 request_id,
                 title,
                 kind: kind.into(),
@@ -566,6 +586,14 @@ impl From<core_ev::Event> for Event {
                         kind: o.kind.map(Into::into),
                     })
                     .collect(),
+            },
+            E::ItemApproval { id, approval } => Self::ItemApproval {
+                id,
+                approval: approval.into(),
+            },
+            E::AuthRequired { message, methods } => Self::AuthRequired {
+                message,
+                methods: methods.into_iter().map(Into::into).collect(),
             },
             E::PermissionResolved { request_id } => Self::PermissionResolved { request_id },
             E::Usage(u) => Self::UsageUpdated { usage: u.into() },
@@ -590,6 +618,7 @@ impl From<core_ev::Event> for Event {
             E::Goal { goal } => Self::Goal {
                 goal_json: goal.and_then(|g| serde_json::to_string(&g).ok()),
             },
+            E::PlanRemoved { id } => Self::PlanRemoved { id },
             E::TurnDiff { turn_id, diff } => Self::TurnDiff { turn_id, diff },
         }
     }
@@ -689,12 +718,21 @@ pub enum Command {
         name: String,
         args: String,
     },
+    /// Logs in with one of `Event::AuthRequired`'s methods (ACP agents).
+    Authenticate {
+        method_id: String,
+    },
     Refresh,
     /// Continue in another harness; only a detached `AccSession` can
     /// (it answers with a relaunch).
     Handoff {
         harness: Harness,
         prompt: Option<String>,
+    },
+    /// Continue under another account profile; only a detached
+    /// `AccSession` can (it answers with a relaunch).
+    SwitchAccount {
+        account: Option<String>,
     },
 }
 
@@ -729,11 +767,13 @@ impl From<Command> for core_cmd::Command {
                 option_id,
             },
             Command::Invoke { name, args } => Self::Invoke { name, args },
+            Command::Authenticate { method_id } => Self::Authenticate { method_id },
             Command::Refresh => Self::Refresh,
             Command::Handoff { harness, prompt } => Self::Handoff {
                 harness: harness.into(),
                 prompt,
             },
+            Command::SwitchAccount { account } => Self::SwitchAccount { account },
         }
     }
 }

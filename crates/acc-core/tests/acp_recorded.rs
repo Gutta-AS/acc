@@ -1,7 +1,9 @@
 //! Replays real ACP sessions recorded from Copilot CLI 1.0.95 and opencode
 //! 1.18.35 (`acc acp` against a local mock model) and Cursor Agent 2026.10.01
 //! (its own default model; 2026.11.05 adds a subagent turn), each one shell tool call that needs approval,
-//! and Antigravity CLI 1.5.25 (see [`AGY_OUT`]). `*.out.ndjson` is what the agent wrote, `*.in.ndjson` what
+//! and Antigravity CLI 1.5.25 (see [`AGY_OUT`]; and its auto review escalating a call, [`AGY_REVIEW_OUT`]), Grok Build 2.0.21, which replaced the Cursor
+//! CLI, signed out (see [`GROK_OUT`]), and a steered turn on Copilot CLI 1.0.127 and
+//! Antigravity CLI 1.5.31 (see [`COPILOT_STEER_OUT`]). `*.out.ndjson` is what the agent wrote, `*.in.ndjson` what
 //! ACC wrote back. Paths and request-id tags were normalized after recording.
 #![cfg(feature = "drivers")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -10,7 +12,7 @@ use acc_core::Harness;
 use acc_core::acp::{AcpConfig, AcpDriver, Start};
 use acc_core::command::{Attachment, Command, OptionId};
 use acc_core::driver::Driver;
-use acc_core::event::{Event, ItemKind};
+use acc_core::event::{Approval, ApprovedBy, Event, ItemKind};
 use acc_core::state::{BlockKind, RunState};
 use serde_json::Value;
 
@@ -21,6 +23,12 @@ const OPENCODE_IN: &str = include_str!("fixtures/acp/opencode-1.18.35.in.ndjson"
 const CURSOR_OUT: &str = include_str!("fixtures/acp/cursor-2026.10.01.out.ndjson");
 const CURSOR_NEW_OUT: &str = include_str!("fixtures/acp/cursor-2026.11.05.out.ndjson");
 const CURSOR_IN: &str = include_str!("fixtures/acp/cursor-2026.10.01.in.ndjson");
+const AGY_REVIEW_OUT: &str = include_str!("fixtures/acp/antigravity-1.5.25-autoreview.out.ndjson");
+const AGY_REVIEW_IN: &str = include_str!("fixtures/acp/antigravity-1.5.25-autoreview.in.ndjson");
+/// Grok Build 2.0.21 started as acc starts Cursor (`agent acp`), signed out:
+/// `session/new` asks for its `grok.com` login ("Sign in with Cursor").
+const GROK_OUT: &str = include_str!("fixtures/acp/cursor-grok-2.0.21-auth.out.ndjson");
+const GROK_IN: &str = include_str!("fixtures/acp/cursor-grok-2.0.21-auth.in.ndjson");
 
 const PROMPT: &str = "Run echo acc-live-test";
 
@@ -33,9 +41,14 @@ fn json_lines(s: &str) -> Vec<Value> {
                 *info = Value::Null;
             }
             // Capabilities added since the recording (compaction updates,
-            // form elicitation, subagent sessions) don't change these turns.
+            // form elicitation, plan operations, subagent sessions) don't change these turns.
             if let Some(caps) = v.pointer_mut("/params/clientCapabilities") {
-                for (path, key) in [("", "elicitation"), ("", "subagents"), ("/session", "compaction")] {
+                for (path, key) in [
+                    ("", "elicitation"),
+                    ("", "plan"),
+                    ("", "subagents"),
+                    ("/session", "compaction"),
+                ] {
                     if let Some(o) = caps.pointer_mut(path).and_then(Value::as_object_mut) {
                         o.remove(key);
                     }
@@ -248,6 +261,115 @@ fn cursor_2026_11_05_turns_with_approval_and_subagent() {
         Event::ItemStarted { kind: ItemKind::Subagent, id, .. } if id.starts_with("call-307864fe"))));
 }
 
+/// Antigravity CLI 1.5.25 in `accept-edits` mode: it advertises
+/// `_meta.antigravity.autoReview` in `initialize`, escalates a shell call
+/// (the `tool_call_update` before the request and the request itself say
+/// `decision: "escalated"`), and ACC reports who decides it.
+#[test]
+fn antigravity_auto_review_escalation() {
+    let mut d = AcpDriver::new(Harness::Antigravity, AcpConfig::new("/home/v/proj", Start::New));
+    let mut written = d.handshake();
+    let mut events = Vec::new();
+    for line in AGY_REVIEW_OUT.split_inclusive('\n') {
+        for ev in d.on_output(line.as_bytes()) {
+            match &ev {
+                Event::SessionStarted { .. } => {
+                    written.extend(d.poll_transmit());
+                    let mode = Command::SetOption {
+                        id: OptionId::Mode,
+                        value: "accept-edits".into(),
+                    };
+                    written.extend(d.command(mode).unwrap());
+                    let prompt = "Run the shell command 'touch c.txt' with your command tool. \
+                                  Do nothing else and reply in one word.";
+                    written.extend(d.command(Command::prompt(prompt)).unwrap());
+                }
+                Event::PermissionRequested {
+                    request_id, options, ..
+                } => {
+                    written.extend(d.poll_transmit());
+                    let answer = Command::AnswerPermission {
+                        request_id: request_id.clone(),
+                        option_id: options[0].id.clone(),
+                    };
+                    written.extend(d.command(answer).unwrap());
+                }
+                _ => {}
+            }
+            events.push(ev);
+        }
+        written.extend(d.poll_transmit());
+    }
+    assert_eq!(
+        json_lines(std::str::from_utf8(&written).unwrap()),
+        json_lines(AGY_REVIEW_IN),
+        "ACC must write exactly what the agent accepted"
+    );
+    let escalated = Approval {
+        approved_by: ApprovedBy::User,
+        trigger: Some("default_fallback".into()),
+        mode: Some("accept-edits".into()),
+    };
+    let tool = "call_5838864953937064373";
+    // Reported once for the item, though the request repeats it.
+    let approvals: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ItemApproval { id, approval } => Some((id.as_str(), approval)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(approvals, [(tool, &escalated)]);
+    let request = events.iter().find_map(|e| match e {
+        Event::PermissionRequested {
+            item_id, approval, ..
+        } => Some((item_id.as_deref(), approval.as_ref())),
+        _ => None,
+    });
+    assert_eq!(request, Some((Some(tool), Some(&escalated))));
+    // The item exists before its approval is reported.
+    let started = events
+        .iter()
+        .position(|e| matches!(e, Event::ItemStarted { id, .. } if id == tool));
+    let approved = events
+        .iter()
+        .position(|e| matches!(e, Event::ItemApproval { .. }));
+    assert!(started < approved, "{events:#?}");
+    assert_eq!(states(&events).last(), Some(&RunState::Done));
+}
+
+#[test]
+fn grok_build_signed_out_blocks_on_auth() {
+    let (events, written) = replay_as_launcher(Harness::Cursor, GROK_OUT);
+    assert_eq!(
+        json_lines(std::str::from_utf8(&written).unwrap()),
+        json_lines(GROK_IN)
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Unrecognized { .. })),
+        "{events:#?}"
+    );
+    assert_eq!(
+        states(&events),
+        [RunState::Blocked {
+            kind: BlockKind::Auth
+        }]
+    );
+    assert!(events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.message.as_deref()
+            == Some("Authentication required (methods: grok.com)"))));
+    let mut d = AcpDriver::new(Harness::Cursor, AcpConfig::new("/home/v/proj", Start::New));
+    d.handshake();
+    d.on_output(GROK_OUT.as_bytes());
+    assert_eq!(
+        d.auth_methods()
+            .iter()
+            .map(|m| (m.id.as_str(), m.name.as_str()))
+            .collect::<Vec<_>>(),
+        [("grok.com", "Cursor")]
+    );
+}
+
 #[test]
 fn recorded_options_and_commands() {
     let mut d = AcpDriver::new(Harness::Copilot, AcpConfig::new("/home/v/proj", Start::New));
@@ -262,7 +384,12 @@ fn recorded_options_and_commands() {
     assert!(mode.current.as_deref().unwrap().starts_with("https://"));
     assert_eq!(mode.current_label(), Some("Agent"));
     assert!(d.commands().iter().any(|c| c.name == "compact"));
-    assert_eq!(d.auth_methods()[0].0, "copilot-login");
+    assert_eq!(d.auth_methods()[0].id, "copilot-login");
+    // Copilot names the login command to run in a terminal.
+    let terminal = d.auth_methods()[0].terminal.as_ref().expect("terminal-auth hint");
+    assert!(terminal.command.ends_with("/copilot"));
+    assert_eq!(terminal.args, ["login"]);
+    assert_eq!(terminal.label.as_deref(), Some("Copilot Login"));
 
     let mut d = AcpDriver::new(Harness::Opencode, AcpConfig::new("/home/v/proj", Start::New));
     d.handshake();
@@ -776,4 +903,249 @@ fn antigravity_load_replays_then_replies() {
     assert_eq!(kinds(ItemKind::UserMessage), 6);
     assert_eq!(kinds(ItemKind::Subagent), 2);
     assert_eq!(states(&events), [RunState::Idle]);
+}
+
+/// A prompt sent while a turn runs, recorded 2026-12-15 with `acc run`
+/// against each agent's own model: the first prompt asks for a long list, the
+/// second goes out once three message chunks have arrived. Copilot 1.0.125+
+/// advertises `_meta.steering.supported`, so ACC sends `_session/steering`
+/// (Copilot answers `injected`, recorded with an empty `HOME`). Antigravity
+/// 1.5.31 advertises nothing and takes a second `session/prompt` into the
+/// running turn: it answers the first at once with a bare `end_turn` (no
+/// usage), and the second's reply ends the turn. Paths and request-id tags
+/// normalized; agy's command list cut to its own commands (the recording
+/// host's skills dropped).
+const COPILOT_STEER_OUT: &str = include_str!("fixtures/acp/copilot-1.0.127-steer.out.ndjson");
+const COPILOT_STEER_IN: &str = include_str!("fixtures/acp/copilot-1.0.127-steer.in.ndjson");
+const AGY_STEER_OUT: &str = include_str!("fixtures/acp/antigravity-1.5.31-steer.out.ndjson");
+const AGY_STEER_IN: &str = include_str!("fixtures/acp/antigravity-1.5.31-steer.in.ndjson");
+const STEER_PROMPTS: [&str; 2] = [
+    "Write the numbers from 1 to 200 as English words, one per line, in plain text. Do not use any tools.",
+    "Change of plan: stop where you are and reply with only the word STEERED.",
+];
+
+/// Replays a steering recording: the first prompt once the session opens,
+/// the second after the third `agent_message_chunk`, as the recording client
+/// did. Checks ACC wrote what it did, and returns the events.
+fn replay_steer(harness: Harness, out_log: &str, in_log: &str) -> Vec<Event> {
+    let mut d = AcpDriver::new(harness, AcpConfig::new("/home/v/proj", Start::New));
+    let mut written = d.handshake();
+    let mut events = Vec::new();
+    let mut chunks = 0;
+    for line in out_log.split_inclusive('\n') {
+        for ev in d.on_output(line.as_bytes()) {
+            written.extend(d.poll_transmit());
+            let started = matches!(ev, Event::SessionStarted { .. });
+            events.push(ev);
+            if started {
+                written.extend(d.command(Command::prompt(STEER_PROMPTS[0])).unwrap());
+                events.extend(d.take_events());
+            }
+        }
+        written.extend(d.poll_transmit());
+        if line.contains(r#""sessionUpdate":"agent_message_chunk""#) {
+            chunks += 1;
+            if chunks == 3 {
+                written.extend(d.command(Command::prompt(STEER_PROMPTS[1])).unwrap());
+                events.extend(d.take_events());
+            }
+        }
+    }
+    assert_eq!(
+        json_lines(std::str::from_utf8(&written).unwrap()),
+        json_lines(in_log),
+        "ACC wrote what the recording client did"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Unrecognized { .. })),
+        "{events:#?}"
+    );
+    events
+}
+
+/// A steered turn is one turn: both prompts show, it ends once, `Done`,
+/// with the usage of the reply that ended it, and the answer to the steer.
+fn check_steered_turn(events: &[Event], input_tokens: u64) {
+    use acc_core::transcript::Transcript;
+
+    assert_eq!(
+        states(events),
+        [
+            RunState::Idle,
+            RunState::Working { progress: None },
+            RunState::Done
+        ]
+    );
+    let ended = events
+        .iter()
+        .filter(|e| matches!(e, Event::TurnCompleted))
+        .count();
+    assert_eq!(ended, 1, "the steer belongs to the running turn");
+    let usage: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Usage(u) => u.input_tokens,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usage, [input_tokens]);
+    let mut t = Transcript::new();
+    for e in events {
+        t.apply(e);
+    }
+    let prompts: Vec<_> = t
+        .items()
+        .iter()
+        .filter(|i| i.kind == ItemKind::UserMessage)
+        .map(|i| i.text.as_str())
+        .collect();
+    assert_eq!(prompts, STEER_PROMPTS);
+    let answer = t
+        .items()
+        .iter()
+        .rfind(|i| i.kind == ItemKind::AgentMessage)
+        .unwrap();
+    assert!(answer.text.ends_with("STEERED"), "{:?}", answer.text);
+}
+
+#[test]
+fn copilot_steers_a_running_turn() {
+    let events = replay_steer(Harness::Copilot, COPILOT_STEER_OUT, COPILOT_STEER_IN);
+    check_steered_turn(&events, 38095);
+}
+
+#[test]
+fn antigravity_steers_a_running_turn_with_a_second_prompt() {
+    let events = replay_steer(Harness::Antigravity, AGY_STEER_OUT, AGY_STEER_IN);
+    check_steered_turn(&events, 5556);
+}
+
+/// Antigravity CLI 1.5.30 (recorded 2026-12-16, scratch settings with
+/// `toolPermission: "strict"`) with one session MCP server, `weather`, a
+/// stdio stub with a `get_forecast` tool. From 1.5.26 agy loads a
+/// client's MCP tools lazily: the model calls them through `call_mcp_tool`
+/// (input `ServerName`, `ToolName`, `Arguments`; ACP kind `execute`), which
+/// asks for a permission like any other tool. Paths normalized.
+const AGY_MCP_OUT: &str = include_str!("fixtures/acp/antigravity-1.5.30-mcp.out.ndjson");
+const AGY_MCP_IN: &str = include_str!("fixtures/acp/antigravity-1.5.30-mcp.in.ndjson");
+
+#[test]
+fn antigravity_lazy_mcp_call_is_the_servers_tool() {
+    use acc_core::item::{ItemDetail, ToolKind};
+    use acc_core::policy::{Decision, Policy, Request, Rule};
+    use acc_core::session::SessionMcpServer;
+
+    let prompt = "Use the get_forecast tool of the weather MCP server to get the forecast for Oslo, then tell me what it said. Do not use any other tool.";
+    let mut cfg = AcpConfig::new("/home/v/proj", Start::New);
+    cfg.mcp_servers = vec![SessionMcpServer {
+        name: "weather".into(),
+        command: "python3".into(),
+        args: vec!["-I".into(), "/home/v/weather_mcp.py".into()],
+        env: Default::default(),
+        url: None,
+        headers: Default::default(),
+    }];
+    let mut d = AcpDriver::new(Harness::Antigravity, cfg);
+    let mut written = d.handshake();
+    let mut events = Vec::new();
+    for line in AGY_MCP_OUT.split_inclusive('\n') {
+        for ev in d.on_output(line.as_bytes()) {
+            written.extend(d.poll_transmit());
+            match &ev {
+                Event::SessionStarted { .. } => written.extend(d.command(Command::prompt(prompt)).unwrap()),
+                Event::PermissionRequested { request_id, .. } => written.extend(
+                    d.command(Command::AnswerPermission {
+                        request_id: request_id.clone(),
+                        option_id: "allow".into(),
+                    })
+                    .unwrap(),
+                ),
+                _ => {}
+            }
+            events.push(ev);
+        }
+        written.extend(d.poll_transmit());
+    }
+    assert_eq!(
+        json_lines(std::str::from_utf8(&written).unwrap()),
+        json_lines(AGY_MCP_IN),
+        "ACC wrote what the recording client did"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Unrecognized { .. })),
+        "{events:#?}"
+    );
+
+    let is_forecast = |detail: &ItemDetail| {
+        matches!(detail, ItemDetail::Tool { tool, kind: ToolKind::Mcp, input, .. }
+            if tool == "mcp__weather__get_forecast" && input == &serde_json::json!({"city": "Oslo"}))
+    };
+    // Every frame of the call is the server's tool, never a shell command.
+    let mut tool_frames = 0;
+    for e in &events {
+        let detail = match e {
+            Event::ItemStarted { kind, detail, .. } => {
+                assert!(matches!(
+                    kind,
+                    ItemKind::ToolCall | ItemKind::AgentMessage | ItemKind::Reasoning | ItemKind::UserMessage
+                ));
+                detail
+            }
+            Event::ItemUpdated { detail, .. } | Event::ItemCompleted { detail, .. } => detail,
+            _ => continue,
+        };
+        if !matches!(detail, ItemDetail::Text) {
+            assert!(is_forecast(detail), "{detail:#?}");
+            tool_frames += 1;
+        }
+    }
+    assert!(tool_frames >= 2);
+    let Some(ItemDetail::Tool { output, .. }) = events.iter().rev().find_map(|e| match e {
+        Event::ItemCompleted { detail, .. } if !matches!(detail, ItemDetail::Text) => Some(detail),
+        _ => None,
+    }) else {
+        panic!("the MCP call completes");
+    };
+    assert_eq!(output.as_deref(), Some("Forecast for Oslo: sunny, 21 C"));
+
+    // The permission names it too, so a policy rule for the server's tools matches.
+    let detail = events
+        .iter()
+        .find_map(|e| match e {
+            Event::PermissionRequested { detail, .. } => detail.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(is_forecast(&detail), "{detail:#?}");
+    let request = Request::new(None, Some(&detail));
+    let allow = |tool: &str| Policy {
+        rules: vec![Rule {
+            decision: Decision::Allow,
+            tool: Some(tool.into()),
+            path: None,
+            command: None,
+        }],
+    };
+    for tool in ["mcp__weather__get_forecast", "mcp__weather__*", "mcp"] {
+        assert_eq!(
+            allow(tool).decide(&request, "/home/v/proj"),
+            Some((Decision::Allow, 0)),
+            "{tool}"
+        );
+    }
+    for tool in ["shell", "mcp__other__*"] {
+        assert_eq!(allow(tool).decide(&request, "/home/v/proj"), None, "{tool}");
+    }
+    assert_eq!(
+        states(&events),
+        [
+            RunState::Idle,
+            RunState::Working { progress: None },
+            RunState::Blocked {
+                kind: BlockKind::Permission
+            },
+            RunState::Working { progress: None },
+            RunState::Done,
+        ]
+    );
 }

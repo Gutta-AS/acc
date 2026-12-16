@@ -12,8 +12,9 @@ use acc_core::command::{
 };
 use acc_core::detached::{FeedEntry, FeedPath, Listing, Status};
 use acc_core::event::{
-    Event, Goal, GoalStatus, ItemKind, Panel, PanelAction, PanelRow, PanelSection, PermissionOption,
-    PermissionOptionKind, Plan, PlanEntry, PlanPriority, PlanStatus, Quota, QuotaWindow, Usage,
+    Approval, ApprovedBy, AuthMethod, Event, Goal, GoalStatus, ItemKind, Panel, PanelAction, PanelRow,
+    PanelSection, PermissionOption, PermissionOptionKind, Plan, PlanEntry, PlanPriority, PlanStatus, Quota,
+    QuotaWindow, TerminalAuth, Usage,
 };
 use acc_core::harness::{Availability, Compat, Launcher};
 use acc_core::item::{DiffLine, FileChangeKind, FileDiff, Hunk, ItemDetail, LineTag, ToolKind};
@@ -75,6 +76,11 @@ mirror_enum!(
     AccPermissionOptionKind <=> PermissionOptionKind { AllowOnce, AllowAlways, RejectOnce, RejectAlways }
 );
 mirror_enum!(
+    /// Who approves a tool call: the harness on its own (`Agent`), a
+    /// person it escalated to (`User`), or ACC's policy.
+    AccApprovedBy <=> ApprovedBy { Agent, User, Policy }
+);
+mirror_enum!(
     /// What a session follower recorded.
     AccHostState <=> HostState { Blocked, Done, Error, Exited }
 );
@@ -127,6 +133,27 @@ impl From<SessionState> for AccSessionState {
     }
 }
 
+/// Who decided whether a tool call runs, and why, as far as anyone says.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AccApproval {
+    pub approved_by: AccApprovedBy,
+    /// The harness's own name for what made it decide (Antigravity's
+    /// trigger type, such as `default_fallback`).
+    pub trigger: Option<String>,
+    /// The harness's permission mode it decided in (`auto`, `accept-edits`).
+    pub mode: Option<String>,
+}
+
+impl From<Approval> for AccApproval {
+    fn from(a: Approval) -> Self {
+        Self {
+            approved_by: a.approved_by.into(),
+            trigger: a.trigger,
+            mode: a.mode,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AccPermissionOption {
     pub id: String,
@@ -141,6 +168,47 @@ impl From<PermissionOption> for AccPermissionOption {
             id: o.id,
             label: o.label,
             kind: o.kind.map(Into::into),
+        }
+    }
+}
+
+/// One way the agent offers to log in; run it with `AccCommand::Authenticate`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AccAuthMethod {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    /// A login command to run in a terminal on the agent's host first.
+    pub terminal: Option<AccTerminalAuth>,
+}
+
+/// A command that logs in interactively, to run in a terminal.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AccTerminalAuth {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
+    pub label: Option<String>,
+}
+
+impl From<AuthMethod> for AccAuthMethod {
+    fn from(m: AuthMethod) -> Self {
+        Self {
+            id: m.id,
+            name: m.name,
+            description: m.description,
+            terminal: m.terminal.map(Into::into),
+        }
+    }
+}
+
+impl From<TerminalAuth> for AccTerminalAuth {
+    fn from(t: TerminalAuth) -> Self {
+        Self {
+            command: t.command,
+            args: t.args,
+            env: t.env.into_iter().collect(),
+            label: t.label,
         }
     }
 }
@@ -160,6 +228,10 @@ pub struct AccPermission {
     /// The harness's own tool input or request parameters as JSON (empty
     /// when none); a question's questions.
     pub native_json: String,
+    /// Who the harness says decides it (`User` when its auto review
+    /// escalated the call), when it says.
+    #[uniffi(default = None)]
+    pub approval: Option<AccApproval>,
 }
 
 impl From<Permission> for AccPermission {
@@ -172,6 +244,7 @@ impl From<Permission> for AccPermission {
             item_id: p.item_id,
             detail: p.detail.map(Into::into),
             native_json: json(&p.native),
+            approval: p.approval.map(Into::into),
         }
     }
 }
@@ -318,6 +391,18 @@ pub enum AccEvent {
     PermissionRequested {
         permission: AccPermission,
     },
+    /// Who decided whether a tool item runs without asking; becomes the
+    /// item's `approval`.
+    ItemApproval {
+        id: String,
+        approval: AccApproval,
+    },
+    /// The agent needs a login before the session opens (the state is
+    /// blocked on auth); answer with `AccCommand::Authenticate`.
+    AuthRequired {
+        message: String,
+        methods: Vec<AccAuthMethod>,
+    },
     PermissionResolved {
         request_id: String,
     },
@@ -341,9 +426,13 @@ pub enum AccEvent {
         panel: AccPanel,
     },
     /// The agent's to-do list; replaces the previous one with the same
-    /// `parent` (the main conversation's, or a subagent's).
+    /// `id` and `parent` (the main conversation's, or a subagent's).
     Plan {
         plan: AccPlan,
+    },
+    /// The plan with this id was cancelled; only sent for a known plan.
+    PlanRemoved {
+        id: String,
     },
     /// The goal the agent works toward across turns; `None` clears it.
     Goal {
@@ -422,6 +511,7 @@ impl From<Event> for AccEvent {
                 item_id,
                 detail,
                 native,
+                approval,
             } => Self::PermissionRequested {
                 permission: Permission {
                     request_id,
@@ -431,8 +521,17 @@ impl From<Event> for AccEvent {
                     item_id,
                     detail,
                     native,
+                    approval,
                 }
                 .into(),
+            },
+            Event::ItemApproval { id, approval } => Self::ItemApproval {
+                id,
+                approval: approval.into(),
+            },
+            Event::AuthRequired { message, methods } => Self::AuthRequired {
+                message,
+                methods: methods.into_iter().map(Into::into).collect(),
             },
             Event::PermissionResolved { request_id } => Self::PermissionResolved { request_id },
             Event::Usage(u) => Self::Usage { usage: u.into() },
@@ -446,6 +545,7 @@ impl From<Event> for AccEvent {
             Event::Goal { goal } => Self::Goal {
                 goal: goal.map(Into::into),
             },
+            Event::PlanRemoved { id } => Self::PlanRemoved { id },
             Event::TurnDiff { turn_id, diff } => Self::TurnDiff { turn_id, diff },
             Event::TurnCompleted => Self::TurnCompleted,
             Event::Exited { code } => Self::Exited { code },
@@ -684,6 +784,10 @@ pub struct AccItem {
     /// to place it among `AccCheckpoint`s.
     #[uniffi(default = None)]
     pub log_offset: Option<u64>,
+    /// Who decided whether this tool call runs without asking, when anyone
+    /// says (see `AccEvent::ItemApproval`).
+    #[uniffi(default = None)]
+    pub approval: Option<AccApproval>,
 }
 
 pub fn item(i: &Item) -> AccItem {
@@ -699,6 +803,7 @@ pub fn item(i: &Item) -> AccItem {
         started_at_ms: i.started_at_ms,
         completed_at_ms: i.completed_at_ms,
         log_offset: i.log_offset,
+        approval: i.approval.clone().map(Into::into),
     }
 }
 
@@ -854,10 +959,17 @@ impl From<Panel> for AccPanel {
     }
 }
 
-/// The agent's to-do list, whole.
+/// The agent's to-do list, whole: entries, or a Markdown document.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AccPlan {
+    /// Which plan this is, when the harness keeps several (ACP's `planId`).
+    pub id: Option<String>,
+    /// Empty when the plan is a Markdown document.
     pub entries: Vec<AccPlanEntry>,
+    /// The whole plan as Markdown, instead of entries.
+    pub markdown: Option<String>,
+    /// The absolute path of the file holding a Markdown plan, if any.
+    pub path: Option<String>,
     /// Why the plan is what it is, when the harness says (Codex).
     pub explanation: Option<String>,
     /// The `Subagent` item this plan belongs to; `None` for the main
@@ -891,7 +1003,10 @@ impl From<PlanEntry> for AccPlanEntry {
 impl From<Plan> for AccPlan {
     fn from(p: Plan) -> Self {
         Self {
+            id: p.id,
             entries: p.entries.into_iter().map(Into::into).collect(),
+            markdown: p.markdown,
+            path: p.path,
             explanation: p.explanation,
             parent: p.parent,
         }
@@ -1100,6 +1215,10 @@ pub enum AccCommand {
         name: String,
         args: String,
     },
+    /// Logs in with one of `AccEvent::AuthRequired`'s methods (ACP agents).
+    Authenticate {
+        method_id: String,
+    },
     Refresh,
     /// Continue the conversation in another harness on the same directory:
     /// answered with `AccOutbound.Relaunch`, primed with the conversation so
@@ -1107,6 +1226,12 @@ pub enum AccCommand {
     Handoff {
         harness: AccHarness,
         prompt: Option<String>,
+    },
+    /// Continue in the same harness under another account profile (`None`:
+    /// its default login): answered with `AccOutbound.Relaunch`, resuming
+    /// the harness's own session where it can.
+    SwitchAccount {
+        account: Option<String>,
     },
 }
 
@@ -1138,11 +1263,13 @@ impl From<AccCommand> for Command {
                 option_id,
             },
             AccCommand::Invoke { name, args } => Command::Invoke { name, args },
+            AccCommand::Authenticate { method_id } => Command::Authenticate { method_id },
             AccCommand::Refresh => Command::Refresh,
             AccCommand::Handoff { harness, prompt } => Command::Handoff {
                 harness: harness.into(),
                 prompt,
             },
+            AccCommand::SwitchAccount { account } => Command::SwitchAccount { account },
         }
     }
 }
@@ -1407,6 +1534,14 @@ pub struct AccLaunchRequest {
     /// Snapshot the working tree at the edges of each turn.
     #[uniffi(default = false)]
     pub checkpoints: bool,
+    /// The account profile to run under (`~/.acc/a/<harness>/<name>/`,
+    /// see `accounts_profile_create_exec`); `None` for the default login.
+    #[uniffi(default = None)]
+    pub account: Option<String>,
+    /// Set on `SwitchAccount`'s relaunch: Claude may resume a session
+    /// another account started. Pass it back unchanged.
+    #[uniffi(default = false)]
+    pub allow_account_switch: bool,
 }
 
 /// A session's spend cap: `amount` above zero, in `unit`.
@@ -1449,8 +1584,8 @@ impl From<acc_core::session::SpendCap> for AccSpendCap {
 }
 
 /// An MCP server for one session: stdio (`command`, `args`, `env`) or HTTP
-/// (`url`, `headers`; Claude and Codex only), exactly one of `command` and
-/// `url`. `name` is 1-64 of `A-Z a-z 0-9 _ -`.
+/// (`url`, `headers`; Claude, Codex, and ACP agents that advertise
+/// `mcpCapabilities.http`), exactly one of `command` and `url`. `name` is 1-64 of `A-Z a-z 0-9 _ -`.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AccSessionMcpServer {
     pub name: String,
@@ -1519,6 +1654,8 @@ impl From<AccLaunchRequest> for LaunchRequest {
             mcp_servers: r.mcp_servers.into_iter().map(Into::into).collect(),
             spend_cap: r.spend_cap.map(Into::into),
             checkpoints: r.checkpoints,
+            account: r.account,
+            allow_account_switch: r.allow_account_switch,
         }
     }
 }
@@ -1549,6 +1686,8 @@ impl From<LaunchRequest> for AccLaunchRequest {
             mcp_servers: r.mcp_servers.into_iter().map(Into::into).collect(),
             spend_cap: r.spend_cap.map(Into::into),
             checkpoints: r.checkpoints,
+            account: r.account,
+            allow_account_switch: r.allow_account_switch,
         }
     }
 }
@@ -1583,6 +1722,11 @@ pub struct AccSessionSpec {
     /// See `AccLaunchRequest::ask_for_plan`.
     #[uniffi(default = false)]
     pub ask_for_plan: bool,
+    /// See `AccLaunchRequest::system_prompt`.
+    #[uniffi(default = None)]
+    pub system_prompt: Option<String>,
+    /// The account profile the session runs under.
+    pub account: Option<String>,
     /// The full spec, to persist and pass back to `AccSession.attach`.
     pub json: String,
 }
@@ -1607,6 +1751,8 @@ impl From<&SessionSpec> for AccSessionSpec {
             deny_instead_of_prompting: s.deny_instead_of_prompting,
             checkpoints: s.checkpoints,
             ask_for_plan: s.ask_for_plan,
+            system_prompt: s.system_prompt.clone(),
+            account: s.account.clone(),
             json: s.to_json(),
         }
     }
@@ -1819,6 +1965,9 @@ pub struct AccUsageRecord {
     pub quota: Option<AccQuota>,
     /// When the session reported `quota`, ms since the Unix epoch.
     pub quota_at_ms: Option<u64>,
+    /// The account profile the session ran under.
+    #[uniffi(default = None)]
+    pub profile: Option<String>,
 }
 
 impl From<UsageRecord> for AccUsageRecord {
@@ -1836,6 +1985,7 @@ impl From<UsageRecord> for AccUsageRecord {
                 .collect(),
             quota: r.quota.map(Into::into),
             quota_at_ms: r.quota_at_ms,
+            profile: r.profile,
         }
     }
 }
@@ -1855,6 +2005,7 @@ impl From<AccUsageRecord> for UsageRecord {
                 .collect(),
             quota: r.quota.map(Into::into),
             quota_at_ms: r.quota_at_ms,
+            profile: r.profile,
         }
     }
 }
@@ -1863,6 +2014,8 @@ impl From<AccUsageRecord> for UsageRecord {
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct AccAccountUsage {
     pub harness: AccHarness,
+    /// The account profile its sessions ran under (`None`: default login).
+    pub profile: Option<String>,
     pub account: Option<String>,
     pub plan: Option<String>,
     pub sessions: u32,
@@ -1875,6 +2028,7 @@ impl From<AccountUsage> for AccAccountUsage {
     fn from(a: AccountUsage) -> Self {
         Self {
             harness: a.harness.into(),
+            profile: a.profile,
             account: a.account,
             plan: a.plan,
             sessions: a.sessions,

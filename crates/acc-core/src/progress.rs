@@ -135,7 +135,8 @@ impl Progress {
         match event {
             Event::Plan(plan) => {
                 self.touch(at_ms);
-                let empty = plan.entries.is_empty();
+                // A Markdown plan has no entries but isn't empty.
+                let empty = plan.entries.is_empty() && plan.markdown.is_none();
                 match &plan.parent {
                     None => self.plan = (!empty).then(|| plan.clone()),
                     // A plan that arrives after its subagent finished has
@@ -146,6 +147,12 @@ impl Progress {
                     Some(parent) => {
                         self.subagent_plans.insert(parent.clone(), plan.clone());
                     }
+                }
+            }
+            Event::PlanRemoved { id } => {
+                self.touch(at_ms);
+                if self.plan.as_ref().and_then(|p| p.id.as_ref()) == Some(id) {
+                    self.plan = None;
                 }
             }
             Event::Goal { goal } => {
@@ -413,6 +420,22 @@ mod tests {
             }
             .with_parent(parent.map(Into::into)),
         )
+    }
+
+    #[test]
+    fn a_markdown_plan_stays_until_it_is_removed() {
+        let mut p = Progress::new();
+        let md = Event::Plan(Plan {
+            id: Some("p1".into()),
+            markdown: Some("# Steps".into()),
+            ..Plan::default()
+        });
+        p.apply(&md, 1, false);
+        assert!(p.plan.is_some());
+        p.apply(&Event::PlanRemoved { id: "other".into() }, 2, false);
+        assert!(p.plan.is_some());
+        p.apply(&Event::PlanRemoved { id: "p1".into() }, 3, false);
+        assert!(p.plan.is_none());
     }
 
     #[test]

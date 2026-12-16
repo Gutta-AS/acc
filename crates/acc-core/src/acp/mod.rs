@@ -25,6 +25,11 @@
 //! per-client tag and responses to other clients' requests are read by shape:
 //! a `stopReason` ends the turn, `configOptions` update the options, and so on.
 //!
+//! A prompt during a turn steers it where the agent can take one: as
+//! `_session/steering` when advertised (`_meta.steering.supported`), or for
+//! Antigravity 1.5.31+ as a second `session/prompt`, whose reply ends the
+//! turn.
+//!
 //! Copilot and Cursor push the session's name (`session_info_update`).
 //! opencode names it too but only reports the name in `session/list`, so
 //! after a turn the driver asks there until a name arrives.
@@ -46,7 +51,10 @@ use crate::command::{
     offer_option, validate_attachments,
 };
 use crate::driver::{Driver, DriverError};
-use crate::event::{Cost, Event, ItemId, ItemKind, PermissionOption, PermissionOptionKind, Plan, Usage};
+use crate::event::{
+    Approval, ApprovedBy, AuthMethod, Cost, Event, ItemId, ItemKind, PermissionOption, PermissionOptionKind,
+    Plan, TerminalAuth, Usage,
+};
 use crate::harness::{Harness, LaunchSpec};
 use crate::image::{self, ImageRef};
 use crate::item::ItemFeed;
@@ -68,6 +76,12 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const MAX_EARLY: usize = 1024;
 /// ACP "authentication required".
 const AUTH_REQUIRED: i64 = -32000;
+/// ACP "resource not found": a request for a session the agent doesn't
+/// have. Antigravity sends it for `session/load` and `session/resume` from
+/// 1.5.15 (earlier: -32603), and for `session/prompt`, `session/set_model`,
+/// `session/set_mode` and `session/set_config_option` from 1.5.23
+/// (earlier: -32602).
+const RESOURCE_NOT_FOUND: i64 = -32002;
 /// How opencode titles a session it hasn't named yet (`New session - <ISO time>`).
 const PLACEHOLDER_TITLE: &str = "New session - ";
 /// How long the agent has to stay silent before a turn it started on its
@@ -109,8 +123,10 @@ pub struct AcpConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<String>,
     /// Client system prompt (`systemPrompt`, `append` mode) sent when the
-    /// session opens; the session fails to open if the agent doesn't
-    /// advertise `sessionCapabilities.systemPrompt`.
+    /// session opens, for agents that advertise it
+    /// (`sessionCapabilities.systemPrompt`, or Antigravity's
+    /// `_meta.antigravity.systemPrompt.append`). Other agents get it ahead
+    /// of the text of a new session's first prompt instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     /// Ask the agent to keep a to-do list ([`crate::progress::ASK_FOR_PLAN`]),
@@ -119,7 +135,10 @@ pub struct AcpConfig {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ask_for_plan: bool,
     /// MCP servers for this session only, sent as `mcpServers` whenever a
-    /// session opens (new, load, resume, fork).
+    /// session opens (new, load, resume, fork). HTTP ones need the agent to
+    /// advertise `mcpCapabilities.http`; without it the session fails to
+    /// open (and a new session or fork is refused) instead of running
+    /// without them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<SessionMcpServer>,
     /// Agent persona passed at spawn (Copilot `--agent`): its prompt and
@@ -144,6 +163,40 @@ impl AcpConfig {
     }
 }
 
+/// How a prompt sent while a turn runs reaches that turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Steering {
+    /// It doesn't: a second `session/prompt` is a turn of its own.
+    #[default]
+    None,
+    /// As `_session/steering`, which the agent advertises with
+    /// `_meta.steering.supported`.
+    Request,
+    /// As a second `session/prompt` (Antigravity 1.5.31+, which advertises
+    /// nothing for it): the agent answers the earlier prompt at once with
+    /// `end_turn` and no usage, and the later one's reply ends the turn.
+    Prompt,
+}
+
+impl Steering {
+    /// Also reads snapshots from before [`Steering::Prompt`], which kept
+    /// whether steering was advertised as a bool.
+    fn from_snapshot<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Advertised(bool),
+            Steering(Steering),
+        }
+        Ok(match <Stored as serde::Deserialize>::deserialize(d)? {
+            Stored::Advertised(true) => Self::Request,
+            Stored::Advertised(false) => Self::None,
+            Stored::Steering(s) => s,
+        })
+    }
+}
+
 /// What a request this client sent was for.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Pending {
@@ -158,6 +211,9 @@ enum Pending {
     },
     Fork,
     Prompt,
+    /// A `session/prompt` another one steered (see [`Steering::Prompt`]):
+    /// the agent replies to it at once, and the turn goes on under the later one.
+    Superseded,
     /// `_session/steering`, with the prompt to send as a normal one if the
     /// turn had already ended.
     Steer {
@@ -271,14 +327,27 @@ pub struct AcpDriver {
     /// `sessionCapabilities.close`: `session/close` frees a session left behind.
     #[serde(default)]
     close_session: bool,
-    /// `_meta.steering.supported`: `_session/steering` redirects a running turn.
-    #[serde(default)]
-    steering: bool,
-    /// `sessionCapabilities.systemPrompt`: `systemPrompt` (append mode) is
-    /// accepted by the session requests.
+    /// How a prompt sent during a turn reaches it.
+    #[serde(default, deserialize_with = "Steering::from_snapshot")]
+    steering: Steering,
+    /// `sessionCapabilities.systemPrompt` (or Antigravity's
+    /// `_meta.antigravity.systemPrompt.append`): `systemPrompt` (append
+    /// mode) is accepted by the session requests.
     #[serde(default)]
     system_prompt: bool,
-    auth_methods: Vec<(String, String)>,
+    /// `_meta.antigravity.autoReview` (agy 1.5.25): tool calls and
+    /// permission requests say whether its auto review approved or
+    /// escalated them.
+    #[serde(default)]
+    auto_review: bool,
+    /// `mcpCapabilities.http`: `mcpServers` may include HTTP servers.
+    #[serde(default)]
+    http_mcp: bool,
+    #[serde(deserialize_with = "auth_methods_compat")]
+    auth_methods: Vec<AuthMethod>,
+    /// Whether the launch system prompt goes in a prompt instead.
+    #[serde(default)]
+    injected_prompt: Injection,
 
     session_id: Option<String>,
     /// The agent has named the active session.
@@ -286,6 +355,9 @@ pub struct AcpDriver {
     titled: bool,
     /// `session/load` is replaying history; don't treat it as live activity.
     replaying: bool,
+    /// The session to resume that the agent said it doesn't have.
+    #[serde(default)]
+    missing_session: Option<String>,
     opts: OptionState,
     harness_commands: Vec<CommandEntry>,
     commands: Vec<CommandEntry>,
@@ -343,6 +415,10 @@ pub struct AcpDriver {
     history: Vec<String>,
     history_next: usize,
     turn_open: bool,
+    /// Plans the agent reported with `plan_update`, by `planId`: a
+    /// `plan_removed` for any other id is ignored, as the schema asks.
+    #[serde(default)]
+    plans: BTreeSet<String>,
     /// Background subagent tool calls (see [`BackgroundRun`]) by item id.
     #[serde(default)]
     background_runs: BTreeMap<ItemId, BackgroundRun>,
@@ -361,6 +437,63 @@ pub struct AcpDriver {
 
 fn yes() -> bool {
     true
+}
+
+/// One entry of `initialize`'s `authMethods`, with the
+/// `_meta["terminal-auth"]` hint Copilot (and Zed's convention) adds.
+fn auth_method(m: &Value) -> Option<AuthMethod> {
+    let id = m.get("id")?.as_str()?.to_owned();
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    let terminal = m.pointer("/_meta/terminal-auth").and_then(|t| {
+        Some(TerminalAuth {
+            command: text(t, "command")?,
+            args: t
+                .get("args")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a.as_str().map(str::to_owned))
+                .collect(),
+            env: t
+                .get("env")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                .collect(),
+            label: text(t, "label"),
+        })
+    });
+    Some(AuthMethod {
+        name: text(m, "name").unwrap_or_else(|| id.clone()),
+        description: text(m, "description"),
+        terminal,
+        id,
+    })
+}
+
+/// Reads `auth_methods` from snapshots taken before they were typed, when
+/// they were `(id, name)` pairs.
+fn auth_methods_compat<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<AuthMethod>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Typed(AuthMethod),
+        Pair(String, String),
+    }
+    let stored: Vec<Stored> = serde::Deserialize::deserialize(d)?;
+    Ok(stored
+        .into_iter()
+        .map(|m| match m {
+            Stored::Typed(m) => m,
+            Stored::Pair(id, name) => AuthMethod {
+                id,
+                name,
+                description: None,
+                terminal: None,
+            },
+        })
+        .collect())
 }
 
 impl AcpDriver {
@@ -390,12 +523,16 @@ impl AcpDriver {
             list_sessions: false,
             set_title: false,
             close_session: false,
-            steering: false,
+            steering: Steering::None,
             system_prompt: false,
+            auto_review: false,
+            http_mcp: false,
+            injected_prompt: Injection::No,
             auth_methods: Vec::new(),
             session_id: None,
             titled: false,
             replaying: false,
+            missing_session: None,
             opts,
             harness_commands: Vec::new(),
             commands: Vec::new(),
@@ -419,6 +556,7 @@ impl AcpDriver {
             history: Vec::new(),
             history_next: 0,
             turn_open: false,
+            plans: BTreeSet::new(),
             background_runs: BTreeMap::new(),
             quiet_ended: false,
             heard: true,
@@ -439,8 +577,8 @@ impl AcpDriver {
         &self.opts.config
     }
 
-    /// `(id, name)` of the agent's authentication methods, from `initialize`.
-    pub fn auth_methods(&self) -> &[(String, String)] {
+    /// The agent's authentication methods, from `initialize`.
+    pub fn auth_methods(&self) -> &[AuthMethod] {
         &self.auth_methods
     }
 
@@ -457,7 +595,7 @@ impl AcpDriver {
     }
 
     /// Runs one of the agent's [`Self::auth_methods`], then opens the session.
-    /// Some methods (Cursor `cursor_login`) open a browser on the host, so
+    /// Some methods (Cursor `cursor_login`, Grok Build `grok.com`) open a browser on the host, so
     /// this is only sent when the user asks for it.
     pub fn authenticate(&mut self, method_id: &str) -> Vec<u8> {
         self.request(
@@ -491,8 +629,14 @@ impl AcpDriver {
         line(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
     }
 
-    /// Params of a `session/new`, `session/load` or `session/resume`: the
-    /// launch system prompt rides along in `append` mode.
+    /// Params of a `session/new`, `session/load`, `session/resume` or
+    /// `session/fork`: the launch system prompt rides along in `append`
+    /// mode, unless it goes in the first prompt instead.
+    ///
+    /// Antigravity 1.5.26+ loads the session MCP servers' tools lazily
+    /// (`call_mcp_tool`) unless asked for eager loading in `_meta`. ACC
+    /// doesn't ask: the lazy call names its server and tool apart, while an
+    /// eager one is `mcp_<server>_<tool>`, ambiguous once a name has an `_`.
     fn session_params(&self, session_id: Option<&str>) -> Value {
         let mut p = json!({ "cwd": self.cfg.cwd, "mcpServers": self.mcp_servers() });
         if let Some(id) = session_id {
@@ -501,7 +645,8 @@ impl AcpDriver {
         let text = crate::progress::with_ask_for_plan(
             self.cfg.system_prompt.as_deref(),
             self.cfg.ask_for_plan && self.system_prompt,
-        );
+        )
+        .filter(|_| self.injected_prompt == Injection::No);
         if let Some(text) = &text {
             p["systemPrompt"] = json!({
                 "mode": "append",
@@ -514,6 +659,17 @@ impl AcpDriver {
     /// `mcpServers` for a session that opens.
     fn mcp_servers(&self) -> Vec<Value> {
         self.cfg.mcp_servers.iter().map(SessionMcpServer::acp).collect()
+    }
+
+    /// Refuses to open a session when it has HTTP MCP servers the agent
+    /// didn't advertise `mcpCapabilities.http` for, rather than dropping them.
+    fn check_http_mcp(&self) -> Result<(), DriverError> {
+        if !self.http_mcp && self.cfg.mcp_servers.iter().any(SessionMcpServer::is_http) {
+            return Err(self.unsupported(
+                "session MCP servers over HTTP (the agent did not advertise mcpCapabilities.http; give it a stdio server)",
+            ));
+        }
+        Ok(())
     }
 
     fn open_session(&mut self) -> Vec<u8> {
@@ -540,7 +696,13 @@ impl AcpDriver {
     /// carries no text block.
     fn prompt(&mut self, text: &str, attachments: &[Attachment]) -> Result<Vec<u8>, DriverError> {
         let sid = self.require_session()?;
-        let prompt = prompt_blocks(text, attachments);
+        let prompt = match self.cfg.system_prompt.as_deref() {
+            Some(system) if self.injected_prompt == Injection::Due => {
+                self.injected_prompt = Injection::Yes;
+                prompt_blocks(&inject_system_prompt(system, text), attachments)
+            }
+            _ => prompt_blocks(text, attachments),
+        };
         let bytes = self.request(
             "session/prompt",
             json!({ "sessionId": sid, "prompt": prompt }),
@@ -552,22 +714,18 @@ impl AcpDriver {
     /// Checks image support and sends, for a prompt whose session is ready
     /// (either immediately, or flushed from [`Self::queued_prompts`]).
     fn try_prompt(&mut self, text: String, attachments: Vec<Attachment>) -> Result<Vec<u8>, DriverError> {
-        if self.steering
+        if !attachments.is_empty() && !self.prompt_images {
+            return Err(DriverError::Unsupported {
+                harness: self.harness,
+                what: "images (the agent did not advertise promptCapabilities.image)",
+            });
+        }
+        let shown = if text.is_empty() { "[image]" } else { &text }.to_owned();
+        if self.steering == Steering::Request
             && self.turn_running()
             && let Ok(sid) = self.require_session()
         {
-            if !attachments.is_empty() && !self.prompt_images {
-                return Err(DriverError::Unsupported {
-                    harness: self.harness,
-                    what: "images (the agent did not advertise promptCapabilities.image)",
-                });
-            }
             let prompt = prompt_blocks(&text, &attachments);
-            let shown = if text.is_empty() {
-                "[image]".to_owned()
-            } else {
-                text.clone()
-            };
             let refs = attachment_refs(&attachments);
             let bytes = self.request(
                 "_session/steering",
@@ -577,14 +735,20 @@ impl AcpDriver {
             self.echo_steer(&shown, refs);
             return Ok(bytes);
         }
-        if !attachments.is_empty() && !self.prompt_images {
-            return Err(DriverError::Unsupported {
-                harness: self.harness,
-                what: "images (the agent did not advertise promptCapabilities.image)",
-            });
+        if self.steering == Steering::Prompt && self.turn_running() && self.require_session().is_ok() {
+            // The running turn takes this prompt, and the agent answers the
+            // earlier one at once: only this one's reply ends the turn.
+            for p in self.pending.values_mut() {
+                if *p == Pending::Prompt {
+                    *p = Pending::Superseded;
+                }
+            }
+            let bytes = self.prompt(&text, &attachments)?;
+            self.echo_steer(&shown, attachment_refs(&attachments));
+            return Ok(bytes);
         }
         let bytes = self.prompt(&text, &attachments)?;
-        self.echo_prompt(if text.is_empty() { "[image]" } else { &text }, &attachments);
+        self.echo_prompt(&shown, &attachments);
         Ok(bytes)
     }
 
@@ -713,6 +877,8 @@ impl AcpDriver {
         let r = result.cloned().unwrap_or(Value::Null);
         match kind {
             Pending::Initialize => self.on_initialized(&r, out),
+            // Logging in again on an open session changes nothing else.
+            Pending::Authenticate if self.phase != Phase::NeedsAuth => {}
             Pending::Authenticate => {
                 self.phase = Phase::Opening;
                 let bytes = self.open_session();
@@ -721,6 +887,14 @@ impl AcpDriver {
             Pending::NewSession | Pending::Fork => {
                 let sid = r.get("sessionId").and_then(Value::as_str).map(str::to_owned);
                 if let Some(sid) = sid {
+                    // A fork has the history that carried it already.
+                    if self.injected_prompt != Injection::No {
+                        self.injected_prompt = if matches!(kind, Pending::NewSession) {
+                            Injection::Due
+                        } else {
+                            Injection::Yes
+                        };
+                    }
                     self.on_session_open(sid, &r, out);
                 } else {
                     self.fail("agent returned no sessionId", out);
@@ -734,6 +908,9 @@ impl AcpDriver {
                 self.on_turn_end(&r, out);
                 self.ask_title();
             }
+            // The turn goes on under the prompt that steered it. A reply that
+            // ended a turn before the steer arrived still counts its usage.
+            Pending::Superseded => push_usage(&r, out),
             Pending::Steer { text, attachments } => {
                 // The turn ended before the agent could take the steer: it
                 // was shown as part of that turn, so send it as the next
@@ -799,11 +976,11 @@ impl AcpDriver {
                 let methods = self
                     .auth_methods
                     .iter()
-                    .map(|(id, _)| id.as_str())
+                    .map(|m| m.id.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
                 let msg = if methods.is_empty() {
-                    message
+                    message.clone()
                 } else {
                     format!("{message} (methods: {methods})")
                 };
@@ -814,12 +991,54 @@ impl AcpDriver {
                     Some(msg),
                     out,
                 );
+                out.push(Event::AuthRequired {
+                    message,
+                    methods: self.auth_methods.clone(),
+                });
             }
-            Pending::Initialize
-            | Pending::Authenticate
-            | Pending::NewSession
-            | Pending::Load { .. }
-            | Pending::Resume { .. } => {
+            Pending::Load { session_id } | Pending::Resume { session_id }
+                if code == Some(RESOURCE_NOT_FOUND) =>
+            {
+                self.replaying = false;
+                self.session_gone(session_id, out);
+            }
+            // The open session went away under us (Antigravity 1.5.23
+            // checks the session first and answers -32002; before, it said
+            // -32602 as if the prompt or the option were wrong).
+            Pending::Prompt | Pending::SetConfig | Pending::SetMode { .. } | Pending::SetModel { .. }
+                if code == Some(RESOURCE_NOT_FOUND) && self.session_id.is_some() =>
+            {
+                if matches!(kind, Pending::Prompt) {
+                    self.echoed_turns = self.echoed_turns.saturating_sub(1);
+                    self.turn_open = false;
+                    self.close_turn_items(out);
+                }
+                let sid = self.session_id.clone().unwrap_or_default();
+                self.session_gone(sid, out);
+                if matches!(kind, Pending::Prompt) {
+                    out.push(Event::TurnCompleted);
+                }
+            }
+            // A failed or cancelled login leaves the session waiting for
+            // another try.
+            Pending::Authenticate if self.phase == Phase::NeedsAuth => {
+                let message = format!("authentication failed: {message}");
+                self.set_state(
+                    RunState::Blocked {
+                        kind: BlockKind::Auth,
+                    },
+                    Some(message.clone()),
+                    out,
+                );
+                out.push(Event::AuthRequired {
+                    message,
+                    methods: self.auth_methods.clone(),
+                });
+            }
+            Pending::Authenticate => out.push(Event::Notice {
+                message: format!("authentication failed: {message}"),
+            }),
+            Pending::Initialize | Pending::NewSession | Pending::Load { .. } | Pending::Resume { .. } => {
                 self.replaying = false;
                 self.fail(&message, out);
             }
@@ -851,9 +1070,19 @@ impl AcpDriver {
                 });
             }
             // The session keeps the name it has; a session that wouldn't
-            // close is the agent's to keep.
-            Pending::ListSessions | Pending::Close => {}
+            // close is the agent's to keep. A steered prompt's turn ends with
+            // the prompt that steered it.
+            Pending::ListSessions | Pending::Close | Pending::Superseded => {}
         }
+    }
+
+    /// The agent says it has no session `session_id`: report
+    /// [`DriverError::SessionNotFound`] (through [`Driver::failure`] too),
+    /// since nothing more can happen on it.
+    fn session_gone(&mut self, session_id: String, out: &mut Vec<Event>) {
+        let err = DriverError::SessionNotFound(session_id.clone());
+        self.missing_session = Some(session_id);
+        self.fail(&err.to_string(), out);
     }
 
     fn fail(&mut self, message: &str, out: &mut Vec<Event>) {
@@ -878,10 +1107,16 @@ impl AcpDriver {
             return;
         }
         if self.cfg.system_prompt.is_some() && self.cfg.start != Start::Attach && !self.system_prompt {
-            self.fail(
-                "agent doesn't advertise sessionCapabilities.systemPrompt, so it can't take a system prompt",
-                out,
-            );
+            // Cursor, Copilot and opencode take no `systemPrompt`.
+            self.injected_prompt = Injection::Yes;
+            out.push(Event::Notice {
+                message:
+                    "The agent takes no system prompt, so it goes ahead of each new session's first prompt"
+                        .into(),
+            });
+        }
+        if let Err(e) = self.check_http_mcp() {
+            self.fail(&e.to_string(), out);
             return;
         }
         if self.cfg.ask_for_plan && self.cfg.start != Start::Attach && !self.system_prompt {
@@ -909,22 +1144,42 @@ impl AcpDriver {
         self.list_sessions = has("list");
         self.set_title = has("title");
         self.close_session = has("close");
-        // opencode 2.2.7 advertises it beside `agentCapabilities`.
-        self.steering = [r.get("_meta"), caps.get("_meta")]
+        // opencode 2.2.7 and Copilot 1.0.125 advertise it beside `agentCapabilities`.
+        let advertised = [r.get("_meta"), caps.get("_meta")]
             .into_iter()
             .flatten()
             .any(|m| m.pointer("/steering/supported").and_then(Value::as_bool) == Some(true));
-        self.system_prompt = has("systemPrompt");
+        // Antigravity 1.5.31 steers with `session/prompt` and says nothing.
+        let agy_steers = self.harness == Harness::Antigravity
+            && r.pointer("/agentInfo/version")
+                .and_then(Value::as_str)
+                .is_some_and(|v| crate::harness::version_at_least(v, "1.5.31"));
+        self.steering = if advertised {
+            Steering::Request
+        } else if agy_steers {
+            Steering::Prompt
+        } else {
+            Steering::None
+        };
+        self.system_prompt = has("systemPrompt")
+            || caps
+                .pointer("/_meta/antigravity/systemPrompt/append")
+                .and_then(Value::as_bool)
+                == Some(true);
+        self.http_mcp = caps
+            .pointer("/mcpCapabilities/http")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.auto_review = caps
+            .pointer("/_meta/antigravity/autoReview")
+            .and_then(Value::as_bool)
+            == Some(true);
         self.auth_methods = r
             .get("authMethods")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|m| {
-                let id = m.get("id")?.as_str()?.to_owned();
-                let name = m.get("name").and_then(Value::as_str).unwrap_or(&id).to_owned();
-                Some((id, name))
-            })
+            .filter_map(auth_method)
             .collect();
         self.rebuild_commands();
     }
@@ -951,7 +1206,12 @@ impl AcpDriver {
         });
         out.push(Event::OptionsChanged);
         self.refresh_palette(out);
-        self.set_state(RunState::Idle, None, out);
+        // A prompt the agent asked while `session/load` replayed (Antigravity
+        // 1.5.15 asks a running session's open prompts again) still waits.
+        let blocked = matches!(self.state, Some((RunState::Blocked { .. }, _)));
+        if !blocked || self.permissions.is_empty() {
+            self.set_state(RunState::Idle, None, out);
+        }
         // In order, so a child's announcement precedes its own updates.
         for (sid, msg) in std::mem::take(&mut self.early) {
             if self.session_id.as_deref() == Some(sid.as_str()) || self.subagents.contains_key(&sid) {
@@ -983,6 +1243,7 @@ impl AcpDriver {
         self.rebuild_commands();
         self.history.clear();
         self.history_next = 0;
+        self.plans.clear();
     }
 
     /// Completes whatever the turn left open. A cancelled or failed turn can
@@ -1008,16 +1269,7 @@ impl AcpDriver {
             self.detached_tools.extend(self.open_tools.iter().cloned());
         }
         self.close_turn_items(out);
-        if let Some(u) = r.get("usage").filter(|u| u.is_object()) {
-            let n = |k: &str| u.get(k).and_then(Value::as_u64);
-            out.push(Event::Usage(Usage {
-                input_tokens: n("inputTokens"),
-                output_tokens: n("outputTokens"),
-                cache_read_tokens: n("cachedReadTokens"),
-                cache_write_tokens: n("cachedWriteTokens"),
-                ..Usage::default()
-            }));
-        }
+        push_usage(r, out);
         let stop = r.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn");
         let (state, message) = match stop {
             // A background subagent reports back by waking the agent.
@@ -1132,12 +1384,16 @@ impl AcpDriver {
             .and_then(Value::as_str)
             .map(|t| self.scoped_tool(sid, t));
         let tool_call_id = scoped.as_ref().map(|(id, _)| id.clone());
+        // agy puts its review on the request; the tool call may carry it too.
+        let approval = self.approval_of(params).or_else(|| self.approval_of(tool));
         if let Some((tid, child)) = scoped {
+            let before = self.reviewed(&tid);
             if self.open_tools.contains(&tid) {
                 self.upgrade_to_subagent(&tid, tool, child.map(|(c, _)| c), out);
             } else {
-                self.start_tool(tid, tool, child, out);
+                self.start_tool(tid.clone(), tool, child, out);
             }
+            self.note_approval(&tid, before, approval.clone(), out);
         }
         let options: Vec<PermissionOption> = params
             .get("options")
@@ -1194,6 +1450,7 @@ impl AcpDriver {
             item_id,
             detail,
             native,
+            approval,
         });
         self.set_state(
             RunState::Blocked {
@@ -1252,6 +1509,7 @@ impl AcpDriver {
             item_id,
             detail: None,
             native,
+            approval: None,
         });
         self.set_state(
             RunState::Blocked {
@@ -1406,7 +1664,20 @@ impl AcpDriver {
                     message: title.to_owned(),
                 });
             }
+            // Agents that don't send plan operations (or predate them).
             "plan" => out.push(Event::Plan(Plan::from_list(update.get("entries"), "content"))),
+            "plan_update" => match plan_update(update) {
+                Some(plan) => {
+                    self.plans.extend(plan.id.clone());
+                    out.push(Event::Plan(plan));
+                }
+                None => out.push(native(kind, update)),
+            },
+            "plan_removed" => {
+                if let Some(id) = str_at(update, "planId").filter(|id| self.plans.remove(*id)) {
+                    out.push(Event::PlanRemoved { id: id.to_owned() });
+                }
+            }
             _ => out.push(native(kind, update)),
         }
     }
@@ -1495,6 +1766,10 @@ impl AcpDriver {
         let Some((id, _)) = &self.open_item else { return };
         match content.get("text").and_then(Value::as_str) {
             Some(text) if content.get("type").and_then(Value::as_str) == Some("text") => {
+                let text = match self.cfg.system_prompt.as_deref() {
+                    Some(system) if kind == ItemKind::UserMessage => strip_system_prompt(system, text),
+                    _ => text,
+                };
                 self.items.delta(id.clone(), text.to_owned(), out);
             }
             // Images, audio and resources ride along as updates to the item.
@@ -1709,6 +1984,7 @@ impl AcpDriver {
                 };
                 let id = id.as_str();
                 self.resolve_permissions_for(id, out);
+                let before = self.reviewed(id);
                 if self.open_tools.contains(id) {
                     self.upgrade_to_subagent(id, update, Some(child.clone()), out);
                     if !is_final(update) {
@@ -1717,6 +1993,7 @@ impl AcpDriver {
                 } else {
                     self.start_tool(id.to_owned(), update, Some((child, parent)), out);
                 }
+                self.note_approval(id, before, self.approval_of(update), out);
                 self.note_session_refs(id, update);
                 self.finish_tool_if_done(id, update, out);
             }
@@ -1974,12 +2251,14 @@ impl AcpDriver {
             return;
         }
         self.working(out);
+        let before = self.reviewed(id);
         if self.open_tools.contains(id) {
             self.upgrade_to_subagent(id, update, None, out);
             self.items.update(id.to_owned(), strip_tag(update), out);
         } else {
             self.start_tool(id.to_owned(), update, None, out);
         }
+        self.note_approval(id, before, self.approval_of(update), out);
         self.note_session_refs(id, update);
         self.finish_tool_if_done(id, update, out);
     }
@@ -1994,6 +2273,7 @@ impl AcpDriver {
             return;
         }
         self.working(out);
+        let before = self.reviewed(id);
         if !self.open_tools.contains(id) {
             self.start_tool(id.to_owned(), update, None, out);
         } else {
@@ -2002,8 +2282,42 @@ impl AcpDriver {
                 self.items.update(id.to_owned(), strip_tag(update), out);
             }
         }
+        self.note_approval(id, before, self.approval_of(update), out);
         self.note_session_refs(id, update);
         self.finish_tool_if_done(id, update, out);
+    }
+
+    /// Antigravity's auto review of a tool call or permission request, read
+    /// once `initialize` advertised it (or when attached, with no
+    /// `initialize` of ours to read it from).
+    fn approval_of(&self, v: &Value) -> Option<Approval> {
+        if self.auto_review || self.cfg.start == Start::Attach {
+            auto_review(v)
+        } else {
+            None
+        }
+    }
+
+    /// The approval tool item `id`'s frames carried so far.
+    fn reviewed(&self, id: &str) -> Option<Approval> {
+        self.approval_of(self.items.native(id)?)
+    }
+
+    /// Reports `approval` for tool item `id`, unless its frames said so
+    /// already (`before`): agy repeats it on the request.
+    fn note_approval(
+        &self,
+        id: &str,
+        before: Option<Approval>,
+        approval: Option<Approval>,
+        out: &mut Vec<Event>,
+    ) {
+        if let Some(approval) = approval.filter(|a| before.as_ref() != Some(a)) {
+            out.push(Event::ItemApproval {
+                id: id.to_owned(),
+                approval,
+            });
+        }
     }
 
     /// Progress on a tool call means its permission was answered, possibly
@@ -2377,6 +2691,10 @@ impl Driver for AcpDriver {
         serde_json::to_value(self).ok()
     }
 
+    fn failure(&self) -> Option<DriverError> {
+        self.missing_session.clone().map(DriverError::SessionNotFound)
+    }
+
     /// The ACP entry point. Resume happens in-protocol ([`Start::Resume`]),
     /// so `resume` doesn't change the command line.
     fn launch(&self, _resume: Option<&str>) -> LaunchSpec {
@@ -2402,6 +2720,7 @@ impl Driver for AcpDriver {
                     "terminal": false,
                     "session": { "configOptions": { "boolean": {} }, "compaction": {} },
                     "elicitation": { "form": {} },
+                    "plan": {},
                     "subagents": {},
                 },
                 "clientInfo": { "name": "acc", "title": "Agent Control Core", "version": crate::VERSION },
@@ -2481,9 +2800,11 @@ impl Driver for AcpDriver {
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter(|v| v.get("type").and_then(Value::as_str) == Some("user.message"))
             .filter_map(|v| {
-                v.pointer("/data/content")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
+                let text = v.pointer("/data/content").and_then(Value::as_str)?;
+                Some(match self.cfg.system_prompt.as_deref() {
+                    Some(system) => strip_system_prompt(system, text).to_owned(),
+                    None => text.to_owned(),
+                })
             })
             .collect();
     }
@@ -2703,6 +3024,7 @@ impl AcpDriver {
                 if self.phase == Phase::Initializing || self.phase == Phase::Failed {
                     return Err(DriverError::NotStarted);
                 }
+                self.check_http_mcp()?;
                 // Free the session left behind; the agent keeps it on disk.
                 let mut bytes = match self.session_id.clone() {
                     Some(sid) if self.close_session => {
@@ -2720,12 +3042,9 @@ impl AcpDriver {
                     return Err(self.unsupported("fork"));
                 }
                 let sid = self.require_session()?;
-                let cwd = self.cfg.cwd.clone();
-                Ok(self.request(
-                    "session/fork",
-                    json!({ "sessionId": sid, "cwd": cwd, "mcpServers": self.mcp_servers() }),
-                    Pending::Fork,
-                ))
+                self.check_http_mcp()?;
+                let params = self.session_params(Some(&sid));
+                Ok(self.request("session/fork", params, Pending::Fork))
             }
             Command::Compact { hint } => self.slash(
                 &["compact", "summarize", "compress"],
@@ -2744,10 +3063,20 @@ impl AcpDriver {
             Command::Review => self.slash(&["review"], "", "review"),
             Command::Shell { .. } => Err(self.unsupported("shell commands")),
             Command::Invoke { name, args } => self.invoke(&name, &args),
+            Command::Authenticate { method_id } => {
+                if self.phase == Phase::Initializing || self.phase == Phase::Failed {
+                    return Err(DriverError::NotStarted);
+                }
+                if !self.auth_methods.iter().any(|m| m.id == method_id) {
+                    return Err(DriverError::InvalidOption(method_id));
+                }
+                Ok(self.authenticate(&method_id))
+            }
             // ACP agents push commands, options and usage as they change;
             // there is nothing to ask for.
             Command::Refresh => Ok(Vec::new()),
             Command::Handoff { .. } => Err(self.unsupported("handoff without a relaunch")),
+            Command::SwitchAccount { .. } => Err(self.unsupported("an account switch without a relaunch")),
             Command::SetOption { id, value } => self.set_option(id, value),
             Command::AnswerPermission {
                 request_id,
@@ -2794,11 +3123,52 @@ fn prompt_blocks(text: &str, attachments: &[Attachment]) -> Vec<Value> {
     prompt
 }
 
+/// Whether the launch system prompt goes ahead of a new session's first
+/// prompt, for agents that take no `systemPrompt`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Injection {
+    /// The agent takes `systemPrompt`, or there is none.
+    #[default]
+    No,
+    /// It goes in a prompt, and the session has had it.
+    Yes,
+    /// It goes in a prompt, and the next `session/prompt` carries it.
+    Due,
+}
+
+/// A new session's first prompt text, with the launch system prompt ahead
+/// of it, for agents that take no `systemPrompt`.
+fn inject_system_prompt(system: &str, text: &str) -> String {
+    format!("<system-prompt>\n{system}\n</system-prompt>\n\n{text}")
+}
+
+/// `text` without the system prompt [`inject_system_prompt`] put ahead of
+/// it, so a replayed or repeated first prompt shows as the user wrote it.
+fn strip_system_prompt<'a>(system: &str, text: &'a str) -> &'a str {
+    let head = inject_system_prompt(system, "");
+    text.strip_prefix(head.as_str()).unwrap_or(text)
+}
+
 /// `native` holds the prompt's image refs ([`image::native`]).
 fn push_prompt(items: &mut ItemFeed, id: ItemId, text: &str, native: Value, out: &mut Vec<Event>) {
     items.start(id.clone(), ItemKind::UserMessage, None, native, out);
     items.delta(id.clone(), text.to_owned(), out);
     items.complete(id, Value::Null, out);
+}
+
+/// Reports the `usage` of a `session/prompt` reply, if it has one.
+fn push_usage(r: &Value, out: &mut Vec<Event>) {
+    if let Some(u) = r.get("usage").filter(|u| u.is_object()) {
+        let n = |k: &str| u.get(k).and_then(Value::as_u64);
+        out.push(Event::Usage(Usage {
+            input_tokens: n("inputTokens"),
+            output_tokens: n("outputTokens"),
+            cache_read_tokens: n("cachedReadTokens"),
+            cache_write_tokens: n("cachedWriteTokens"),
+            ..Usage::default()
+        }));
+    }
 }
 
 fn attachment_refs(attachments: &[Attachment]) -> Value {
@@ -2840,6 +3210,30 @@ fn is_final(update: &Value) -> bool {
     )
 }
 
+/// `_meta.antigravity.autoReview` (agy 1.5.25, `auto` and `accept-edits`
+/// modes), on `tool_call` and `tool_call_update` notifications and on
+/// `session/request_permission`, such as
+/// `{"decision": "escalated", "mode": "accept-edits", "trigger": {"type": "default_fallback"}}`.
+/// An escalated call waits on the user; an approving verdict was the
+/// agent's own (not yet seen: the recorded `auto` sessions carried none on
+/// the calls agy let through). A decision ACC doesn't know is left out.
+fn auto_review(v: &Value) -> Option<Approval> {
+    let review = v.pointer("/_meta/antigravity/autoReview")?;
+    let approved_by = match review.get("decision").and_then(Value::as_str)? {
+        "escalated" | "escalate" | "ask" => ApprovedBy::User,
+        "approved" | "approve" | "auto_approved" | "allowed" | "allow" => ApprovedBy::Agent,
+        _ => return None,
+    };
+    let trigger = review.get("trigger");
+    Some(Approval {
+        approved_by,
+        trigger: trigger
+            .and_then(|t| t.get("type").and_then(Value::as_str).or_else(|| t.as_str()))
+            .map(str::to_owned),
+        mode: str_at(review, "mode").map(str::to_owned),
+    })
+}
+
 /// A tool call without an empty `rawInput` (`{}`, or none yet), so it
 /// doesn't hide the input an earlier update reported.
 fn without_empty_input(tool: &Value) -> Value {
@@ -2860,6 +3254,26 @@ fn strip_tag(update: &Value) -> Value {
         o.remove("sessionUpdate");
     }
     v
+}
+
+/// A `plan_update`'s plan: `items` (entries) or `markdown`, keyed by its
+/// `planId`. `None` for a plan without an id or of a type acc doesn't know.
+fn plan_update(update: &Value) -> Option<Plan> {
+    let plan = update.get("plan")?;
+    let id = str_at(plan, "planId")?.to_owned();
+    match str_at(plan, "type")? {
+        "items" => Some(Plan {
+            id: Some(id),
+            ..Plan::from_list(plan.get("entries"), "content")
+        }),
+        "markdown" => Some(Plan {
+            id: Some(id),
+            markdown: Some(str_at(plan, "content")?.to_owned()),
+            path: str_at(plan, "path").map(str::to_owned),
+            ..Plan::default()
+        }),
+        _ => None,
+    }
 }
 
 /// The sessions a tool call's `session` content items name (schema 1.34).

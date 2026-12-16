@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use crate::event::ItemStatus;
-use crate::event::{Event, ItemId, ItemKind};
+use crate::event::{Approval, Event, ItemId, ItemKind};
 use crate::image::{self, ImageRef};
 use crate::item::{ItemDetail, merge};
 use crate::state::RunState;
@@ -53,6 +53,11 @@ pub struct Item {
     /// items that don't come from the log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_offset: Option<u64>,
+    /// Who decided whether this tool call runs without asking: the
+    /// harness's own reviewer (`agent`, or `user` when it escalated) or
+    /// ACC's policy. `None` where nobody says ([`Event::ItemApproval`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Approval>,
 }
 
 impl Item {
@@ -282,6 +287,7 @@ impl Transcript {
             completed_at_ms: None,
             images: Vec::new(),
             log_offset: self.log_offset,
+            approval: None,
         });
         let last = self.items.len() - 1;
         (&mut self.items[last], true)
@@ -330,6 +336,11 @@ impl Transcript {
                 item.detail = detail.clone();
                 merge(&mut item.native, native);
                 item.keep_images(native);
+                Some(ItemChange::Updated { id: id.clone() })
+            }
+            Event::ItemApproval { id, approval } => {
+                let &i = self.index.get(id)?;
+                self.items[i].approval = Some(approval.clone());
                 Some(ItemChange::Updated { id: id.clone() })
             }
             Event::ItemCompleted {

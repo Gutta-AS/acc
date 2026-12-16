@@ -419,7 +419,7 @@ impl AnyDriver {
             AnyDriver::Claude(d) => d,
             AnyDriver::Codex(d) => d,
             AnyDriver::Pi(d) => d,
-            AnyDriver::Acp(d) => d.as_ref(),
+            AnyDriver::Acp(d) => &**d,
             AnyDriver::Boxed(d) => d.0.as_ref(),
         }
     }
@@ -429,7 +429,7 @@ impl AnyDriver {
             AnyDriver::Claude(d) => d,
             AnyDriver::Codex(d) => d,
             AnyDriver::Pi(d) => d,
-            AnyDriver::Acp(d) => d.as_mut(),
+            AnyDriver::Acp(d) => &mut **d,
             AnyDriver::Boxed(d) => d.0.as_mut(),
         }
     }

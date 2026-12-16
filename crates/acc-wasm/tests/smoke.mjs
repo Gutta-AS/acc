@@ -17,6 +17,7 @@ const fixture = readFileSync(new URL("crates/acc-core/tests/fixtures/claude/perm
 
 assert.ok(acc.version());
 assert.deepEqual(acc.harnesses().map((h) => h.harness), ["claude", "codex", "cursor", "copilot", "pi", "opencode", "antigravity"]);
+assert.deepEqual(acc.harnesses().find((h) => h.harness === "cursor").programs, ["agent", "cursor-agent", "grok"]);
 
 const session = new acc.Session({ harness: "claude", cwd: "/home/v/proj" });
 assert.equal(session.harness, "claude");

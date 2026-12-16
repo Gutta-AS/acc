@@ -185,6 +185,30 @@ fn rate_limit_event_becomes_quota_percentages() {
     assert_eq!(week.resets_at, Some(1_791_853_200));
 }
 
+fn replay_json(d: &mut ClaudeDriver, v: Value) -> Vec<Event> {
+    replay(d, &format!("{v}\n"))
+}
+
+#[test]
+fn initialize_account_names_the_quota() {
+    let mut d = ClaudeDriver::default();
+    replay_json(
+        &mut d,
+        json!({"type": "control_response", "response": {"subtype": "success", "request_id": "x",
+            "response": {"commands": [], "models": [],
+                "account": {"email": "a@example.com", "subscriptionType": "max", "apiProvider": "firstParty"}}}}),
+    );
+    let events = replay_json(
+        &mut d,
+        json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.1}}),
+    );
+    let Some(Event::Quota(q)) = events.iter().find(|e| matches!(e, Event::Quota(_))) else {
+        panic!("quota")
+    };
+    assert_eq!(q.account.as_deref(), Some("a@example.com"));
+    assert_eq!(q.plan.as_deref(), Some("max"));
+}
+
 #[test]
 fn initialize_reply_fills_palette_and_options() {
     let mut d = ClaudeDriver::default();
