@@ -441,6 +441,9 @@ pub enum Event {
         /// Who the harness says decides it (`User` when its auto review
         /// escalated the call), when it says.
         approval: Option<AccApproval>,
+        /// The harness says the call only reads (Copilot's read-only shell
+        /// commands).
+        read_only: bool,
     },
     /// Who decided whether a tool item runs without asking.
     ItemApproval {
@@ -570,8 +573,10 @@ impl From<core_ev::Event> for Event {
                 detail,
                 native,
                 approval,
+                read_only,
             } => Self::PermissionRequested {
                 approval: approval.map(Into::into),
+                read_only,
                 request_id,
                 title,
                 kind: kind.into(),

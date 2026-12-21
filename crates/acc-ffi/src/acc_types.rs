@@ -232,6 +232,10 @@ pub struct AccPermission {
     /// escalated the call), when it says.
     #[uniffi(default = None)]
     pub approval: Option<AccApproval>,
+    /// The harness says the call only reads (Copilot's read-only shell
+    /// commands); a `read_only` policy rule can allow these.
+    #[uniffi(default = false)]
+    pub read_only: bool,
 }
 
 impl From<Permission> for AccPermission {
@@ -245,6 +249,7 @@ impl From<Permission> for AccPermission {
             detail: p.detail.map(Into::into),
             native_json: json(&p.native),
             approval: p.approval.map(Into::into),
+            read_only: p.read_only,
         }
     }
 }
@@ -512,6 +517,7 @@ impl From<Event> for AccEvent {
                 detail,
                 native,
                 approval,
+                read_only,
             } => Self::PermissionRequested {
                 permission: Permission {
                     request_id,
@@ -522,6 +528,7 @@ impl From<Event> for AccEvent {
                     detail,
                     native,
                     approval,
+                    read_only,
                 }
                 .into(),
             },
@@ -2099,6 +2106,10 @@ pub struct AccPolicyRule {
     pub path: Option<String>,
     /// A shell command's start, in whole words.
     pub command: Option<String>,
+    /// Matches only calls the harness marks read-only (Copilot's read-only
+    /// shell commands). No harness's settings can say it.
+    #[uniffi(default = false)]
+    pub read_only: bool,
 }
 
 impl From<AccPolicyRule> for Rule {
@@ -2108,6 +2119,7 @@ impl From<AccPolicyRule> for Rule {
             tool: r.tool,
             path: r.path,
             command: r.command,
+            read_only: r.read_only,
         }
     }
 }

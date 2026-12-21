@@ -100,6 +100,11 @@ pub enum Event {
         /// (Antigravity's auto review: `user` for a call it escalated).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approval: Option<Approval>,
+        /// The harness says the call only reads (Copilot's read-only shell
+        /// commands, `_meta["github.com/copilot"].readOnly`). A policy
+        /// [`crate::policy::Rule::read_only`] rule can allow these.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        read_only: bool,
     },
     /// Who decided whether a tool item runs without asking: the harness's
     /// own reviewer (Antigravity's `auto` and `accept-edits` modes), or

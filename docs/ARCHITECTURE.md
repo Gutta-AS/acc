@@ -481,6 +481,15 @@ is `AllowOnce` (or `RejectOnce` / `RejectAlways`), followed by an `Event::Notice
 accept/decline). Questions are always left to the user. One client per session should hold the
 policy, or several answer the same request.
 
+A rule with `read_only: true` matches only requests the harness itself marks read-only
+(`PermissionRequested::read_only`). Copilot 1.0.127+ in manual mode asks before read-only shell
+commands too (`ls`, `cat`, `git status`) and marks them with `_meta["github.com/copilot"].readOnly:
+true` on `session/request_permission` (recorded); `{decision: allow, tool: shell, read_only: true}`
+answers those and nothing else. Copilot would stop asking with
+`clientCapabilities._meta["github.com/copilot"].approveReadOnlyShellCommands: true` on `initialize`
+(recorded too), but ACC doesn't send it: whether they run is the policy's or the client's call. No
+settings file can say read-only, so `merge_settings` skips such a rule.
+
 **Who approved a tool call.** `event::Approval` says who decides whether a tool call runs without
 asking: `ApprovedBy::Agent` (the harness's own reviewer let it through), `User` (it escalated: a
 person answers its request) or `Policy` (ACC's policy answered), with the harness's `trigger` and
