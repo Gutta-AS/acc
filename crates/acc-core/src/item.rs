@@ -578,11 +578,31 @@ fn without_bookkeeping(ext: &Value) -> Value {
 /// which every line of the report is indented by two spaces.
 const HAND_BACK_MARK: &str = "The report follows:\n";
 
+/// How Claude 2.1.353 points at a report sent with `SubagentHandback`, in
+/// the Agent call's result and in the task's `summary`: the report itself
+/// is in the task's `handback_report`.
+const HANDED_BACK_ELSEWHERE: &str = "This agent's report was delivered to you as a message";
+
+/// The report a subagent sent with `SubagentHandback` (Claude 2.1.353, in
+/// auto mode), under auto mode's warning when the review flagged it.
+fn claude_handback(task: &Value) -> Option<String> {
+    let report = task.get("handback_report")?;
+    let text = str_at(report, "text").map(str::trim).filter(|t| !t.is_empty())?;
+    Some(
+        match str_at(report, "note").map(str::trim).filter(|n| !n.is_empty()) {
+            Some(note) => format!("{note}\n\n{text}"),
+            None => text.to_owned(),
+        },
+    )
+}
+
 /// The report inside a Claude subagent's tool result. Claude 2.1 wraps it
 /// in a "[Subagent hand-back]" preamble and indents it; older versions
 /// return it bare. A background launch's acknowledgement is no report.
 fn claude_report(text: &str) -> Option<String> {
-    if text.starts_with("Async agent launched successfully") {
+    if text.starts_with("Async agent launched successfully")
+        || text.trim_start().starts_with(HANDED_BACK_ELSEWHERE)
+    {
         return None;
     }
     let report = match text.split_once(HAND_BACK_MARK) {
@@ -628,7 +648,9 @@ fn claude_subagent(name: &str, ext: &Value, text: &str) -> ItemDetail {
             .or_else(|| owned(result, "prompt")),
         child: owned(result, "agentId").or_else(|| owned(task, "task_id")),
         status,
-        output: report.or_else(|| owned(task, "summary")),
+        output: claude_handback(task).or(report).or_else(|| {
+            owned(task, "summary").filter(|s| !s.trim_start().starts_with(HANDED_BACK_ELSEWHERE))
+        }),
         model: owned(result, "resolvedModel"),
         background: result.get("isAsync").and_then(Value::as_bool) == Some(true)
             || task.get("is_backgrounded").and_then(Value::as_bool) == Some(true),
@@ -1813,6 +1835,34 @@ mod tests {
         assert_eq!(output.as_deref(), Some("Reading files"));
         assert_eq!(status.as_deref(), Some("running"));
         assert_eq!(child.as_deref(), Some("a2"));
+    }
+
+    #[test]
+    fn claude_subagent_report_from_its_handback() {
+        let pointer = "This agent's report was delivered to you as a message from \"a3\" (its SubagentHandback call). Read it there; it is not repeated here.\n";
+        let output = |task: Value| {
+            let ext = json!({"name": "Agent", "input": {"description": "Bg"},
+                "content": [{"type": "text", "text": format!("  {pointer}  \nagentId: a3")}],
+                "task": task});
+            let ItemDetail::Subagent { output, .. } = detail(Harness::Claude, ItemKind::Subagent, &ext, "")
+            else {
+                panic!()
+            };
+            output
+        };
+        let report = json!({"text": "Found x", "toolUseId": "toolu_h"});
+        assert_eq!(
+            output(json!({"summary": pointer, "handback": "send", "handback_report": report})).as_deref(),
+            Some("Found x")
+        );
+        // Flagged by auto mode's review: the warning above the report.
+        let flagged = json!({"text": "Found x", "note": "SECURITY WARNING: check it"});
+        assert_eq!(
+            output(json!({"handback": "flagged", "handback_report": flagged})).as_deref(),
+            Some("SECURITY WARNING: check it\n\nFound x")
+        );
+        // Withheld: no report, and the pointer is none either.
+        assert_eq!(output(json!({"summary": pointer, "handback": "withheld"})), None);
     }
 
     #[test]

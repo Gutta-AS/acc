@@ -1412,6 +1412,82 @@ fn recorded_fork_is_a_subagent_that_wakes_the_session() {
     );
 }
 
+/// Claude Code 2.1.353 in auto mode: a background `Agent` call ends the
+/// turn, its subagent reports through a `SubagentHandback` call, the
+/// `task_notification` carries the report as `handback_report` (its
+/// `summary` only points at it), and the synthetic hand-back message wakes
+/// a second turn.
+const HANDBACK_BG: &str = include_str!("../../tests/fixtures/claude/handback-background-2.1.353.ndjson");
+
+/// The same in the foreground: the `task_notification` comes before the
+/// Agent call's own result, which also only points at the report.
+const HANDBACK_FG: &str = include_str!("../../tests/fixtures/claude/handback-foreground-2.1.353.ndjson");
+
+fn replay_handback(log: &str) -> (crate::transcript::Transcript, Vec<RunState>) {
+    let mut d = ClaudeDriver::default();
+    let mut t = crate::transcript::Transcript::new();
+    let mut states = Vec::new();
+    for line in log.split_inclusive('\n') {
+        for e in d.on_output(line.as_bytes()) {
+            t.settle(&e);
+            t.apply(&e);
+            if let Event::StateChanged(s) = &e {
+                states.push(s.state.clone());
+            }
+        }
+    }
+    (t, states)
+}
+
+#[test]
+fn a_subagent_handback_is_its_report_not_a_tool_call() {
+    use crate::transcript::ItemStatus;
+    for (log, report, background) in [
+        (HANDBACK_BG, "handback-ok", true),
+        (
+            HANDBACK_FG,
+            "Ran `echo foreground-ok` once. Output: foreground-ok",
+            false,
+        ),
+    ] {
+        let (t, states) = replay_handback(log);
+        assert_eq!(states.last(), Some(&RunState::Done), "{states:?}");
+        let subs: Vec<_> = t.subagents().collect();
+        assert_eq!(subs.len(), 1);
+        let sub = subs[0];
+        assert_eq!(sub.status, ItemStatus::Completed);
+        let ItemDetail::Subagent {
+            output,
+            status,
+            background: bg,
+            ..
+        } = sub.detail.clone()
+        else {
+            panic!("subagent detail")
+        };
+        assert_eq!(output.as_deref(), Some(report));
+        assert_eq!(status.as_deref(), Some("completed"));
+        assert_eq!(bg, background);
+        // The child's own work shows; its hand-back call doesn't.
+        let children: Vec<_> = t.children(&sub.id).collect();
+        assert!(
+            children.iter().any(|i| i.kind == ItemKind::CommandExecution),
+            "{children:?}"
+        );
+        assert!(
+            children.iter().all(|i| i.kind != ItemKind::ToolCall),
+            "{children:?}"
+        );
+        // Nor does the synthetic hand-back message as a prompt.
+        assert_eq!(
+            t.top_level().filter(|i| i.kind == ItemKind::UserMessage).count(),
+            1
+        );
+    }
+    let (_, states) = replay_handback(HANDBACK_BG);
+    assert!(states.contains(&RunState::Waiting), "{states:?}");
+}
+
 /// An MCP form elicitation as 2.1.316 sends it: `requested_schema` with
 /// `property_order` (the schema's keys come back sorted).
 fn elicitation(id: &str) -> Value {
