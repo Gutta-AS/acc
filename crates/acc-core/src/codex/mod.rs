@@ -1719,8 +1719,6 @@ fn initial_text(item: &Value) -> Option<String> {
     }
 }
 
-/// A `TurnError`'s message on one line, named by its `codexErrorInfo` where
-/// the kind says more than the message (0.166).
 /// A `ThreadGoal`: `objective`, `status`, `tokensUsed`, `tokenBudget`,
 /// `timeUsedSeconds`. `None` without an objective.
 fn goal_of(g: &Value) -> Option<Goal> {
@@ -1734,6 +1732,8 @@ fn goal_of(g: &Value) -> Option<Goal> {
     })
 }
 
+/// A `TurnError`'s message on one line, named by its `codexErrorInfo` where
+/// the kind says more than the message (0.166).
 fn turn_error(err: &Value) -> Option<String> {
     let msg = str_at(err, "message").filter(|m| !m.is_empty());
     // Unit kinds are strings; kinds with fields are one-key objects.
@@ -1754,12 +1754,37 @@ fn turn_error(err: &Value) -> Option<String> {
         Some("apiKeySpendLimitExceeded") => "API spend limit reached (API key)",
         Some("projectSpendLimitExceeded") => "API spend limit reached (project)",
         Some("organizationSpendLimitExceeded") => "API spend limit reached (organization)",
+        // A managed gateway's spend cap (0.178); the message says how to
+        // restore access.
+        Some("gatewaySpendLimitExceeded") => "Gateway spend limit reached",
+        Some("rateLimitExceeded") => "Rate limited",
+        // Retries ran out on HTTP 429 (0.178): the message ends with
+        // ". Try again at <UTC time>." when the server sent a delay.
+        Some("responseTooManyFailedAttempts")
+            if err
+                .pointer("/codexErrorInfo/responseTooManyFailedAttempts/httpStatusCode")
+                .and_then(Value::as_u64)
+                == Some(429) =>
+        {
+            if let Some(at) = msg.and_then(retry_at) {
+                return Some(format!("Rate limited: try again at {at}"));
+            }
+            "Rate limited"
+        }
         _ => return msg.map(|m| wire::one_line(m, 200)),
     };
     Some(wire::one_line(
         &msg.map_or_else(|| label.to_owned(), |m| format!("{label}: {m}")),
         200,
     ))
+}
+
+/// The deadline in a terminal rate-limit message: "… Try again at
+/// 2026-12-21 22:30:00 UTC.".
+fn retry_at(msg: &str) -> Option<&str> {
+    let (_, at) = msg.rsplit_once("Try again at ")?;
+    let at = at.trim_end().trim_end_matches('.');
+    (!at.is_empty()).then_some(at)
 }
 
 /// Text of a finished item, used when replaying thread history.
