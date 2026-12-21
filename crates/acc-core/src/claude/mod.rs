@@ -689,6 +689,13 @@ impl ClaudeDriver {
                 Some("tool_use" | "server_tool_use") => {
                     let id = owned(&block, "id").or(streamed).unwrap_or(fallback);
                     let name = str_at(&block, "name").unwrap_or_default();
+                    // A subagent's report to its caller (2.1.353, auto
+                    // mode), not work of its own: the `task_notification`
+                    // carries the report to the Agent call as
+                    // `handback_report`.
+                    if name == HANDBACK_TOOL {
+                        continue;
+                    }
                     let ext =
                         json!({"name": name, "input": block.get("input").cloned().unwrap_or(Value::Null)});
                     let kind = tool_kind(name);
@@ -2236,6 +2243,9 @@ fn elicitation_result(native: &Value, option_id: &str) -> Option<Value> {
     }
     Some(json!({"action": "accept", "content": content}))
 }
+
+/// The tool a subagent hands its final report back to its caller with.
+const HANDBACK_TOOL: &str = "SubagentHandback";
 
 /// The item kind of a call to Claude tool `name`.
 pub fn tool_kind(name: &str) -> ItemKind {
