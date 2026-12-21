@@ -471,6 +471,40 @@ fn model_not_found_is_final_and_named() {
         let want = format!("API spend limit reached ({scope})");
         assert_eq!(turn_error(&err).as_deref(), Some(want.as_str()));
     }
+    let err = json!({"message": "", "codexErrorInfo": "gatewaySpendLimitExceeded"});
+    assert_eq!(turn_error(&err).as_deref(), Some("Gateway spend limit reached"));
+    let err = json!({"message": "rate limit exceeded: slow down", "codexErrorInfo": "rateLimitExceeded"});
+    assert_eq!(
+        turn_error(&err).as_deref(),
+        Some("Rate limited: rate limit exceeded: slow down")
+    );
+
+    // Retries that ran out on HTTP 429 (0.178): the deadline, when sent,
+    // replaces the message.
+    let too_many = |message: &str, status: u64| {
+        json!({"message": message,
+            "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": status}}})
+    };
+    let err = too_many(
+        "exceeded retry limit, last status: 429 Too Many Requests. Try again at 2026-12-21 22:30:00 UTC.",
+        429,
+    );
+    assert_eq!(
+        turn_error(&err).as_deref(),
+        Some("Rate limited: try again at 2026-12-21 22:30:00 UTC")
+    );
+    let later = "exceeded retry limit, last status: 429 Too Many Requests. Try again later. \
+        If this keeps happening, check your provider's rate limits.";
+    let want = format!("Rate limited: {later}");
+    assert_eq!(turn_error(&too_many(later, 429)).as_deref(), Some(want.as_str()));
+    let err = too_many("", 429);
+    assert_eq!(turn_error(&err).as_deref(), Some("Rate limited"));
+    // Other statuses keep their bare message.
+    let err = too_many("exceeded retry limit, last status: 503 Service Unavailable", 503);
+    assert_eq!(
+        turn_error(&err).as_deref(),
+        Some("exceeded retry limit, last status: 503 Service Unavailable")
+    );
 }
 
 #[test]
@@ -517,6 +551,50 @@ fn spend_limit_error_is_final_and_names_its_scope() {
         &mut d,
         json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": "t1", "status": "failed",
         "error": {"message": "Spend limit exceeded", "codexErrorInfo": "projectSpendLimitExceeded"}}}}),
+    );
+    assert!(!events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.state != RunState::Error)));
+    assert_eq!(events.last(), Some(&Event::TurnCompleted));
+}
+
+#[test]
+fn gateway_spend_limit_error_is_final_and_keeps_its_guidance() {
+    let mut d = started();
+    let error = json!({"message": "Your workspace hit its spend cap. Ask your admin to raise it.",
+        "codexErrorInfo": "gatewaySpendLimitExceeded"});
+    let events = feed(
+        &mut d,
+        json!({"method": "error", "params": {"threadId": THREAD, "turnId": "t1", "willRetry": false, "error": error}}),
+    );
+    assert!(events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.state == RunState::Error
+            && s.message.as_deref()
+                == Some("Gateway spend limit reached: Your workspace hit its spend cap. Ask your admin to raise it."))));
+    let events = feed(
+        &mut d,
+        json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": "t1", "status": "failed", "error": error}}}),
+    );
+    assert!(!events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.state != RunState::Error)));
+    assert_eq!(events.last(), Some(&Event::TurnCompleted));
+}
+
+#[test]
+fn terminal_rate_limit_is_final_and_names_the_retry_time() {
+    let mut d = started();
+    let error = json!({
+        "message": "exceeded retry limit, last status: 429 Too Many Requests. Try again at 2026-12-21 22:30:00 UTC.",
+        "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 429}}});
+    let events = feed(
+        &mut d,
+        json!({"method": "error", "params": {"threadId": THREAD, "turnId": "t1", "willRetry": false, "error": error}}),
+    );
+    assert!(events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.state == RunState::Error
+            && s.message.as_deref() == Some("Rate limited: try again at 2026-12-21 22:30:00 UTC"))));
+    let events = feed(
+        &mut d,
+        json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": "t1", "status": "failed", "error": error}}}),
     );
     assert!(!events.iter().any(|e| matches!(e,
         Event::StateChanged(s) if s.state != RunState::Error)));
