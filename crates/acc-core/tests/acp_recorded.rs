@@ -3,7 +3,7 @@
 //! (its own default model; 2026.11.05 adds a subagent turn), each one shell tool call that needs approval,
 //! and Antigravity CLI 1.5.25 (see [`AGY_OUT`]; and its auto review escalating a call, [`AGY_REVIEW_OUT`]), Grok Build 2.0.21, which replaced the Cursor
 //! CLI, signed out (see [`GROK_OUT`]), and a steered turn on Copilot CLI 1.0.127 and
-//! Antigravity CLI 1.5.31 (see [`COPILOT_STEER_OUT`]). `*.out.ndjson` is what the agent wrote, `*.in.ndjson` what
+//! Antigravity CLI 1.5.31 (see [`COPILOT_STEER_OUT`]), and Copilot 1.0.127 marking read-only shell commands (see [`COPILOT_READONLY_OUT`]). `*.out.ndjson` is what the agent wrote, `*.in.ndjson` what
 //! ACC wrote back. Paths and request-id tags were normalized after recording.
 #![cfg(feature = "drivers")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -1124,6 +1124,7 @@ fn antigravity_lazy_mcp_call_is_the_servers_tool() {
             tool: Some(tool.into()),
             path: None,
             command: None,
+            read_only: false,
         }],
     };
     for tool in ["mcp__weather__get_forecast", "mcp__weather__*", "mcp"] {
@@ -1148,4 +1149,89 @@ fn antigravity_lazy_mcp_call_is_the_servers_tool() {
             RunState::Done,
         ]
     );
+}
+
+/// Copilot CLI 1.0.127 in its default (manual) permission mode, recorded
+/// 2026-12-21: `ls` asks with `_meta["github.com/copilot"].readOnly: true`
+/// on the `session/request_permission`, `echo hi > b.txt` asks without it.
+/// (With `clientCapabilities._meta["github.com/copilot"]
+/// .approveReadOnlyShellCommands: true` on `initialize` Copilot runs `ls`
+/// without asking; ACC doesn't send it, so its policy and clients decide.)
+const COPILOT_READONLY_OUT: &str = include_str!("fixtures/acp/copilot-1.0.127-readonly.out.ndjson");
+const COPILOT_READONLY_IN: &str = include_str!("fixtures/acp/copilot-1.0.127-readonly.in.ndjson");
+
+#[test]
+fn copilot_marks_read_only_shell_commands() {
+    use acc_core::policy::{Decision, Policy, Request, Rule};
+
+    let prompt = "Run the shell command 'ls' in the current directory, then the shell command 'echo hi > b.txt'. Run each as its own separate shell command, and nothing else.";
+    let mut d = AcpDriver::new(Harness::Copilot, AcpConfig::new("/home/v/proj", Start::New));
+    let mut written = d.handshake();
+    let mut events = Vec::new();
+    for line in COPILOT_READONLY_OUT.split_inclusive('\n') {
+        for ev in d.on_output(line.as_bytes()) {
+            written.extend(d.poll_transmit());
+            match &ev {
+                Event::SessionStarted { .. } => {
+                    written.extend(d.command(Command::prompt(prompt)).unwrap());
+                }
+                Event::PermissionRequested {
+                    request_id, options, ..
+                } => written.extend(
+                    d.command(Command::AnswerPermission {
+                        request_id: request_id.clone(),
+                        option_id: options[0].id.clone(),
+                    })
+                    .unwrap(),
+                ),
+                _ => {}
+            }
+            events.push(ev);
+        }
+        written.extend(d.poll_transmit());
+    }
+    assert_eq!(
+        json_lines(std::str::from_utf8(&written).unwrap()),
+        json_lines(COPILOT_READONLY_IN),
+        "ACC wrote what the recording client did"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Unrecognized { .. })),
+        "{events:#?}"
+    );
+    assert_eq!(events.last(), Some(&Event::TurnCompleted));
+
+    let requests: Vec<(String, Request)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::PermissionRequested {
+                title,
+                detail,
+                read_only,
+                ..
+            } => {
+                let mut r = Request::new(None, detail.as_ref());
+                r.read_only = *read_only;
+                Some((title.clone(), r))
+            }
+            _ => None,
+        })
+        .collect();
+    let flags: Vec<(&str, bool)> = requests.iter().map(|(t, r)| (t.as_str(), r.read_only)).collect();
+    assert_eq!(flags, [("ls", true), ("echo hi > b.txt", false)]);
+
+    let read_only_shell = Policy {
+        rules: vec![Rule {
+            decision: Decision::Allow,
+            tool: Some("shell".into()),
+            path: None,
+            command: None,
+            read_only: true,
+        }],
+    };
+    let decisions: Vec<_> = requests
+        .iter()
+        .map(|(_, r)| read_only_shell.decide(r, "/home/v/proj"))
+        .collect();
+    assert_eq!(decisions, [Some((Decision::Allow, 0)), None]);
 }

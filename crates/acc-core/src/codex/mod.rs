@@ -950,6 +950,7 @@ impl CodexDriver {
             detail,
             native,
             approval: None,
+            read_only: false,
         });
         self.set_state(RunState::Blocked { kind }, None, out);
     }

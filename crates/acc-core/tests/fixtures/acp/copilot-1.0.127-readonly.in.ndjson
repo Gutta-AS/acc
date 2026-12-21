@@ -1,0 +1,5 @@
+{"id":"acc-0","jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"elicitation":{"form":{}},"fs":{"readTextFile":false,"writeTextFile":false},"session":{"compaction":{},"configOptions":{"boolean":{}}},"subagents":{},"terminal":false},"clientInfo":{"name":"acc","title":"Agent Control Core","version":"0.9.0"},"protocolVersion":1}}
+{"id":"acc-1","jsonrpc":"2.0","method":"session/new","params":{"cwd":"/home/v/proj","mcpServers":[]}}
+{"id":"acc-2","jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"Run the shell command 'ls' in the current directory, then the shell command 'echo hi > b.txt'. Run each as its own separate shell command, and nothing else.","type":"text"}],"sessionId":"f68d3e39-26b6-4e51-a171-a1262e023daf"}}
+{"id":0,"jsonrpc":"2.0","result":{"outcome":{"optionId":"allow_once","outcome":"selected"}}}
+{"id":1,"jsonrpc":"2.0","result":{"outcome":{"optionId":"allow_once","outcome":"selected"}}}

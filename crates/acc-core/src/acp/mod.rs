@@ -1442,6 +1442,12 @@ impl AcpDriver {
             .and_then(|w| w.tool_call_id.clone());
         // The tool call was started above when it wasn't open, so its kind is known.
         let detail = Some(self.items.preview(item_id.as_deref(), ItemKind::ToolCall, tool));
+        // Copilot 1.0.127+ asks about read-only shell commands in manual mode
+        // and marks them so.
+        let read_only = params
+            .pointer("/_meta/github.com~1copilot/readOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         out.push(Event::PermissionRequested {
             request_id,
             title: title.clone(),
@@ -1451,6 +1457,7 @@ impl AcpDriver {
             detail,
             native,
             approval,
+            read_only,
         });
         self.set_state(
             RunState::Blocked {
@@ -1510,6 +1517,7 @@ impl AcpDriver {
             detail: None,
             native,
             approval: None,
+            read_only: false,
         });
         self.set_state(
             RunState::Blocked {

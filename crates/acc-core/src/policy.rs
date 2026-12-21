@@ -6,7 +6,8 @@
 //! asks for, whichever harness it is: [`crate::session::Session::set_policy`]
 //! answers matching requests itself with the harness's own allow-once or
 //! reject option. Deny wins over allow; a request no rule matches is left
-//! for the user.
+//! for the user. A [`Rule::read_only`] rule matches only calls the harness
+//! itself marks read-only (Copilot's read-only shell commands).
 //!
 //! The same rules can be written into a harness's own settings, so it
 //! doesn't ask in the first place: [`settings_read_script`],
@@ -52,6 +53,13 @@ pub struct Rule {
     /// command that chains others (`;`, `&&`, `|`, `$(...)`, redirects).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// Matches only calls the harness itself marks read-only (Copilot's
+    /// read-only shell commands: `ls`, `cat`, `git status`, ...). With
+    /// `tool: shell` and `decision: allow` this answers the ones Copilot
+    /// 1.0.127+ asks about in manual mode. No harness's settings can say
+    /// it, so [`merge_settings`] skips such a rule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// Rules checked against every approval a session's harness asks for.
@@ -70,6 +78,10 @@ pub struct Request {
     pub kind: Option<ToolKind>,
     pub command: Option<String>,
     pub paths: Vec<String>,
+    /// The harness marked the call read-only
+    /// ([`crate::event::Event::PermissionRequested`]'s `read_only`).
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 impl Request {
@@ -175,6 +187,9 @@ impl Policy {
 
 impl Rule {
     fn matches(&self, req: &Request, cwd: &str) -> bool {
+        if self.read_only && !req.read_only {
+            return false;
+        }
         if let Some(tool) = &self.tool {
             let tool = tool.to_ascii_lowercase();
             let native = req
@@ -342,6 +357,13 @@ pub fn merge_settings(
             let mut root = parse_object(existing)?;
             let perms = object_at(&mut root, "permissions");
             for (i, rule) in rules.iter().enumerate() {
+                // Read-only is the harness's call at request time: no
+                // settings file can say it, and the rest of the rule
+                // (`Bash`) would allow far more.
+                if rule.read_only {
+                    skipped.push(i);
+                    continue;
+                }
                 let entry = if harness == Harness::Claude {
                     claude_rule(rule)
                 } else {
@@ -371,6 +393,13 @@ pub fn merge_settings(
             let mut root = parse_object(existing)?;
             let perms = object_at(&mut root, "permission");
             for (i, rule) in rules.iter().enumerate() {
+                // Read-only is the harness's call at request time: no
+                // settings file can say it, and the rest of the rule
+                // (`Bash`) would allow far more.
+                if rule.read_only {
+                    skipped.push(i);
+                    continue;
+                }
                 let word = match rule.decision {
                     Decision::Allow => "allow",
                     Decision::Deny => "deny",
@@ -407,6 +436,13 @@ pub fn merge_settings(
             let mut root = parse_object(existing)?;
             let perms = object_at(&mut root, "permissions");
             for (i, rule) in rules.iter().enumerate() {
+                // Read-only is the harness's call at request time: no
+                // settings file can say it, and the rest of the rule
+                // (`Bash`) would allow far more.
+                if rule.read_only {
+                    skipped.push(i);
+                    continue;
+                }
                 let Some(entry) = antigravity_rule(rule, cwd) else {
                     skipped.push(i);
                     continue;
@@ -438,6 +474,13 @@ pub fn merge_settings(
                 out.push('\n');
             }
             for (i, rule) in rules.iter().enumerate() {
+                // Read-only is the harness's call at request time: no
+                // settings file can say it, and the rest of the rule
+                // (`Bash`) would allow far more.
+                if rule.read_only {
+                    skipped.push(i);
+                    continue;
+                }
                 let kind = rule.tool.as_deref().map(ToolKind::of);
                 let (Some(prefix), None, None | Some(ToolKind::Shell)) = (&rule.command, &rule.path, kind)
                 else {
@@ -576,6 +619,7 @@ mod tests {
             tool: tool.map(Into::into),
             path: path.map(Into::into),
             command: command.map(Into::into),
+            read_only: false,
         }
     }
 
@@ -585,6 +629,7 @@ mod tests {
             kind: Some(ToolKind::Shell),
             command: Some(cmd.into()),
             paths: vec![],
+            read_only: false,
         }
     }
 
@@ -594,6 +639,57 @@ mod tests {
             kind: Some(ToolKind::Edit),
             command: None,
             paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+            read_only: false,
+        }
+    }
+
+    #[test]
+    fn read_only_rules_match_only_what_the_harness_marks() {
+        let allow = Rule {
+            read_only: true,
+            ..rule(Decision::Allow, Some("shell"), None, None)
+        };
+        let policy = Policy { rules: vec![allow] };
+        let ls = Request {
+            read_only: true,
+            ..shell("ls")
+        };
+        assert_eq!(policy.decide(&ls, "/p"), Some((Decision::Allow, 0)));
+        assert_eq!(policy.decide(&shell("ls"), "/p"), None, "unmarked: ask");
+        // Deny still wins over a read-only allow.
+        let mut policy = policy;
+        policy.rules.push(rule(Decision::Deny, None, None, Some("ls")));
+        assert_eq!(policy.decide(&ls, "/p"), Some((Decision::Deny, 1)));
+        // A read-only edit isn't a shell command.
+        let read_edit = Request {
+            read_only: true,
+            ..edit(&["a.rs"])
+        };
+        assert_eq!(policy.decide(&read_edit, "/p"), None);
+    }
+
+    #[test]
+    fn no_settings_file_says_read_only() {
+        let rules = [
+            Rule {
+                read_only: true,
+                ..rule(Decision::Allow, Some("shell"), None, None)
+            },
+            rule(Decision::Allow, Some("shell"), None, Some("git status")),
+        ];
+        for h in [
+            Harness::Claude,
+            Harness::Cursor,
+            Harness::Opencode,
+            Harness::Antigravity,
+            Harness::Codex,
+        ] {
+            let (text, skipped) = merge_settings(h, "", &rules, "/p").unwrap();
+            assert_eq!(skipped, [0], "{h:?}");
+            assert!(
+                !text.contains("\"Bash\"") && !text.contains("command(*)"),
+                "{h:?}: {text}"
+            );
         }
     }
 
