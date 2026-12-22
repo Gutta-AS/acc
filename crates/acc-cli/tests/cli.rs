@@ -42,7 +42,10 @@ fn help_lists_core_subcommands() {
     assert!(list.status.success());
     let list_out = String::from_utf8_lossy(&list.stdout);
     assert!(list_out.contains("host.worktree"));
+    assert!(list_out.contains("host.accounts"));
     assert!(list_out.contains("attach_replay_snapshot"));
+    assert!(list_out.contains("plan_progress"));
+    assert!(list_out.contains("http_mcp"));
     assert!(list_out.contains("session_mcp"));
 }
 
@@ -294,5 +297,5 @@ fn host_tier_conformance_suite_passes_locally() {
     );
     let report: serde_json::Value = serde_json::from_str(&stdout).expect("report json");
     assert_eq!(report["failed"], 0, "{report}");
-    assert!(report["passed"].as_u64().unwrap() >= 7, "{report}");
+    assert!(report["passed"].as_u64().unwrap() >= 8, "{report}");
 }

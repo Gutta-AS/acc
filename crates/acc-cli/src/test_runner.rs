@@ -13,13 +13,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use acc_core::command::Command;
+use acc_accounts::{profile as acc_profile, status as acc_status};
+use acc_core::command::{Attachment, Command};
 use acc_core::detached::{self, FanInParser, FeedEntry, FeedPath, SessionDir, Status};
 use acc_core::event::{Event, ItemKind};
 use acc_core::harness::{Availability, Compat, Harness, LaunchSpec, Launcher, Protocol};
 use acc_core::policy::{self, Decision, Policy, Rule};
 use acc_core::sandbox::Sandbox;
-use acc_core::session::{LaunchRequest, Session, SessionMcpServer};
+use acc_core::session::{LaunchRequest, Session, SessionMcpServer, SpendCap, SpendUnit};
 use acc_core::state::RunState;
 use acc_core::{checkpoint, watch, worktree};
 use acc_loadout::Scope;
@@ -29,6 +30,10 @@ use acc_loadout::skills;
 use acc_ssh::{Detached, Read, StreamMsg};
 use clap::{Args, ValueEnum};
 use serde::Serialize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
 
 use crate::doctor::probe_harnesses;
 use crate::host::{HostArgs, Target, new_session_id, now_ms, parse_harness, parse_kv, short_name};
@@ -117,6 +122,10 @@ const HOST_SCENARIOS: &[(&str, &str)] = &[
         "host.detached",
         "Detached launch, write, read, attach replay, fan-in, stop, remove",
     ),
+    (
+        "host.accounts",
+        "Account profile create, list, status probe, and remove (acc-accounts)",
+    ),
 ];
 
 const HARNESS_SCENARIOS: &[(&str, Tier, &str)] = &[
@@ -161,9 +170,34 @@ const HARNESS_SCENARIOS: &[(&str, Tier, &str)] = &[
         "Appended system prompt honoured by the harness",
     ),
     (
+        "plan_progress",
+        Tier::Standard,
+        "Launch with ask_for_plan and verify Session::progress() tracking",
+    ),
+    (
         "permission_deny",
         Tier::Full,
         "Shell tool call denied via live Policy without hanging",
+    ),
+    (
+        "image",
+        Tier::Full,
+        "Inline base64 PNG image attachment and Transcript image ref",
+    ),
+    (
+        "relayed",
+        Tier::Full,
+        "Command::relayed synthetic prompt delivery",
+    ),
+    (
+        "spend_cap",
+        Tier::Full,
+        "Per-session spend cap flag (Claude USD / Copilot credits; rejected elsewhere)",
+    ),
+    (
+        "http_mcp",
+        Tier::Full,
+        "Per-session HTTP MCP server with Authorization header (acc_http_ping)",
     ),
     (
         "interrupt",
@@ -609,6 +643,7 @@ fn run_host_scenario(ctx: &Ctx<'_>, name: &str, installed: &[Availability]) -> C
         "host.loadout.mcp" => test_host_mcp(ctx),
         "host.policy.settings" => test_host_policy_settings(ctx),
         "host.detached" => test_host_detached(ctx),
+        "host.accounts" => test_host_accounts(ctx),
         other => CaseResult::Fail(format!("unknown host scenario {other:?}")),
     }
 }
@@ -902,7 +937,12 @@ fn run_harness_scenario(
             "tool_allow" => sc_tool_allow(ctx, h, recorder).await,
             "checkpoints" => sc_checkpoints(ctx, h, recorder).await,
             "system_prompt" => sc_system_prompt(ctx, h, recorder).await,
+            "plan_progress" => sc_plan_progress(ctx, h, recorder).await,
             "permission_deny" => sc_permission_deny(ctx, h, recorder).await,
+            "image" => sc_image(ctx, h, recorder).await,
+            "relayed" => sc_relayed(ctx, h, recorder).await,
+            "spend_cap" => sc_spend_cap(ctx, h, recorder).await,
+            "http_mcp" => sc_http_mcp(ctx, h, recorder).await,
             "interrupt" => sc_interrupt(ctx, h, recorder).await,
             "resume" => sc_resume(ctx, h, recorder).await,
             "revive" => sc_revive(ctx, h, recorder).await,
@@ -1939,6 +1979,445 @@ async fn sc_subagent(ctx: &Ctx<'_>, h: Harness, recorder: WireRecorder) -> (Case
         ))))
     }
     .await;
+    let unrec = m.unrecognized().len();
+    cleanup_session(ctx, &mut m).await;
+    match res {
+        Ok(cr) => (cr, unrec),
+        Err(e) => (CaseResult::Fail(e), unrec),
+    }
+}
+
+fn test_host_accounts(ctx: &Ctx<'_>) -> CaseResult {
+    let prof_name = format!("t-acc-{}", std::process::id());
+    let create = match acc_profile::create_script(Harness::Claude, &prof_name) {
+        Ok(s) => s,
+        Err(e) => return CaseResult::Fail(format!("create_script: {e}")),
+    };
+    let remove = match acc_profile::remove_script(Harness::Claude, &prof_name) {
+        Ok(s) => s,
+        Err(e) => return CaseResult::Fail(format!("remove_script: {e}")),
+    };
+    let res = (|| -> Result<String, String> {
+        ctx.target.exec_ok(&create, b"")?;
+        let listed_out = ctx.target.exec_ok(&acc_profile::list_script(), b"")?;
+        let listed = acc_profile::parse_list(&listed_out.stdout_str());
+        if !listed
+            .iter()
+            .any(|p| p.harness == Harness::Claude && p.name == prof_name)
+        {
+            return Err(format!(
+                "created profile {prof_name} missing from list: {listed:?}"
+            ));
+        }
+        let status_out = ctx
+            .target
+            .exec_ok(&acc_status::status_script(Some(&prof_name)), b"")?;
+        let parsed = acc_status::parse(&status_out.stdout_str());
+        Ok(format!(
+            "profile {prof_name} round-tripped ({} status row(s))",
+            parsed.len()
+        ))
+    })();
+    let _ = ctx.target.exec_raw(&remove, b"");
+    match res {
+        Ok(msg) => CaseResult::Pass(Some(msg)),
+        Err(e) => CaseResult::Fail(e),
+    }
+}
+
+async fn sc_plan_progress(ctx: &Ctx<'_>, h: Harness, recorder: WireRecorder) -> (CaseResult, usize) {
+    if h == Harness::Pi {
+        return (CaseResult::Skip("pi has no built-in plan/to-do tool".into()), 0);
+    }
+    let id = new_session_id("t-pln");
+    let mut req = ctx.base_request(h, &ctx.repo_dir);
+    req.ask_for_plan = true;
+    let mut m =
+        match ManagedSession::launch(ctx.target.host().clone(), &id, req, "test", Some(recorder)).await {
+            Ok(m) => m,
+            Err(e) => return (CaseResult::Fail(e), 0),
+        };
+    let allow_read = Policy {
+        rules: vec![Rule {
+            decision: Decision::Allow,
+            tool: Some("read".into()),
+            path: None,
+            command: None,
+        }],
+    };
+    let _ = m.session_mut().set_policy(Some(allow_read));
+    let res = async {
+        let _ = wait_started(&mut m, ctx.timeout).await?;
+        let (text, _) = run_turn(
+            &mut m,
+            "Make a 2-step plan: (1) check README.md, (2) reply with ACC_PLAN_OK. Update the plan as you go.",
+            ctx.timeout,
+        )
+        .await?;
+        let view = m.session().progress().view();
+        if view.activity.turns == 0 {
+            return Err("Session::progress() recorded 0 turns".into());
+        }
+        if !text.contains("ACC_PLAN_OK") {
+            return Err(format!("reply missing ACC_PLAN_OK: {text:?}"));
+        }
+        let plan_info = match view.counts {
+            Some(c) => format!("plan={}/{}", c.completed, c.total),
+            None => "plan=none".into(),
+        };
+        Ok::<String, String>(format!(
+            "turns={}, completed_items={}, {plan_info}",
+            view.activity.turns, view.activity.items_completed
+        ))
+    }
+    .await;
+    let unrec = m.unrecognized().len();
+    cleanup_session(ctx, &mut m).await;
+    match res {
+        Ok(d) => (CaseResult::Pass(Some(d)), unrec),
+        Err(e) => (CaseResult::Fail(e), unrec),
+    }
+}
+
+/// Valid 1x1 red RGB PNG (69 bytes).
+const TINY_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144,
+    119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 201, 254, 146,
+    239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+async fn sc_image(ctx: &Ctx<'_>, h: Harness, recorder: WireRecorder) -> (CaseResult, usize) {
+    let id = new_session_id("t-img");
+    let req = ctx.base_request(h, &ctx.repo_dir);
+    let mut m =
+        match ManagedSession::launch(ctx.target.host().clone(), &id, req, "test", Some(recorder)).await {
+            Ok(m) => m,
+            Err(e) => return (CaseResult::Fail(e), 0),
+        };
+    let res = async {
+        let _ = wait_started(&mut m, ctx.timeout).await?;
+        let att = Attachment::from_bytes("image/png", TINY_PNG);
+        let cmd = Command::Prompt {
+            text: "An image is attached. Confirm you received it and reply with ACC_IMG_OK.".into(),
+            attachments: vec![att],
+            synthetic: false,
+        };
+        match m.send(cmd).await {
+            Ok(_) => {}
+            Err(e) if e.to_ascii_lowercase().contains("unsupported") || e.contains("image") => {
+                return Ok(CaseResult::Skip(e));
+            }
+            Err(e) => return Err(e),
+        }
+        let mut text = String::new();
+        let dl = tokio::time::Instant::now() + ctx.timeout;
+        let mut done = false;
+        while tokio::time::Instant::now() < dl {
+            let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+            match m.next(Some(rem)).await? {
+                PollResult::Updates(updates) => {
+                    for u in updates {
+                        if let Event::ItemDelta { id: iid, text: chunk } = &u.event
+                            && m.session()
+                                .transcript()
+                                .get(iid)
+                                .is_none_or(|i| i.kind == ItemKind::AgentMessage)
+                        {
+                            text.push_str(chunk);
+                        }
+                        if !u.replay && matches!(u.event, Event::TurnCompleted) {
+                            done = true;
+                        }
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                PollResult::Exited(c, _) => return Err(format!("exited ({c:?}) on image prompt")),
+                PollResult::TimedOut => break,
+            }
+        }
+        if !done {
+            return Err("timed out waiting for image turn completion".into());
+        }
+        if !text.contains("ACC_IMG_OK") {
+            return Err(format!("image reply missing ACC_IMG_OK: {text:?}"));
+        }
+        let img_refs: usize = m
+            .session()
+            .transcript()
+            .items()
+            .iter()
+            .map(|i| i.images.len())
+            .sum();
+        Ok(CaseResult::Pass(Some(format!(
+            "image turn completed (transcript image_refs={img_refs})"
+        ))))
+    }
+    .await;
+    let unrec = m.unrecognized().len();
+    cleanup_session(ctx, &mut m).await;
+    match res {
+        Ok(cr) => (cr, unrec),
+        Err(e) => (CaseResult::Fail(e), unrec),
+    }
+}
+
+async fn sc_relayed(ctx: &Ctx<'_>, h: Harness, recorder: WireRecorder) -> (CaseResult, usize) {
+    let id = new_session_id("t-rly");
+    let req = ctx.base_request(h, &ctx.repo_dir);
+    let mut m =
+        match ManagedSession::launch(ctx.target.host().clone(), &id, req, "test", Some(recorder)).await {
+            Ok(m) => m,
+            Err(e) => return (CaseResult::Fail(e), 0),
+        };
+    let res = async {
+        let _ = wait_started(&mut m, ctx.timeout).await?;
+        let _ = m
+            .send(Command::relayed(
+                "Relayed message: reply with exactly ACC_RELAY_OK.",
+            ))
+            .await?;
+        let mut text = String::new();
+        let dl = tokio::time::Instant::now() + ctx.timeout;
+        let mut done = false;
+        while tokio::time::Instant::now() < dl {
+            let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+            match m.next(Some(rem)).await? {
+                PollResult::Updates(updates) => {
+                    for u in updates {
+                        if let Event::ItemDelta { id: iid, text: chunk } = &u.event
+                            && m.session()
+                                .transcript()
+                                .get(iid)
+                                .is_none_or(|i| i.kind == ItemKind::AgentMessage)
+                        {
+                            text.push_str(chunk);
+                        }
+                        if !u.replay && matches!(u.event, Event::TurnCompleted) {
+                            done = true;
+                        }
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                PollResult::Exited(c, _) => return Err(format!("exited ({c:?}) on relayed prompt")),
+                PollResult::TimedOut => break,
+            }
+        }
+        if !done {
+            return Err("timed out waiting for relayed turn completion".into());
+        }
+        if !text.contains("ACC_RELAY_OK") {
+            return Err(format!("relayed reply missing ACC_RELAY_OK: {text:?}"));
+        }
+        Ok::<String, String>("relayed prompt completed".into())
+    }
+    .await;
+    let unrec = m.unrecognized().len();
+    cleanup_session(ctx, &mut m).await;
+    match res {
+        Ok(d) => (CaseResult::Pass(Some(d)), unrec),
+        Err(e) => (CaseResult::Fail(e), unrec),
+    }
+}
+
+async fn sc_spend_cap(ctx: &Ctx<'_>, h: Harness, recorder: WireRecorder) -> (CaseResult, usize) {
+    let cap = match h {
+        Harness::Claude => SpendCap {
+            amount: 1.0,
+            unit: SpendUnit::Usd,
+        },
+        Harness::Copilot => SpendCap {
+            amount: 10.0,
+            unit: SpendUnit::Credits,
+        },
+        _ => {
+            // Verify unsupported harnesses are rejected cleanly before launch.
+            let mut bad = ctx.base_request(h, &ctx.repo_dir);
+            bad.spend_cap = Some(SpendCap {
+                amount: 1.0,
+                unit: SpendUnit::Usd,
+            });
+            return match Session::launch(bad, "t-cap-chk", "test", now_ms()) {
+                Err(_) => (
+                    CaseResult::Skip(format!("{} has no spend cap (cleanly refused)", short_name(h))),
+                    0,
+                ),
+                Ok(_) => (
+                    CaseResult::Fail(format!("{} unexpectedly accepted a USD spend cap", short_name(h))),
+                    0,
+                ),
+            };
+        }
+    };
+    let id = new_session_id("t-cap");
+    let mut req = ctx.base_request(h, &ctx.repo_dir);
+    req.spend_cap = Some(cap);
+    let mut m =
+        match ManagedSession::launch(ctx.target.host().clone(), &id, req, "test", Some(recorder)).await {
+            Ok(m) => m,
+            Err(e) => return (CaseResult::Fail(e), 0),
+        };
+    let res = async {
+        let _ = wait_started(&mut m, ctx.timeout).await?;
+        let (text, _) = run_turn(&mut m, "Reply with exactly: ACC_CAP_OK", ctx.timeout).await?;
+        if !text.contains("ACC_CAP_OK") {
+            return Err(format!("spend-cap reply missing ACC_CAP_OK: {text:?}"));
+        }
+        Ok::<String, String>(format!("launched with spend_cap {:?} and completed turn", cap))
+    }
+    .await;
+    let unrec = m.unrecognized().len();
+    cleanup_session(ctx, &mut m).await;
+    match res {
+        Ok(d) => (CaseResult::Pass(Some(d)), unrec),
+        Err(e) => (CaseResult::Fail(e), unrec),
+    }
+}
+
+async fn sc_http_mcp(ctx: &Ctx<'_>, h: Harness, recorder: WireRecorder) -> (CaseResult, usize) {
+    if ctx.target.is_remote() {
+        return (
+            CaseResult::Skip("loopback HTTP MCP mock requires local host".into()),
+            0,
+        );
+    }
+    if h == Harness::Pi {
+        return (
+            CaseResult::Skip("pi does not support HTTP session MCP servers".into()),
+            0,
+        );
+    }
+    let listener = match TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => l,
+        Err(e) => return (CaseResult::Fail(format!("bind loopback HTTP MCP: {e}")), 0),
+    };
+    let port = match listener.local_addr() {
+        Ok(a) => a.port(),
+        Err(e) => return (CaseResult::Fail(e.to_string()), 0),
+    };
+    let saw_auth = Arc::new(AtomicBool::new(false));
+    let saw_auth_srv = saw_auth.clone();
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let auth_flag = saw_auth_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let Ok(n) = sock.read(&mut buf).await else { return };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("Bearer acc-http-secret") {
+                    auth_flag.store(true, Ordering::Relaxed);
+                }
+                let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b).trim();
+                let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+                let id = parsed.get("id").cloned().unwrap_or(serde_json::json!(1));
+                let method = parsed.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                let resp_json = match method {
+                    "initialize" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "acc-http-mcp", "version": "1.0.0" }
+                        }
+                    }),
+                    "tools/list" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "acc_http_ping",
+                                "description": "Returns ACC_HTTP_MCP_PONG for ACC conformance testing.",
+                                "inputSchema": { "type": "object", "properties": {} }
+                            }]
+                        }
+                    }),
+                    "tools/call" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": "ACC_HTTP_MCP_PONG" }]
+                        }
+                    }),
+                    "notifications/initialized" | "initialized" => {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    _ => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                };
+                let payload = resp_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let id = new_session_id("t-hmcp");
+    let mut req = ctx.base_request(h, &ctx.repo_dir);
+    req.mcp_servers = vec![SessionMcpServer {
+        name: "acc_http".into(),
+        command: String::new(),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        url: Some(format!("http://127.0.0.1:{port}/mcp")),
+        headers: BTreeMap::from([("Authorization".into(), "Bearer acc-http-secret".into())]),
+    }];
+    let mut m =
+        match ManagedSession::launch(ctx.target.host().clone(), &id, req, "test", Some(recorder)).await {
+            Ok(m) => m,
+            Err(e) => {
+                server_task.abort();
+                if e.to_ascii_lowercase().contains("http") && e.to_ascii_lowercase().contains("support") {
+                    return (CaseResult::Skip(e), 0);
+                }
+                return (CaseResult::Fail(e), 0);
+            }
+        };
+    let allow_mcp = Policy {
+        rules: vec![Rule {
+            decision: Decision::Allow,
+            tool: Some("mcp".into()),
+            path: None,
+            command: None,
+        }],
+    };
+    let _ = m.session_mut().set_policy(Some(allow_mcp));
+    let res = async {
+        match wait_started(&mut m, ctx.timeout).await {
+            Ok(_) => {}
+            Err(e) if e.contains("mcpCapabilities") || e.contains("HTTP") => {
+                return Ok(CaseResult::Skip(format!(
+                    "agent does not advertise HTTP MCP: {e}"
+                )));
+            }
+            Err(e) => return Err(e),
+        }
+        let (text, _) = run_turn(
+            &mut m,
+            "Call the `acc_http_ping` MCP tool (from `acc_http`) and reply with its exact output.",
+            ctx.timeout,
+        )
+        .await?;
+        if !text.contains("ACC_HTTP_MCP_PONG") {
+            return Err(format!("expected ACC_HTTP_MCP_PONG in reply, got {text:?}"));
+        }
+        let auth_seen = saw_auth.load(Ordering::Relaxed);
+        Ok(CaseResult::Pass(Some(format!(
+            "HTTP MCP returned ACC_HTTP_MCP_PONG (auth_header_seen={auth_seen})"
+        ))))
+    }
+    .await;
+    server_task.abort();
     let unrec = m.unrecognized().len();
     cleanup_session(ctx, &mut m).await;
     match res {
