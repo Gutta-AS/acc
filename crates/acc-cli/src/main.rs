@@ -9,6 +9,7 @@ mod ops;
 mod run;
 mod session_rt;
 mod sessions;
+mod test_runner;
 
 use std::process::ExitCode;
 
@@ -65,6 +66,8 @@ enum TopCmd {
     Decode(ops::DecodeArgs),
     /// Print raw sans-IO host shell scripts (pipe to `sh` or `ssh host sh`).
     Script(ops::ScriptArgs),
+    /// Run automated host & cross-harness conformance tests with wire recording on failure.
+    Test(test_runner::TestArgs),
 }
 
 fn main() -> ExitCode {
@@ -88,6 +91,7 @@ fn main() -> ExitCode {
         TopCmd::Ssh(a) => ops::run_ssh(a),
         TopCmd::Decode(a) => ops::run_decode(a),
         TopCmd::Script(a) => ops::run_script(a),
+        TopCmd::Test(a) => test_runner::run(a),
     };
     match res {
         Ok(code) => code,

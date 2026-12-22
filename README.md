@@ -117,9 +117,28 @@ session log, on stdin and prints its events as NDJSON.
 ```sh
 acc run claude ~/project
 echo "Reply with: hello from acc" | acc run claude .    # one-shot smoke test
-acc run codex . --model gpt-5.5 --json
+acc run codex . --model gpt-5.5 --json --record ./rec   # record raw wire logs + events
 acc run claude . --worktree fix-login --permission acceptEdits --system-prompt "Be terse."
 acc decode agy < out.ndjson
+```
+
+**Full CLI surface (local or `--ssh`).** Every ACC subsystem is available from `acc`:
+`acc sessions` (list, status, stop, kill, remove, prune, revive, logs, send, snapshot, transcript, tui),
+`acc accounts` (sign-in status, login, logout, account profiles), `acc worktree` (add, diff, merge, discard),
+`acc checkpoint` (list, diff, restore, prune), `acc watch` (start, events), `acc policy` (sync, test),
+`acc skills` & `acc mcp` (`acc-loadout`), `acc usage` (rollup), `acc fan-in`, `acc ssh` (keygen, exec),
+`acc decode <harness>`, and `acc script`.
+
+**Test harnesses for regressions (`acc test`).** Runs host-side checks (`--tier host`, zero LLM
+calls) and live per-harness conformance suites (`quick`, `standard`, `full`) through the real
+`Session` stack, saving full wire recordings (`in.ndjson`, `out.ndjson`, `err.txt`, `events.ndjson`,
+`unrecognized.ndjson`, `spec.json`, `transcript.json`) on failure:
+
+```sh
+acc test --list                                         # list all host & harness scenarios
+acc test --tier host                                    # fast offline host checks
+acc test --all --tier quick --strict                    # smoke test every installed harness
+acc test codex pi opencode agy --tier full --record-dir ./failures
 ```
 
 **On another machine, over SSH.** Add `--ssh [user@]host[:port]` and the harness runs detached
