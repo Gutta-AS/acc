@@ -55,6 +55,29 @@ jobs:
           sudo apt-get install -y openssh-server
       - run: cargo test -p acc-ssh -p acc-ffi
       - run: cargo test -p acc-ssh --features local
+      - name: CLI host-tier conformance over real sshd
+        run: |
+          cargo build -p acc-cli
+          ACC="$PWD/target/debug/acc"
+          TMP=$(mktemp -d)
+          trap 'kill "$(cat "$TMP/sshd.pid" 2>/dev/null)" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+          "$ACC" ssh keygen --comment ci@acc --out-private "$TMP/id_ed25519" --out-public "$TMP/authorized_keys"
+          ssh-keygen -q -t ed25519 -N '' -f "$TMP/host_key"
+          /usr/sbin/sshd -f /dev/null \
+            -o Port=22222 \
+            -o ListenAddress=127.0.0.1 \
+            -o HostKey="$TMP/host_key" \
+            -o AuthorizedKeysFile="$TMP/authorized_keys" \
+            -o PidFile="$TMP/sshd.pid" \
+            -o StrictModes=no \
+            -o PasswordAuthentication=no \
+            -o UsePAM=no
+          for _ in $(seq 1 20); do
+            [ -f "$TMP/sshd.pid" ] && break
+            sleep 0.1
+          done
+          "$ACC" doctor --ssh "$USER@127.0.0.1:22222" --identity "$TMP/id_ed25519" --insecure --json
+          "$ACC" test --tier host --ssh "$USER@127.0.0.1:22222" --identity "$TMP/id_ed25519" --insecure --json
 
   ios:
     runs-on: macos-latest
