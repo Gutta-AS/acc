@@ -4,6 +4,7 @@
 mod accounts;
 mod doctor;
 mod host;
+mod loadout;
 mod ops;
 mod run;
 mod session_rt;
@@ -49,6 +50,10 @@ enum TopCmd {
     Watch(ops::WatchArgs),
     /// Sync ACC permission rules into native harness settings files or dry-run rule matching.
     Policy(ops::PolicyArgs),
+    /// Manage cross-harness skills (`acc-loadout::skills`).
+    Skills(loadout::SkillsArgs),
+    /// Manage cross-harness MCP server configs (`acc-loadout::mcp`).
+    Mcp(loadout::McpArgs),
     /// Roll up token, cost, and quota usage across sessions (`acc_core::usage::roll_up`).
     Usage(ops::UsageArgs),
     /// Follow multiple session logs/exits/events or arbitrary files on one multiplexed stream.
@@ -76,6 +81,8 @@ fn main() -> ExitCode {
         TopCmd::Checkpoint(a) => ops::run_checkpoint(a),
         TopCmd::Watch(a) => ops::run_watch(a),
         TopCmd::Policy(a) => ops::run_policy(a),
+        TopCmd::Skills(a) => loadout::run_skills(a),
+        TopCmd::Mcp(a) => loadout::run_mcp(a),
         TopCmd::Usage(a) => ops::run_usage(a),
         TopCmd::FanIn(a) => ops::run_fan_in(a),
         TopCmd::Ssh(a) => ops::run_ssh(a),

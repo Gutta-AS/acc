@@ -26,6 +26,8 @@ fn help_lists_core_subcommands() {
         "checkpoint",
         "watch",
         "policy",
+        "skills",
+        "mcp",
         "usage",
         "fan-in",
         "ssh",
@@ -142,6 +144,125 @@ fn sessions_usage_and_script_work_with_isolated_home() {
     let script = acc().args(["script", "probe"]).output().unwrap();
     assert!(script.status.success());
     assert!(String::from_utf8_lossy(&script.stdout).contains("command -v"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn skills_validate_reports_ok_and_errors() {
+    let mut ok_child = acc()
+        .args(["skills", "validate", "my-skill"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("validate");
+    ok_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"---\nname: my-skill\ndescription: Does useful things\n---\n# Body\n")
+        .unwrap();
+    let ok = ok_child.wait_with_output().unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+
+    let mut bad_child = acc()
+        .args(["skills", "validate", "my-skill", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("validate bad");
+    bad_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"no frontmatter here\n")
+        .unwrap();
+    let bad = bad_child.wait_with_output().unwrap();
+    assert!(!bad.status.success());
+    let issues: serde_json::Value = serde_json::from_slice(&bad.stdout).expect("issues json");
+    assert!(!issues.as_array().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn skills_and_mcp_round_trip_with_isolated_home() {
+    let base = std::env::temp_dir().join(format!("acc-cli-loadout-{}", std::process::id()));
+    let home = base.join("home");
+    let proj = base.join("proj");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    let proj_str = proj.to_str().unwrap();
+
+    for args in [
+        vec![
+            "skills",
+            "write",
+            "demo-skill",
+            "--template",
+            "Demo skill",
+            "--project",
+            proj_str,
+        ],
+        vec![
+            "skills",
+            "link",
+            "demo-skill",
+            "--harness",
+            "claude",
+            "--project",
+            proj_str,
+        ],
+        vec!["skills", "list", "--project", proj_str, "--json"],
+        vec!["skills", "read", "demo-skill", "--project", proj_str],
+        vec![
+            "skills",
+            "unlink",
+            "demo-skill",
+            "--harness",
+            "claude",
+            "--project",
+            proj_str,
+        ],
+        vec!["skills", "remove", "demo-skill", "--project", proj_str],
+    ] {
+        let out = acc().env("HOME", &home).args(&args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "args={args:?}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    for args in [
+        vec![
+            "mcp",
+            "upsert",
+            "claude",
+            "--name",
+            "echo_srv",
+            "--command",
+            "echo",
+            "--arg",
+            "hi",
+            "--project",
+            proj_str,
+        ],
+        vec!["mcp", "copy", "claude", "pi", "echo_srv", "--project", proj_str],
+        vec!["mcp", "disable", "pi", "echo_srv", "--project", proj_str],
+        vec!["mcp", "enable", "pi", "echo_srv", "--project", proj_str],
+        vec!["mcp", "list", "--project", proj_str, "--json"],
+        vec!["mcp", "remove", "claude", "echo_srv", "--project", proj_str],
+        vec!["mcp", "remove", "pi", "echo_srv", "--project", proj_str],
+    ] {
+        let out = acc().env("HOME", &home).args(&args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "args={args:?}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&base);
 }

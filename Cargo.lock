@@ -19,6 +19,7 @@ version = "0.9.0"
 dependencies = [
  "acc-accounts",
  "acc-core",
+ "acc-loadout",
  "acc-ssh",
  "clap",
  "serde",
