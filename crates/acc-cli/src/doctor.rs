@@ -1,26 +1,38 @@
-//! `acc doctor`: what this machine has that ACC can drive.
+//! `acc doctor` and `acc harnesses`: probe installed harnesses, version
+//! compatibility, sign-in status (`acc-accounts`), and sandbox support on the
+//! local machine or over `--ssh`.
 
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
+use acc_accounts::status::LoginStatus;
 use acc_core::Harness;
-use acc_core::harness::Compat;
-use acc_core::sandbox::{self, Applied};
+use acc_core::harness::{Availability, Compat, parse_probe, probe_script};
+use acc_core::sandbox::Applied;
+use clap::Args;
+use serde::Serialize;
 
-/// First output line of `program arg`, if the program runs at all.
-fn version(program: &str, arg: &str) -> Option<String> {
-    let o = Command::new(program).arg(arg).output().ok()?;
-    let text = if o.stdout.is_empty() { o.stderr } else { o.stdout };
-    let line = String::from_utf8_lossy(&text).lines().next()?.trim().to_owned();
-    (o.status.success() || !line.is_empty()).then_some(line)
+use crate::accounts::{find as find_login, host_status, state_text};
+use crate::host::{HostArgs, Target, short_name, tui_command};
+
+#[derive(Debug, Clone, Args)]
+pub struct DoctorArgs {
+    /// Emit JSON output.
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub host: HostArgs,
 }
 
-/// The short name `acc` accepts for a harness (`claude`, `cursor`, ...).
-pub fn name(h: Harness) -> String {
-    format!("{h:?}").to_lowercase()
+#[derive(Debug, Clone, Args)]
+pub struct HarnessesArgs {
+    /// Emit JSON output.
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub host: HostArgs,
 }
 
-/// How `version` compares with the versions ACC was tested with, as a
-/// note for the end of a line (empty when it is in the tested range).
+/// Compatibility note suffix for human-readable output.
 pub fn compat_note(h: Harness, version: &str) -> String {
     let (min, max) = h.tested_versions_for(version);
     match h.compat(version) {
@@ -31,38 +43,116 @@ pub fn compat_note(h: Harness, version: &str) -> String {
     }
 }
 
-pub fn doctor() -> ExitCode {
+/// Probes available harnesses on `target` using `acc_core::harness::probe_script`.
+pub fn probe_harnesses(target: &Target) -> Result<Vec<Availability>, String> {
+    let out = target.exec_ok(&probe_script(), b"")?;
+    Ok(parse_probe(&out.stdout_str()))
+}
+
+#[derive(Serialize)]
+struct DoctorReport {
+    host: String,
+    harnesses: Vec<HarnessReport>,
+    sandbox: Option<acc_core::sandbox::Support>,
+}
+
+#[derive(Serialize)]
+struct HarnessReport {
+    harness: Harness,
+    id: &'static str,
+    name: &'static str,
+    program: String,
+    protocol: acc_core::harness::Protocol,
+    native_acp: bool,
+    installed: bool,
+    path: Option<String>,
+    version: Option<String>,
+    tested_min: &'static str,
+    tested_max: &'static str,
+    compat: Option<Compat>,
+    login: Option<LoginStatus>,
+    tui_command: String,
+}
+
+fn build_harness_reports(found: &[Availability], logins: &[LoginStatus]) -> Vec<HarnessReport> {
+    Harness::ALL
+        .into_iter()
+        .map(|h| {
+            let av = found.iter().find(|a| a.harness == h);
+            let ver = av.and_then(|a| a.version.as_deref());
+            let (min, max) = ver.map_or_else(|| h.tested_versions(), |v| h.tested_versions_for(v));
+            let program = av
+                .and_then(|a| a.path.rsplit('/').next())
+                .map_or_else(|| h.program().to_owned(), str::to_owned);
+            HarnessReport {
+                harness: h,
+                id: h.id(),
+                name: h.display_name(),
+                program,
+                protocol: h.preferred_protocol(),
+                native_acp: h.native_acp(),
+                installed: av.is_some(),
+                path: av.map(|a| a.path.clone()),
+                version: av.and_then(|a| a.version.clone()),
+                tested_min: min,
+                tested_max: max,
+                compat: av.map(|a| a.compat),
+                login: find_login(logins, h).cloned(),
+                tui_command: tui_command(h, "."),
+            }
+        })
+        .collect()
+}
+
+pub fn doctor(args: DoctorArgs) -> Result<ExitCode, String> {
+    let target = Target::connect(&args.host)?;
+    let found = probe_harnesses(&target)?;
+    let logins = host_status(&target, None);
+    let sandbox = target.block_on(target.host().probe_sandbox()).ok();
+
+    if args.json {
+        let report = DoctorReport {
+            host: args.host.display_dest(),
+            harnesses: build_harness_reports(&found, &logins),
+            sandbox,
+        };
+        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    println!("host: {}", args.host.display_dest());
     println!("harnesses");
-    let logins = crate::accounts::local_status();
     for h in Harness::ALL {
-        // Whether it is signed in, from `acc accounts`.
-        let login = crate::accounts::find(&logins, h).map_or_else(String::new, |s| {
-            let (mark, state) = crate::accounts::state_text(s);
-            // The reason is in `acc accounts`.
+        let login = find_login(&logins, h).map_or_else(String::new, |s| {
+            let (mark, state) = state_text(s);
             let state = state.split(':').next().unwrap_or_default();
             format!("{mark} {state:<11}")
         });
-        let found = h
-            .programs()
-            .iter()
-            .find_map(|p| version(p, "--version").map(|v| (*p, v)));
-        match found {
-            Some((program, v)) => println!(
-                "  ✓ {:<9} {:<12} {v:<32} {login:<13} try: acc run {}{}",
-                name(h),
-                program,
-                name(h),
-                compat_note(h, &v)
+        match found.iter().find(|a| a.harness == h) {
+            Some(av) => {
+                let v = av.version.as_deref().unwrap_or("(no version)");
+                let prog = av.path.rsplit('/').next().unwrap_or(h.program());
+                let note = av
+                    .version
+                    .as_deref()
+                    .map(|ver| compat_note(h, ver))
+                    .unwrap_or_default();
+                println!(
+                    "  ✓ {:<11} {:<12} {v:<32} {login:<13} try: acc run {}{note}",
+                    short_name(h),
+                    prog,
+                    short_name(h),
+                );
+            }
+            None => println!(
+                "  · {:<11} {:<12} not found",
+                short_name(h),
+                h.programs().join("/")
             ),
-            None => println!("  · {:<9} {:<12} not found", name(h), h.programs().join("/")),
         }
     }
     println!("sandbox");
-    let probe = Command::new("sh").arg("-c").arg(sandbox::probe_script()).output();
-    let support = probe
-        .ok()
-        .and_then(|o| sandbox::parse_probe(&String::from_utf8_lossy(&o.stdout)));
-    match support.map(|s| s.applied) {
+    match sandbox.map(|s| s.applied) {
         Some(Applied::Seatbelt) => println!("  ✓ Seatbelt (sandbox-exec)  try: acc run claude --sandbox"),
         Some(Applied::Bwrap) => println!("  ✓ bubblewrap               try: acc run claude --sandbox"),
         Some(Applied::None { reason }) => {
@@ -70,5 +160,31 @@ pub fn doctor() -> ExitCode {
         }
         None => println!("  · couldn't check"),
     }
-    ExitCode::SUCCESS
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn harnesses(args: HarnessesArgs) -> Result<ExitCode, String> {
+    let target = Target::connect(&args.host)?;
+    let found = probe_harnesses(&target)?;
+    if args.json {
+        let reports = build_harness_reports(&found, &[]);
+        println!("{}", serde_json::to_string_pretty(&reports).unwrap_or_default());
+        return Ok(ExitCode::SUCCESS);
+    }
+    for h in Harness::ALL {
+        match found.iter().find(|a| a.harness == h) {
+            Some(av) => {
+                let v = av.version.as_deref().unwrap_or("(version unknown)");
+                let prog = av.path.rsplit('/').next().unwrap_or(h.program());
+                let note = av
+                    .version
+                    .as_deref()
+                    .map(|ver| compat_note(h, ver))
+                    .unwrap_or_default();
+                println!("{:<12} {:<12} {v}{note}", h.id(), prog);
+            }
+            None => println!("{:<12} {:<12} (not found)", h.id(), h.programs().join("/")),
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
