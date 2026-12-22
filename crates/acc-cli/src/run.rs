@@ -1,529 +1,584 @@
-//! `acc run`: drives any harness as a local child process through its ACC
-//! driver, for trying ACC by hand and for spikes on real hosts.
+//! `acc run`: drives any harness through `acc_core::session::Session` on
+//! either the local host (`Host::local()`) or a remote SSH host (`--ssh`).
 //!
-//! Each stdin line is a prompt, a `:command` (see [`HELP`]) or a JSON
-//! `Command`. Events print as readable lines, or as NDJSON with `--json`.
-//! When stdin ends, ACC waits for the running turn, closes the harness's
-//! stdin and exits, so `echo hi | acc run claude` is a one-shot smoke test.
-//!
-//! With `--ssh`, the harness runs detached on that host instead (see
-//! [`crate::remote`]); ending stdin detaches and leaves it running, and
-//! `--attach` rejoins it later from any machine.
+//! Exercises the exact same detached-session state machine that Swift, Kotlin,
+//! WASM and Node bindings use: full `LaunchRequest`, replay-safe attach,
+//! snapshot/restore, revive, relaunches (fork / restart-only options / handoff
+//! / switch-account), live permission policy, checkpoints, worktrees,
+//! sandboxing, session progress, and wire recording.
 
-use std::collections::HashMap;
-use std::io::{BufRead as _, Read as _, Write as _};
-use std::process::{Child, ChildStdin, Command as Proc, ExitCode, Stdio};
-use std::sync::mpsc;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead as _, Write as _};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use acc_core::command::{Command, OptionId};
-use acc_core::driver::{Driver, DriverError};
-use acc_core::event::{ApprovedBy, ItemKind, PlanStatus};
-use acc_core::harness::LaunchSpec;
+use acc_core::event::{ItemKind, PlanStatus};
+use acc_core::harness::Launcher;
 use acc_core::item::ItemDetail;
-use acc_core::progress::Progress;
+use acc_core::policy::Policy;
 use acc_core::sandbox::{Preset, Sandbox};
-use acc_core::session::{LaunchRequest, SessionSpec, driver_for};
+use acc_core::session::{LaunchRequest, Session, SessionMcpServer, SpendCap, SpendUnit, Update};
 use acc_core::state::RunState;
 use acc_core::{Event, Harness};
+use clap::Args;
+use tokio::sync::mpsc;
+
+use crate::host::{
+    HostArgs, Target, new_session_id, parse_harness, parse_kv, read_image_attachment, short_name, tui_command,
+};
+use crate::session_rt::{ManagedSession, PollResult, WireRecorder};
 
 pub const HELP: &str = "\
 type a prompt, or one of:
-  :interrupt  :compact  :new  :fork  :refresh
-  :answer [request-id] <option-id>   answer a permission request (default: the latest)
-  :login <method-id>                 log in with one of the agent's auth methods
+  :interrupt                         cancel the running turn
+  :compact [hint]                    compact conversation context
+  :new                               start a new conversation in the same process
+  :fork                              fork the session (relaunches if needed, e.g. Claude)
+  :rename <name>                     rename the session
+  :review                            ask the harness to run a review
+  :shell <cmd>                       run a harness shell command
+  :refresh                           refresh options, commands, usage and quota
+  :authenticate <method-id>          run ACP authentication method from AuthRequired
+  :switch-account [name]             relaunch under another account profile (omit for default)
+  :handoff <harness> [prompt]        hand off conversation to another harness
+  :relayed <text>                    send a synthetic/relayed prompt
+  :image <path> [prompt]             send a prompt with an inline image attachment
+  :answer [request-id] <option-id>   answer a permission request (default: latest)
+  :answers [request-id] <json>       answer multi-part questions, e.g. [[\"A\"],[\"B\",\"C\"]]
   :set <model|effort|mode|permission> <value>
   :invoke <name> [args]              run a slash command from :commands
-  :commands  :options                print the palette / options as JSON
+  :policy <json|clear>               set or clear a live permission policy
+  :snapshot [path]                   print or save Session::snapshot() JSON
+  :commands  :options  :state  :spec :permissions  :progress
+  :transcript  :subagents  :children <id>  :usage  :tui
   {\"type\": ...}                      any acc_core Command as JSON
-end input (Ctrl-D) to finish after the current turn";
+end input (Ctrl-D) to finish after the current turn (or detach with --detach / --ssh)";
 
-pub enum Input {
-    Agent(Vec<u8>),
-    /// The harness's output ended. Remote sessions know the exit code.
-    AgentClosed(Option<Option<i32>>),
-    /// A rejoined session's replay reached the present.
-    CaughtUp,
-    User(String),
-    UserClosed,
-    /// The harness stayed silent as long as the driver waited for
-    /// ([`Driver::quiet_after_ms`]).
-    Quiet,
+#[derive(Debug, Clone, Args)]
+pub struct RunArgs {
+    /// Harness to drive (claude, codex, cursor, copilot, pi, opencode, agy).
+    /// Optional when --attach or --revive is specified.
+    pub harness: Option<String>,
+    /// Working directory on the target host.
+    #[arg(default_value = ".")]
+    pub cwd: String,
+
+    /// Explicit detached session id (defaults to a generated id).
+    #[arg(long, value_name = "ID")]
+    pub id: Option<String>,
+    /// Leave the session running on the host when stdin closes (always true with --ssh).
+    #[arg(long)]
+    pub detach: bool,
+    /// Keep the local session directory under ~/.acc/s/<id> after stopping.
+    #[arg(long)]
+    pub keep: bool,
+    /// Rejoin an existing detached session by id (local or --ssh).
+    #[arg(long, value_name = "ID")]
+    pub attach: Option<String>,
+    /// Revive an interrupted or exited session under the same id.
+    #[arg(long, value_name = "ID")]
+    pub revive: Option<String>,
+    /// Restore session state from a saved snapshot JSON file (with --attach).
+    #[arg(long, value_name = "PATH")]
+    pub snapshot: Option<String>,
+    /// Write `Session::snapshot()` JSON to this path when exiting.
+    #[arg(long, value_name = "PATH")]
+    pub snapshot_out: Option<String>,
+
+    /// Resume a harness-native session id.
+    #[arg(long, value_name = "NATIVE_ID")]
+    pub resume: Option<String>,
+    /// With --resume, fork into a new session.
+    #[arg(long)]
+    pub fork: bool,
+    /// Model name/id.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Permission / yolo mode (e.g. plan, auto, yolo, never, :workspace, allow_all).
+    #[arg(long, value_name = "MODE")]
+    pub permission: Option<String>,
+    /// Agent persona (Copilot --agent).
+    #[arg(long, value_name = "AGENT")]
+    pub agent: Option<String>,
+    /// Run under an account profile (`acc accounts profile add`).
+    #[arg(long, value_name = "NAME")]
+    pub account: Option<String>,
+    /// Session title.
+    #[arg(long, value_name = "TITLE")]
+    pub title: Option<String>,
+    /// Initial prompt sent as soon as the harness is ready.
+    #[arg(long, value_name = "TEXT")]
+    pub prompt: Option<String>,
+    /// Image file(s) attached to --prompt.
+    #[arg(long = "attach-image", value_name = "PATH")]
+    pub attach_image: Vec<String>,
+    /// Append instructions to the harness's system prompt.
+    #[arg(long, value_name = "TEXT")]
+    pub system_prompt: Option<String>,
+    /// Read appended system prompt instructions from a file.
+    #[arg(long, value_name = "PATH")]
+    pub system_prompt_file: Option<String>,
+    /// Ask the agent to maintain a to-do list so session progress shows steps.
+    #[arg(long)]
+    pub ask_for_plan: bool,
+    /// Per-session MCP server JSON (`SessionMcpServer` object; repeatable).
+    #[arg(long = "mcp", value_name = "JSON")]
+    pub mcp: Vec<String>,
+    /// JSON file containing an array of `SessionMcpServer` objects.
+    #[arg(long = "mcp-file", value_name = "PATH")]
+    pub mcp_file: Option<String>,
+    /// Spend cap as `AMOUNT:usd` or `AMOUNT:credits` (Claude / Copilot).
+    #[arg(long, value_name = "AMOUNT:UNIT")]
+    pub spend_cap: Option<String>,
+    /// Claude only: deny unapproved tool calls instead of waiting for approval.
+    #[arg(long)]
+    pub deny_instead_of_prompting: bool,
+
+    /// Run in git worktree NAME (`~/.acc/w/NAME`, branch `acc/NAME`), created or reused.
+    #[arg(long, value_name = "NAME")]
+    pub worktree: Option<String>,
+    /// Create a fresh git worktree before launch (optional name, defaults to session id).
+    #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
+    pub worktree_new: Option<String>,
+    /// Base commit/ref for --worktree-new / --worktree.
+    #[arg(long, value_name = "REF")]
+    pub worktree_base: Option<String>,
+    /// Branch name for --worktree-new (defaults to acc/<name>).
+    #[arg(long, value_name = "BRANCH")]
+    pub worktree_branch: Option<String>,
+    /// Fetch remote before creating --worktree-new.
+    #[arg(long)]
+    pub worktree_fetch: bool,
+
+    /// Enable per-turn git working-tree checkpoints.
+    #[arg(long)]
+    pub checkpoints: bool,
+
+    /// Confine the harness with Seatbelt (macOS) or bubblewrap (Linux).
+    #[arg(long, value_name = "PRESET", num_args = 0..=1, default_missing_value = "workspace")]
+    pub sandbox: Option<String>,
+    /// Extra writable path(s) in the sandbox.
+    #[arg(long = "sandbox-write", value_name = "PATH")]
+    pub sandbox_write: Vec<String>,
+    /// Extra hidden path(s) in the sandbox.
+    #[arg(long = "sandbox-hide", value_name = "PATH")]
+    pub sandbox_hide: Vec<String>,
+    /// Leave credentials readable inside the sandbox.
+    #[arg(long)]
+    pub sandbox_show_credentials: bool,
+    /// Fail launch if the host cannot apply the sandbox instead of running unconfined.
+    #[arg(long)]
+    pub require_sandbox: bool,
+
+    /// Override harness executable path (sets `Launcher::program`).
+    #[arg(long, value_name = "PATH")]
+    pub program: Option<String>,
+    /// Wrapper command argv prefix (sets `Launcher::prefix`; repeatable).
+    #[arg(long = "launcher-prefix", value_name = "ARG")]
+    pub launcher_prefix: Vec<String>,
+    /// Extra flags appended after the harness's own args (sets `Launcher::args`).
+    #[arg(long = "launcher-arg", value_name = "ARG")]
+    pub launcher_arg: Vec<String>,
+    /// Session metadata label `KEY=VALUE` (stored in spec.json; repeatable).
+    #[arg(long = "label", value_name = "KEY=VAL")]
+    pub label: Vec<String>,
+
+    /// Live permission `Policy` JSON.
+    #[arg(long, value_name = "JSON")]
+    pub policy: Option<String>,
+    /// Read live permission `Policy` JSON from a file.
+    #[arg(long, value_name = "PATH")]
+    pub policy_file: Option<String>,
+
+    /// Record raw wire logs (`in.ndjson`, `out.ndjson`, `err.txt`, `events.ndjson`, `spec.json`, `transcript.json`) to DIR.
+    #[arg(long, value_name = "DIR")]
+    pub record: Option<String>,
+    /// Print normalized `Event`s as NDJSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Print full `Update` records (with `replay` and `item` change) as NDJSON.
+    #[arg(long)]
+    pub updates_json: bool,
+    /// Show detailed events (`ItemUpdated`, `ItemCompleted`, `TurnDiff`, `Unrecognized`, `Native`).
+    #[arg(short, long)]
+    pub verbose: bool,
+    /// Exit non-zero if any `Event::Unrecognized` is emitted during the session.
+    #[arg(long)]
+    pub fail_on_unrecognized: bool,
+    /// Maximum runtime in seconds before ending the CLI loop.
+    #[arg(long, value_name = "SECS")]
+    pub timeout: Option<u64>,
+
+    #[command(flatten)]
+    pub host: HostArgs,
 }
 
-pub fn run(harness: Harness, args: &[&str]) -> Result<ExitCode, String> {
-    let mut cwd = ".".to_owned();
-    let mut req = LaunchRequest {
-        harness: Some(harness),
-        ..LaunchRequest::default()
-    };
-    let mut program = None;
-    let mut json = false;
-    let mut ssh = crate::remote::Options::default();
-    let mut attach = None;
-    let mut sandbox = SandboxFlags::default();
-    let mut it = args.iter().copied().peekable();
-    while let Some(arg) = it.next() {
-        if sandbox.take(arg, &mut it)? {
-            continue;
+impl RunArgs {
+    pub fn build_sandbox(&self) -> Result<Option<Sandbox>, String> {
+        let on = self.sandbox.is_some()
+            || !self.sandbox_write.is_empty()
+            || !self.sandbox_hide.is_empty()
+            || self.sandbox_show_credentials
+            || self.require_sandbox;
+        if !on {
+            return Ok(None);
         }
-        let mut value = || it.next().map(str::to_owned).ok_or(format!("{arg} needs a value"));
-        match arg {
-            "--resume" => req.resume = Some(value()?),
-            "--model" => req.model = Some(value()?),
-            "--permission" => req.permission = Some(value()?),
-            "--agent" => req.agent = Some(value()?),
-            "--system-prompt" => req.system_prompt = Some(value()?),
-            "--worktree" => req.worktree = Some(value()?),
-            "--deny-instead-of-prompting" => req.deny_instead_of_prompting = true,
-            "--program" => program = Some(value()?),
-            "--json" => json = true,
-            "--ssh" => ssh.dest = value()?,
-            "--identity" => ssh.identity = Some(value()?),
-            "--insecure" => ssh.insecure = true,
-            "--attach" => attach = Some(value()?),
-            "--ask-for-plan" => req.ask_for_plan = true,
-            "--account" => req.account = Some(value()?),
-            flag if flag.starts_with("--") => return Err(format!("unknown flag {flag:?}")),
-            dir => dir.clone_into(&mut cwd),
-        }
-    }
-    req.sandbox = sandbox.get();
-    let remote = if ssh.dest.is_empty() {
-        if attach.is_some() {
-            return Err("--attach needs --ssh".into());
-        }
-        None
-    } else {
-        Some(crate::remote::Remote::connect(&ssh)?)
-    };
-    if attach.is_some() && launch_flags(&req) != LaunchRequest::default() {
-        return Err("--attach rejoins a session as it was started; drop the launch flags".into());
-    }
-    let tag = format!("cli{}", std::process::id());
-    // `replay`: the log a rejoined session had when this client attached.
-    let (mut driver, spec, replay): (Box<dyn Driver>, SessionSpec, u64) = match (&remote, &attach) {
-        // A rejoined session runs as it was started; its driver adopts it
-        // from the log.
-        (Some(r), Some(id)) => {
-            let listing = r.find(id)?;
-            let spec = match listing.spec_json.as_deref().and_then(SessionSpec::from_json) {
-                Some(spec) => spec,
-                // Started by an ACC too old to write spec.json.
-                None => SessionSpec::new(id, harness, &r.resolve_cwd(&cwd)?, harness.launch(None), 0),
-            };
-            (driver_for(&spec, true, &tag), spec, listing.status.size())
-        }
-        (remote, _) => {
-            let mut dir = match remote {
-                Some(r) => r.resolve_cwd(&cwd)?,
-                None => std::fs::canonicalize(&cwd)
-                    .map_err(|e| format!("{cwd}: {e}"))?
-                    .to_string_lossy()
-                    .into_owned(),
-            };
-            if let Some(name) = &req.worktree {
-                dir = add_worktree(remote.as_ref(), &dir, name)?;
+        let preset = match self.sandbox.as_deref().unwrap_or("workspace") {
+            "workspace" => Preset::Workspace,
+            "read-only" | "readonly" | "read_only" => Preset::ReadOnly,
+            other => {
+                return Err(format!(
+                    "unknown sandbox preset {other:?} (expected 'workspace' or 'read-only')"
+                ));
             }
-            req.cwd = dir;
-            // The core builds the launch (flags, system prompt, sandbox
-            // rules) exactly as for any detached session; this loop runs it.
-            let id = crate::remote::new_id();
-            let (session, _) =
-                acc_core::session::Session::launch(req, &id, &tag, now_ms()).map_err(|e| e.to_string())?;
-            let spec = session.spec().clone();
-            (driver_for(&spec, false, &tag), spec, 0)
-        }
-    };
-    let cwd_str = spec.cwd.clone();
-    let mut spec = spec;
-    if let Some(p) = program {
-        spec.launch.program = p;
-    } else if remote.is_none() {
-        // Grok Build 2.x, which replaced the Cursor CLI, can be on PATH as
-        // `grok` only.
-        if let Some(p) = installed_as(harness) {
-            spec.launch.program = p.to_owned();
-        }
+        };
+        Ok(Some(Sandbox {
+            preset,
+            write: self.sandbox_write.clone(),
+            hide: self.sandbox_hide.clone(),
+            show_credentials: self.sandbox_show_credentials,
+        }))
     }
-    let (tx, rx) = mpsc::channel();
-    let mut link = match remote {
-        Some(r) => {
-            let start = match &attach {
-                Some(id) => crate::remote::Start::Attach {
-                    id: id.clone(),
-                    spec: Some(spec.clone()),
-                    replay,
-                },
-                None => crate::remote::Start::Launch(spec.clone()),
-            };
-            Link::Remote(Box::new(r.start(start, tx.clone())?))
-        }
-        None => spawn_local(harness, &spec.launch, &cwd_str, tx.clone())?,
-    };
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            if tx.send(Input::User(line)).is_err() {
-                return;
-            }
-        }
-        let _ = tx.send(Input::UserClosed);
-    });
+}
 
-    let mut out = Printer::new(harness, json);
-    if !json {
-        let verb = if attach.is_some() {
+pub fn run(args: RunArgs, acp_only: bool) -> Result<ExitCode, String> {
+    if args.attach.is_some() && args.revive.is_some() {
+        return Err("cannot pass both --attach and --revive".into());
+    }
+    if args.snapshot.is_some() && args.attach.is_none() {
+        return Err("--snapshot requires --attach".into());
+    }
+    let parsed_harness = match &args.harness {
+        Some(h) => {
+            let h = parse_harness(h)?;
+            if acp_only && !h.native_acp() {
+                return Err(format!("{} has no native ACP server", h.display_name()));
+            }
+            Some(h)
+        }
+        None if args.attach.is_some() || args.revive.is_some() => None,
+        None => {
+            return Err(
+                "missing <harness> (claude, codex, cursor, copilot, pi, opencode, agy); \
+                 or pass --attach <id> / --revive <id>"
+                    .into(),
+            );
+        }
+    };
+
+    let target = Target::connect(&args.host)?;
+    let client_tag = format!("cli{}", std::process::id());
+    let recorder = match &args.record {
+        Some(dir) => Some(WireRecorder::create(dir)?),
+        None => None,
+    };
+    let policy = load_policy(args.policy.as_deref(), args.policy_file.as_deref())?;
+
+    let is_rejoin = args.attach.is_some() || args.revive.is_some();
+    let explicit_persist = args.detach
+        || args.keep
+        || args.id.is_some()
+        || args.host.is_remote()
+        || is_rejoin
+        || args.checkpoints
+        || args.worktree.is_some()
+        || args.worktree_new.is_some();
+
+    let mut managed = if let Some(attach_id) = &args.attach {
+        let snap = match &args.snapshot {
+            Some(path) => {
+                Some(std::fs::read_to_string(path).map_err(|e| format!("read snapshot {path}: {e}"))?)
+            }
+            None => None,
+        };
+        target.block_on(ManagedSession::attach(
+            target.host().clone(),
+            attach_id,
+            snap.as_deref(),
+            &client_tag,
+            recorder,
+        ))?
+    } else if let Some(revive_id) = &args.revive {
+        target.block_on(ManagedSession::revive(
+            target.host().clone(),
+            revive_id,
+            &client_tag,
+            recorder,
+        ))?
+    } else {
+        let harness = parsed_harness.ok_or("missing harness")?;
+        let session_id = args.id.clone().unwrap_or_else(|| new_session_id("s"));
+        let mut cwd = target.resolve_cwd(&args.cwd)?;
+        let wt_requested = args
+            .worktree_new
+            .as_deref()
+            .map(|n| if n.is_empty() { session_id.as_str() } else { n })
+            .or(args.worktree.as_deref());
+        let mut worktree = None;
+        if let Some(wt_name) = wt_requested {
+            if !acc_core::worktree::valid_name(wt_name) {
+                return Err(format!("invalid worktree name {wt_name:?}"));
+            }
+            let script = acc_core::worktree::add_script_with(
+                &cwd,
+                wt_name,
+                args.worktree_base.as_deref(),
+                args.worktree_branch.as_deref(),
+                args.worktree_fetch,
+            );
+            let out = target.exec_ok(&script, b"")?;
+            let (wt_dir, branch) = acc_core::worktree::parse_add(&out.stdout_str())
+                .ok_or("unexpected output from worktree add")?;
+            if !args.json && !args.updates_json {
+                eprintln!("acc: worktree {wt_name} ({branch}) at {wt_dir}");
+            }
+            cwd = wt_dir;
+            worktree = Some(wt_name.to_owned());
+        }
+
+        let req = build_launch_request(&args, harness, cwd, worktree)?;
+        target.block_on(ManagedSession::launch(
+            target.host().clone(),
+            &session_id,
+            req,
+            &client_tag,
+            recorder,
+        ))?
+    };
+
+    if let Some(pol) = policy {
+        let updates = managed.session_mut().set_policy(Some(pol));
+        target.block_on(managed.flush_transmit())?;
+        if let Some(rec) = managed.recorder_mut() {
+            rec.record_updates(&updates);
+        }
+    }
+
+    let json_mode = args.json || args.updates_json;
+    let mut printer = Printer::new(
+        managed.session().harness(),
+        args.json,
+        args.updates_json,
+        args.verbose,
+    );
+    if !json_mode {
+        let verb = if args.attach.is_some() {
             "attached to"
+        } else if args.revive.is_some() {
+            "revived"
         } else {
             "started"
         };
+        let where_str = args.host.display_dest();
         eprintln!(
-            "acc: {verb} {} in {cwd_str}; :help for commands",
-            harness.display_name()
+            "acc: {verb} {} (session {}) on {where_str} in {}; :help for commands",
+            managed.session().harness().display_name(),
+            managed.id(),
+            managed.session().spec().cwd,
         );
     }
-    // A session being rejoined already had its handshake.
-    if attach.is_none() {
-        link.write(&driver.handshake())?;
-    }
-    // pi takes its model at runtime, not on its command line.
-    if let Some(m) = spec
-        .model
-        .clone()
-        .filter(|_| harness == Harness::Pi && attach.is_none())
-    {
-        let cmd = Command::SetOption {
-            id: OptionId::Model,
-            value: m,
-        };
-        let bytes = driver.command(cmd).map_err(|e| e.to_string())?;
-        link.write(&bytes)?;
-    }
 
-    // A prompt is in flight until its turn completes; stdin EOF waits for it.
-    // While a rejoined session replays its history, input waits for it.
-    let mut busy = attach.is_some();
-    // Replies the driver makes to a rejoined session's history aren't sent:
-    // the harness had them already, or moved on.
-    let mut replaying = attach.is_some();
+    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Option<String>>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if stdin_tx.send(Some(line)).is_err() {
+                return;
+            }
+        }
+        let _ = stdin_tx.send(None);
+    });
+
+    let deadline = args.timeout.map(|s| Instant::now() + Duration::from_secs(s));
+    let mut busy = args.prompt.is_some() || !args.attach_image.is_empty() || args.attach.is_some();
     let mut eof = false;
-    // Commands typed (or piped) before the harness has a session wait here
-    // and are sent once `SessionStarted` arrives.
     let mut queued: Vec<Command> = Vec::new();
-    let mut exit = None;
-    let mut last_output = Instant::now();
-    loop {
-        let input = if link.is_open() {
-            match driver.quiet_after_ms() {
-                // A turn background work woke ends with silence.
-                Some(quiet) => {
-                    let wait = Duration::from_millis(quiet).saturating_sub(last_output.elapsed());
-                    match rx.recv_timeout(wait) {
-                        Ok(input) => input,
-                        Err(mpsc::RecvTimeoutError::Timeout) => Input::Quiet,
-                        Err(e) => return Err(e.to_string()),
-                    }
-                }
-                None => rx.recv().map_err(|e| e.to_string())?,
-            }
-        } else if let Link::Local { child, .. } = &mut link {
-            // Stdin is closed; give the harness a moment to exit on its own.
-            match rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(input) => input,
-                Err(_) => {
-                    let _ = child.kill();
-                    break;
-                }
-            }
-        } else {
-            break;
-        };
-        match input {
-            input @ (Input::Agent(_) | Input::Quiet) => {
-                let events = match input {
-                    Input::Agent(bytes) => {
-                        last_output = Instant::now();
-                        driver.on_output(&bytes)
-                    }
-                    _ => driver.on_quiet(),
-                };
-                let mut started = false;
-                for mut event in events {
-                    started |= matches!(event, Event::SessionStarted { .. });
-                    // The driver has no clock; stamp state on receipt.
-                    if let Event::StateChanged(state) = &mut event {
-                        state.observed_at_ms = now_ms();
-                    }
-                    if matches!(event, Event::TurnCompleted) {
-                        busy = false;
-                    }
-                    if let Link::Remote(r) = &mut link {
-                        r.record(&event);
-                    }
-                    out.event(&event, driver.as_ref());
-                }
-                let transmit = driver.poll_transmit();
-                if !replaying {
-                    link.write(&transmit)?;
-                    if let Link::Remote(r) = &mut link {
-                        r.save_spec();
-                    }
-                }
-                if started {
-                    for cmd in std::mem::take(&mut queued) {
-                        send(driver.as_mut(), cmd, &mut link, &mut queued)?;
-                    }
-                }
-            }
-            Input::AgentClosed(code) => {
-                exit = code;
+    let mut timed_out = false;
+
+    let loop_res: Result<(), String> = target.block_on(async {
+        loop {
+            if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                timed_out = true;
                 break;
             }
-            Input::User(line) => {
-                if let Some(cmd) = parse_line(&line, driver.as_ref(), &out) {
-                    busy |= matches!(cmd, Command::Prompt { .. } | Command::Invoke { .. });
-                    if queued.is_empty() {
-                        send(driver.as_mut(), cmd, &mut link, &mut queued)?;
-                    } else {
-                        queued.push(cmd);
+            let remaining = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
+
+            if eof && !busy && queued.is_empty() {
+                break;
+            }
+
+            tokio::select! {
+                polled = managed.next(remaining) => {
+                    match polled? {
+                        PollResult::Updates(updates) => {
+                            let mut became_ready = false;
+                            for u in &updates {
+                                became_ready |= matches!(u.event, Event::SessionStarted { .. });
+                                if !u.replay && matches!(u.event, Event::TurnCompleted) {
+                                    busy = false;
+                                }
+                                printer.update(u, managed.session());
+                            }
+                            if !managed.session().is_replaying() && args.attach.is_some() && !eof
+                                && matches!(managed.session().state().map(|s| &s.state), Some(RunState::Idle | RunState::Done | RunState::Error))
+                            {
+                                busy = false;
+                            }
+                            if !managed.session().is_replaying() && args.attach.is_some() && eof {
+                                busy = false;
+                            }
+                            if became_ready {
+                                for cmd in std::mem::take(&mut queued) {
+                                    dispatch_command(&mut managed, cmd, &mut printer, &mut busy, &mut queued).await?;
+                                }
+                            }
+                        }
+                        PollResult::Exited(_code, updates) => {
+                            for u in &updates {
+                                printer.update(u, managed.session());
+                            }
+                            break;
+                        }
+                        PollResult::TimedOut => {
+                            timed_out = true;
+                            break;
+                        }
+                    }
+                }
+                maybe_line = stdin_rx.recv(), if !eof => {
+                    match maybe_line {
+                        Some(Some(line)) => {
+                            match parse_interactive_line(&line, managed.session(), &printer) {
+                                LocalAction::None => {}
+                                LocalAction::Command(cmd) => {
+                                    if queued.is_empty() {
+                                        dispatch_command(&mut managed, cmd, &mut printer, &mut busy, &mut queued).await?;
+                                    } else {
+                                        queued.push(cmd);
+                                    }
+                                }
+                                LocalAction::SetPolicy(pol) => {
+                                    let updates = managed.session_mut().set_policy(pol);
+                                    managed.flush_transmit().await?;
+                                    for u in &updates {
+                                        printer.update(u, managed.session());
+                                    }
+                                    if !json_mode {
+                                        eprintln!("acc: policy updated");
+                                    }
+                                }
+                                LocalAction::Snapshot(path) => {
+                                    match managed.session().snapshot() {
+                                        Some(snap) => {
+                                            if let Some(p) = path {
+                                                std::fs::write(&p, &snap)
+                                                    .map_err(|e| format!("write snapshot {p}: {e}"))?;
+                                                eprintln!("acc: snapshot written to {p}");
+                                            } else {
+                                                println!("{snap}");
+                                            }
+                                        }
+                                        None => eprintln!("acc: snapshot unavailable for this session"),
+                                    }
+                                }
+                            }
+                        }
+                        Some(None) | None => {
+                            eof = true;
+                            if !managed.session().is_replaying() && !busy && queued.is_empty() {
+                                break;
+                            }
+                        }
                     }
                 }
             }
-            Input::UserClosed => eof = true,
-            Input::CaughtUp => {
-                busy = false;
-                replaying = false;
-                if let Link::Remote(r) = &mut link {
-                    r.save_spec();
-                }
-            }
         }
-        if eof && !busy {
-            link.close();
-        }
+        Ok(())
+    });
+
+    if let Some(snap_path) = &args.snapshot_out
+        && let Some(snap) = managed.session().snapshot()
+    {
+        std::fs::write(snap_path, snap).map_err(|e| format!("write snapshot {snap_path}: {e}"))?;
     }
-    let code = match (&mut link, exit) {
-        (Link::Local { child, .. }, _) => Some(child.wait().map_err(|e| e.to_string())?.code()),
-        (Link::Remote(_), code) => code,
-    };
-    match (code, &link) {
-        (Some(code), _) => out.event(&Event::Exited { code }, driver.as_ref()),
-        (None, Link::Remote(r)) => eprintln!(
-            "acc: detached; {} keeps running on the host. Rejoin with: acc run {} --ssh {} --attach {}",
-            harness.display_name(),
-            crate::doctor::name(harness),
-            ssh.dest,
-            r.id()
-        ),
-        (None, Link::Local { .. }) => {}
+
+    target.block_on(managed.capture_stderr_to_recorder());
+
+    let detach = args.detach || args.host.is_remote();
+    if !managed.is_exited() {
+        if detach {
+            if !json_mode {
+                let ssh_flag = args
+                    .host
+                    .ssh
+                    .as_deref()
+                    .map(|d| format!(" --ssh {d}"))
+                    .unwrap_or_default();
+                eprintln!(
+                    "acc: detached; {} keeps running. Rejoin with: acc run {}{} --attach {}",
+                    managed.session().harness().display_name(),
+                    short_name(managed.session().harness()),
+                    ssh_flag,
+                    managed.id()
+                );
+            }
+        } else if explicit_persist {
+            let _ = target.block_on(managed.stop());
+        } else {
+            let _ = target.block_on(managed.remove());
+        }
+    } else if !explicit_persist {
+        let _ = target.block_on(managed.remove());
+    }
+
+    loop_res?;
+
+    if timed_out {
+        eprintln!("acc: timed out after {}s", args.timeout.unwrap_or(0));
+        return Ok(ExitCode::from(124));
+    }
+    if args.fail_on_unrecognized && !managed.unrecognized().is_empty() {
+        eprintln!(
+            "acc: {} unrecognized event(s) received (--fail-on-unrecognized)",
+            managed.unrecognized().len()
+        );
+        return Ok(ExitCode::FAILURE);
     }
     Ok(ExitCode::SUCCESS)
 }
 
-/// The fields of `req` only a launch uses, for refusing them on `--attach`.
-fn launch_flags(req: &LaunchRequest) -> LaunchRequest {
-    LaunchRequest {
-        cwd: String::new(),
-        harness: None,
-        ..req.clone()
-    }
-}
-
-/// Makes (or reuses) git worktree `name` for the repository `cwd` is in,
-/// locally or on the host, and returns the directory matching `cwd` in it.
-fn add_worktree(remote: Option<&crate::remote::Remote>, cwd: &str, name: &str) -> Result<String, String> {
-    if !acc_core::worktree::valid_name(name) {
-        return Err(format!("worktree name {name:?} must be [A-Za-z0-9_-]{{1,64}}"));
-    }
-    let script = acc_core::worktree::add_script_with(cwd, name, None, None, false);
-    let (code, out) = match remote {
-        Some(r) => {
-            let out = r.exec_raw(&script)?;
-            std::io::stderr().write_all(&out.stderr).ok();
-            (out.code, out.stdout_str())
-        }
-        None => {
-            let out = Proc::new("sh")
-                .args(["-c", &script])
-                .stderr(Stdio::inherit())
-                .output()
-                .map_err(|e| format!("sh: {e}"))?;
-            let code = out.status.code().and_then(|c| u32::try_from(c).ok());
-            (code, String::from_utf8_lossy(&out.stdout).into_owned())
-        }
-    };
-    match code {
-        Some(0) => {}
-        Some(acc_core::worktree::EXIT_NO_REPO) => {
-            return Err(format!("--worktree: {cwd} isn't in a git repository"));
-        }
-        Some(acc_core::worktree::EXIT_BAD_BRANCH) => {
-            return Err("--worktree: git refused the branch name".into());
-        }
-        code => return Err(format!("--worktree: making the worktree failed (exit {code:?})")),
-    }
-    let (dir, branch) =
-        acc_core::worktree::parse_add(&out).ok_or("the worktree script printed no directory and branch")?;
-    eprintln!("acc: worktree {name} on branch {branch} at {dir}");
-    Ok(dir)
-}
-
-/// Where the harness runs.
-enum Link {
-    Local { child: Child, stdin: Option<ChildStdin> },
-    Remote(Box<crate::remote::Link>),
-}
-
-impl Link {
-    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
-        match self {
-            Link::Local { stdin, .. } => write(stdin, bytes),
-            Link::Remote(r) if !bytes.is_empty() => r.write(bytes),
-            Link::Remote(_) => Ok(()),
-        }
-    }
-
-    fn is_open(&self) -> bool {
-        match self {
-            Link::Local { stdin, .. } => stdin.is_some(),
-            Link::Remote(r) => r.is_open(),
-        }
-    }
-
-    /// Local: closes the harness's stdin so it exits. Remote: detaches.
-    fn close(&mut self) {
-        match self {
-            Link::Local { stdin, .. } => *stdin = None,
-            Link::Remote(r) => r.detach(),
-        }
-    }
-}
-
-/// Starts the harness as a local child process forwarding its output to `tx`.
-/// The first of `harness`'s program names found on `PATH`.
-fn installed_as(harness: Harness) -> Option<&'static str> {
-    let path = std::env::var_os("PATH")?;
-    harness
-        .programs()
-        .iter()
-        .copied()
-        .find(|p| std::env::split_paths(&path).any(|d| d.join(p).is_file()))
-}
-
-fn spawn_local(
-    harness: Harness,
-    spec: &LaunchSpec,
-    cwd: &str,
-    tx: mpsc::Sender<Input>,
-) -> Result<Link, String> {
-    // Sandboxed, `sh` builds the confined command line and execs it, so
-    // the child is the sandbox and killing it takes the harness down.
-    let (program, args, env) = match &spec.sandbox {
-        Some(rules) => {
-            let script = format!(
-                "{}case $acc_sb in \
-                 none*) echo \"acc: not sandboxed, running unconfined: ${{acc_sb#none }}\" >&2 ;; \
-                 *) echo \"acc: sandboxed with $acc_sb\" >&2 ;; esac\n\
-                 exec \"$@\"\n",
-                acc_core::sandbox::argv_script(rules, spec)
-            );
-            ("sh".to_owned(), vec!["-c".to_owned(), script], Vec::new())
-        }
-        None => (spec.program.clone(), spec.args.clone(), expand_home(&spec.env)),
-    };
-    let mut proc = Proc::new(&program);
-    // Started from inside Claude Code (its Bash tool, `!`), a child Claude
-    // would otherwise adopt the parent's session id.
-    for var in ["CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_REMOTE_SESSION_ID"] {
-        proc.env_remove(var);
-    }
-    let mut child = proc
-        .args(&args)
-        .envs(env.iter().map(|(k, v)| (k, v)))
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            format!(
-                "spawn {program}: {e} (is {} installed? try `acc doctor`)",
-                harness.display_name()
-            )
-        })?;
-    let stdin = Some(child.stdin.take().ok_or("no stdin")?);
-    let mut agent_out = child.stdout.take().ok_or("no stdout")?;
-    std::thread::spawn(move || {
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match agent_out.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if tx.send(Input::Agent(buf[..n].to_vec())).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        let _ = tx.send(Input::AgentClosed(None));
-    });
-    Ok(Link::Local { child, stdin })
-}
-
-/// `--sandbox [workspace|read-only]`, `--sandbox-write PATH`,
-/// `--sandbox-hide PATH` and `--sandbox-show-credentials`; any of them
-/// turns the sandbox on.
-#[derive(Default)]
-pub struct SandboxFlags {
-    on: bool,
-    sandbox: Sandbox,
-}
-
-impl SandboxFlags {
-    /// Consumes `arg` (and its value from `rest`) if it is a sandbox flag.
-    pub fn take<'a>(
-        &mut self,
-        arg: &str,
-        rest: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
-    ) -> Result<bool, String> {
-        let mut value = || rest.next().ok_or(format!("{arg} needs a value"));
-        match arg {
-            "--sandbox" => {
-                // The preset is optional, so only these words are taken.
-                if let Some(&word @ ("workspace" | "read-only")) = rest.peek() {
-                    self.sandbox.preset = if word == "workspace" {
-                        Preset::Workspace
-                    } else {
-                        Preset::ReadOnly
-                    };
-                    rest.next();
-                }
-            }
-            "--sandbox-write" => self.sandbox.write.push(value()?.to_owned()),
-            "--sandbox-hide" => self.sandbox.hide.push(value()?.to_owned()),
-            "--sandbox-show-credentials" => self.sandbox.show_credentials = true,
-            _ => return Ok(false),
-        }
-        self.on = true;
-        Ok(true)
-    }
-
-    /// The sandbox asked for, if any.
-    pub fn get(self) -> Option<Sandbox> {
-        self.on.then_some(self.sandbox)
-    }
-}
-
-/// Sends a command, or queues it when the harness has no session yet.
-fn send(
-    driver: &mut dyn Driver,
+async fn dispatch_command(
+    managed: &mut ManagedSession,
     cmd: Command,
-    link: &mut Link,
+    printer: &mut Printer,
+    busy: &mut bool,
     queued: &mut Vec<Command>,
 ) -> Result<(), String> {
-    match driver.command(cmd.clone()) {
-        Ok(bytes) => link.write(&bytes),
-        Err(DriverError::NotStarted) => {
+    let starts_turn = matches!(
+        cmd,
+        Command::Prompt { .. } | Command::Invoke { .. } | Command::Review | Command::Handoff { .. }
+    );
+    match managed.send(cmd.clone()).await {
+        Ok((updates, relaunched)) => {
+            *busy |= starts_turn;
+            if let Some(new_id) = relaunched {
+                printer.harness = managed.session().harness();
+                if !printer.json && !printer.updates_json {
+                    eprintln!(
+                        "acc: relaunched as {} (session {new_id})",
+                        managed.session().harness().display_name()
+                    );
+                }
+            }
+            for u in &updates {
+                printer.update(u, managed.session());
+            }
+            Ok(())
+        }
+        Err(e) if e.contains("not started") || e.contains("has not started") => {
             queued.push(cmd);
             Ok(())
         }
@@ -534,61 +589,308 @@ fn send(
     }
 }
 
-fn write(w: &mut Option<ChildStdin>, bytes: &[u8]) -> Result<(), String> {
-    match w {
-        Some(w) if !bytes.is_empty() => w
-            .write_all(bytes)
-            .and_then(|()| w.flush())
-            .map_err(|e| format!("write to harness: {e}")),
-        _ => Ok(()),
+fn build_launch_request(
+    args: &RunArgs,
+    harness: Harness,
+    cwd: String,
+    worktree: Option<String>,
+) -> Result<LaunchRequest, String> {
+    let mut attachments = Vec::new();
+    for path in &args.attach_image {
+        attachments.push(read_image_attachment(path)?);
+    }
+    let system_prompt = match (&args.system_prompt, &args.system_prompt_file) {
+        (Some(_), Some(_)) => {
+            return Err("pass either --system-prompt or --system-prompt-file, not both".into());
+        }
+        (Some(s), None) => Some(s.clone()),
+        (None, Some(path)) => {
+            Some(std::fs::read_to_string(path).map_err(|e| format!("read system prompt {path}: {e}"))?)
+        }
+        (None, None) => None,
+    };
+    let mut mcp_servers: Vec<SessionMcpServer> = Vec::new();
+    for raw in &args.mcp {
+        let srv: SessionMcpServer =
+            serde_json::from_str(raw).map_err(|e| format!("invalid --mcp JSON: {e}"))?;
+        mcp_servers.push(srv);
+    }
+    if let Some(path) = &args.mcp_file {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("read mcp file {path}: {e}"))?;
+        let more: Vec<SessionMcpServer> =
+            serde_json::from_str(&text).map_err(|e| format!("invalid MCP file JSON {path}: {e}"))?;
+        mcp_servers.extend(more);
+    }
+    let spend_cap = match &args.spend_cap {
+        Some(raw) => Some(parse_spend_cap(raw)?),
+        None => None,
+    };
+    let launcher =
+        if args.program.is_some() || !args.launcher_prefix.is_empty() || !args.launcher_arg.is_empty() {
+            Some(Launcher {
+                prefix: args.launcher_prefix.clone(),
+                program: args.program.clone(),
+                args: args.launcher_arg.clone(),
+            })
+        } else {
+            None
+        };
+    let mut labels = BTreeMap::new();
+    for kv in &args.label {
+        let (k, v) = parse_kv(kv)?;
+        labels.insert(k, v);
+    }
+    let sandbox = args.build_sandbox()?;
+
+    Ok(LaunchRequest {
+        harness: Some(harness),
+        cwd,
+        model: args.model.clone(),
+        permission: args.permission.clone(),
+        agent: args.agent.clone(),
+        resume: args.resume.clone(),
+        fork: args.fork,
+        title: args.title.clone(),
+        prompt: args.prompt.clone(),
+        attachments,
+        parent: None,
+        replaces_parent: false,
+        labels,
+        launcher,
+        worktree,
+        sandbox,
+        require_sandbox: args.require_sandbox,
+        deny_instead_of_prompting: args.deny_instead_of_prompting,
+        system_prompt,
+        ask_for_plan: args.ask_for_plan,
+        mcp_servers,
+        spend_cap,
+        checkpoints: args.checkpoints,
+        account: args.account.clone(),
+        allow_account_switch: false,
+    })
+}
+
+pub fn parse_spend_cap(raw: &str) -> Result<SpendCap, String> {
+    let (amt, unit) = raw
+        .split_once(':')
+        .ok_or_else(|| format!("invalid --spend-cap {raw:?} (expected AMOUNT:usd or AMOUNT:credits)"))?;
+    let amount: f64 = amt
+        .parse()
+        .map_err(|_| format!("invalid spend cap amount {amt:?}"))?;
+    let unit = match unit.to_ascii_lowercase().as_str() {
+        "usd" => SpendUnit::Usd,
+        "credits" | "credit" => SpendUnit::Credits,
+        other => return Err(format!("unknown spend unit {other:?} (expected usd or credits)")),
+    };
+    Ok(SpendCap { amount, unit })
+}
+
+pub fn load_policy(raw: Option<&str>, file: Option<&str>) -> Result<Option<Policy>, String> {
+    match (raw, file) {
+        (Some(_), Some(_)) => Err("pass either --policy or --policy-file, not both".into()),
+        (Some(s), None) => serde_json::from_str::<Policy>(s)
+            .map(Some)
+            .map_err(|e| format!("invalid --policy JSON: {e}")),
+        (None, Some(path)) => {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("read policy {path}: {e}"))?;
+            serde_json::from_str::<Policy>(&text)
+                .map(Some)
+                .map_err(|e| format!("invalid policy JSON in {path}: {e}"))
+        }
+        (None, None) => Ok(None),
     }
 }
 
-/// Turns one input line into a command, or handles it locally.
-fn parse_line(line: &str, driver: &dyn Driver, out: &Printer) -> Option<Command> {
+enum LocalAction {
+    None,
+    Command(Command),
+    SetPolicy(Option<Policy>),
+    Snapshot(Option<String>),
+}
+
+fn parse_interactive_line(line: &str, session: &Session, printer: &Printer) -> LocalAction {
     let line = line.trim();
     if line.is_empty() {
-        return None;
+        return LocalAction::None;
     }
     if line.starts_with('{') {
         return match serde_json::from_str::<Command>(line) {
-            Ok(cmd) => Some(cmd),
+            Ok(cmd) => LocalAction::Command(cmd),
             Err(e) => {
                 eprintln!("acc: invalid command JSON: {e}");
-                None
+                LocalAction::None
             }
         };
     }
     let Some(rest) = line.strip_prefix(':') else {
-        return Some(Command::prompt(line));
+        return LocalAction::Command(Command::prompt(line));
     };
-    let mut words = rest.splitn(3, ' ');
-    let cmd = match (words.next().unwrap_or(""), words.next(), words.next()) {
-        ("interrupt", ..) => Command::Interrupt,
-        ("refresh", ..) => Command::Refresh,
-        ("compact", ..) => Command::Compact { hint: None },
-        ("new", ..) => Command::New,
-        ("fork", ..) => Command::Fork,
-        ("answer", Some(r), Some(o)) => Command::AnswerPermission {
-            request_id: r.into(),
-            option_id: o.into(),
-        },
-        ("answer", Some(o), None) => match &out.last_request {
-            Some(r) => Command::AnswerPermission {
-                request_id: r.clone(),
-                option_id: o.into(),
-            },
-            None => {
-                eprintln!("acc: no permission request is pending");
-                return None;
+    let (verb, tail) = match rest.split_once(char::is_whitespace) {
+        Some((v, t)) => (v, t.trim()),
+        None => (rest, ""),
+    };
+    match verb {
+        "interrupt" => LocalAction::Command(Command::Interrupt),
+        "refresh" => LocalAction::Command(Command::Refresh),
+        "compact" => LocalAction::Command(Command::Compact {
+            hint: (!tail.is_empty()).then(|| tail.to_owned()),
+        }),
+        "new" => LocalAction::Command(Command::New),
+        "fork" => LocalAction::Command(Command::Fork),
+        "review" => LocalAction::Command(Command::Review),
+        "rename" => {
+            if tail.is_empty() {
+                eprintln!("acc: usage: :rename <name>");
+                LocalAction::None
+            } else {
+                LocalAction::Command(Command::Rename {
+                    name: tail.to_owned(),
+                })
             }
-        },
-        ("login", Some(m), None) => Command::Authenticate { method_id: m.into() },
-        ("invoke", Some(n), a) => Command::Invoke {
-            name: n.into(),
-            args: a.unwrap_or("").into(),
-        },
-        ("set", Some(id), Some(v)) => {
+        }
+        "shell" => {
+            if tail.is_empty() {
+                eprintln!("acc: usage: :shell <command>");
+                LocalAction::None
+            } else {
+                LocalAction::Command(Command::Shell {
+                    command: tail.to_owned(),
+                })
+            }
+        }
+        "authenticate" => {
+            if tail.is_empty() {
+                eprintln!("acc: usage: :authenticate <method-id>");
+                LocalAction::None
+            } else {
+                LocalAction::Command(Command::Authenticate {
+                    method_id: tail.to_owned(),
+                })
+            }
+        }
+        "switch-account" => LocalAction::Command(Command::SwitchAccount {
+            account: (!tail.is_empty()).then(|| tail.to_owned()),
+        }),
+        "relayed" => {
+            if tail.is_empty() {
+                eprintln!("acc: usage: :relayed <text>");
+                LocalAction::None
+            } else {
+                LocalAction::Command(Command::relayed(tail))
+            }
+        }
+        "handoff" => {
+            let mut parts = tail.splitn(2, char::is_whitespace);
+            let Some(h) = parts.next().filter(|s| !s.is_empty()) else {
+                eprintln!("acc: usage: :handoff <harness> [prompt]");
+                return LocalAction::None;
+            };
+            match parse_harness(h) {
+                Ok(harness) => LocalAction::Command(Command::Handoff {
+                    harness,
+                    prompt: parts
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                }),
+                Err(e) => {
+                    eprintln!("acc: {e}");
+                    LocalAction::None
+                }
+            }
+        }
+        "image" => {
+            let mut parts = tail.splitn(2, char::is_whitespace);
+            let Some(path) = parts.next().filter(|s| !s.is_empty()) else {
+                eprintln!("acc: usage: :image <path> [prompt]");
+                return LocalAction::None;
+            };
+            match read_image_attachment(path) {
+                Ok(att) => LocalAction::Command(Command::Prompt {
+                    text: parts.next().unwrap_or("").trim().to_owned(),
+                    attachments: vec![att],
+                    synthetic: false,
+                }),
+                Err(e) => {
+                    eprintln!("acc: {e}");
+                    LocalAction::None
+                }
+            }
+        }
+        "answer" => {
+            let mut words = tail.splitn(2, char::is_whitespace);
+            match (
+                words.next().filter(|s| !s.is_empty()),
+                words.next().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(r), Some(o)) => LocalAction::Command(Command::AnswerPermission {
+                    request_id: r.to_owned(),
+                    option_id: o.to_owned(),
+                }),
+                (Some(o), None) => match latest_request(session, printer) {
+                    Some(r) => LocalAction::Command(Command::AnswerPermission {
+                        request_id: r,
+                        option_id: o.to_owned(),
+                    }),
+                    None => {
+                        eprintln!("acc: no permission request is pending");
+                        LocalAction::None
+                    }
+                },
+                _ => {
+                    eprintln!("acc: usage: :answer [request-id] <option-id>");
+                    LocalAction::None
+                }
+            }
+        }
+        "answers" => {
+            let (req_id, json_part) = if tail.starts_with('[') {
+                (latest_request(session, printer), tail)
+            } else {
+                let mut words = tail.splitn(2, char::is_whitespace);
+                (
+                    words.next().filter(|s| !s.is_empty()).map(str::to_owned),
+                    words.next().unwrap_or("").trim(),
+                )
+            };
+            let Some(request_id) = req_id else {
+                eprintln!("acc: no permission/question request is pending");
+                return LocalAction::None;
+            };
+            match serde_json::from_str::<Vec<Vec<String>>>(json_part) {
+                Ok(answers) => LocalAction::Command(Command::AnswerPermission {
+                    request_id,
+                    option_id: acc_core::question::encode(&answers),
+                }),
+                Err(e) => {
+                    eprintln!("acc: expected JSON array of string arrays, e.g. [[\"A\"]]: {e}");
+                    LocalAction::None
+                }
+            }
+        }
+        "invoke" => {
+            let mut words = tail.splitn(2, char::is_whitespace);
+            let Some(name) = words.next().filter(|s| !s.is_empty()) else {
+                eprintln!("acc: usage: :invoke <name> [args]");
+                return LocalAction::None;
+            };
+            LocalAction::Command(Command::Invoke {
+                name: name.to_owned(),
+                args: words.next().unwrap_or("").trim().to_owned(),
+            })
+        }
+        "set" => {
+            let mut words = tail.splitn(2, char::is_whitespace);
+            let Some(id) = words.next().filter(|s| !s.is_empty()) else {
+                eprintln!("acc: usage: :set <model|effort|mode|permission> <value>");
+                return LocalAction::None;
+            };
+            let Some(value) = words.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                eprintln!("acc: usage: :set {id} <value>");
+                return LocalAction::None;
+            };
             let id = match id {
                 "model" => OptionId::Model,
                 "effort" => OptionId::Effort,
@@ -596,54 +898,144 @@ fn parse_line(line: &str, driver: &dyn Driver, out: &Printer) -> Option<Command>
                 "permission" => OptionId::Permission,
                 other => {
                     eprintln!("acc: unknown option {other:?}");
-                    return None;
+                    return LocalAction::None;
                 }
             };
-            Command::SetOption { id, value: v.into() }
+            LocalAction::Command(Command::SetOption {
+                id,
+                value: value.to_owned(),
+            })
         }
-        ("commands", ..) => {
+        "policy" => {
+            if tail.is_empty() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&session.policy()).unwrap_or_default()
+                );
+                LocalAction::None
+            } else if tail.eq_ignore_ascii_case("clear") || tail.eq_ignore_ascii_case("none") {
+                LocalAction::SetPolicy(None)
+            } else {
+                match serde_json::from_str::<Policy>(tail) {
+                    Ok(p) => LocalAction::SetPolicy(Some(p)),
+                    Err(e) => {
+                        eprintln!("acc: invalid policy JSON: {e}");
+                        LocalAction::None
+                    }
+                }
+            }
+        }
+        "snapshot" => LocalAction::Snapshot((!tail.is_empty()).then(|| tail.to_owned())),
+        "commands" => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(driver.commands()).unwrap_or_default()
+                serde_json::to_string_pretty(session.commands()).unwrap_or_default()
             );
-            return None;
+            LocalAction::None
         }
-        ("options", ..) => {
+        "options" => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(driver.options()).unwrap_or_default()
+                serde_json::to_string_pretty(session.options()).unwrap_or_default()
             );
-            return None;
+            LocalAction::None
+        }
+        "state" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&session.state()).unwrap_or_default()
+            );
+            LocalAction::None
+        }
+        "progress" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&session.progress().view()).unwrap_or_default()
+            );
+            LocalAction::None
+        }
+        "spec" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(session.spec()).unwrap_or_default()
+            );
+            LocalAction::None
+        }
+        "permissions" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(session.permissions()).unwrap_or_default()
+            );
+            LocalAction::None
+        }
+        "transcript" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(session.transcript().items()).unwrap_or_default()
+            );
+            LocalAction::None
+        }
+        "subagents" => {
+            let list: Vec<_> = session.transcript().subagents().collect();
+            println!("{}", serde_json::to_string_pretty(&list).unwrap_or_default());
+            LocalAction::None
+        }
+        "children" => {
+            if tail.is_empty() {
+                eprintln!("acc: usage: :children <parent-item-id>");
+            } else {
+                let list: Vec<_> = session.transcript().children(tail).collect();
+                println!("{}", serde_json::to_string_pretty(&list).unwrap_or_default());
+            }
+            LocalAction::None
+        }
+        "usage" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&session.usage_record()).unwrap_or_default()
+            );
+            LocalAction::None
+        }
+        "tui" => {
+            println!("{}", tui_command(session.harness(), &session.spec().cwd));
+            LocalAction::None
         }
         _ => {
             eprintln!("{HELP}");
-            return None;
+            LocalAction::None
         }
-    };
-    Some(cmd)
+    }
 }
 
-/// Prints events as readable lines (or NDJSON).
-struct Printer {
-    harness: Harness,
-    json: bool,
+fn latest_request(session: &Session, printer: &Printer) -> Option<String> {
+    session
+        .permissions()
+        .last()
+        .map(|p| p.request_id.clone())
+        .or_else(|| printer.last_request.clone())
+}
+
+/// Prints events as readable lines, Event NDJSON (`--json`), or Update NDJSON (`--updates-json`).
+pub struct Printer {
+    pub harness: Harness,
+    pub json: bool,
+    pub updates_json: bool,
+    pub verbose: bool,
     kinds: HashMap<String, ItemKind>,
-    /// Streaming text is on an unfinished line.
     mid_line: bool,
     last_request: Option<String>,
-    /// Plans and activity, for the progress shown beside the state.
-    progress: Progress,
 }
 
 impl Printer {
-    fn new(harness: Harness, json: bool) -> Self {
+    pub fn new(harness: Harness, json: bool, updates_json: bool, verbose: bool) -> Self {
         Self {
             harness,
             json,
+            updates_json,
+            verbose,
             kinds: HashMap::new(),
             mid_line: false,
             last_request: None,
-            progress: Progress::new(),
         }
     }
 
@@ -655,19 +1047,26 @@ impl Printer {
         println!("{text}");
     }
 
-    fn event(&mut self, event: &Event, driver: &dyn Driver) {
-        if let Event::PermissionRequested { request_id, .. } = event {
+    pub fn update(&mut self, update: &Update, session: &Session) {
+        if let Event::PermissionRequested { request_id, .. } = &update.event {
             self.last_request = Some(request_id.clone());
         }
-        self.progress.apply(event, now_ms(), false);
-        if self.json {
-            println!("{}", serde_json::to_string(event).unwrap_or_default());
+        if self.updates_json {
+            println!("{}", serde_json::to_string(update).unwrap_or_default());
             return;
         }
+        if self.json {
+            println!("{}", serde_json::to_string(&update.event).unwrap_or_default());
+            return;
+        }
+        self.event(&update.event, session);
+    }
+
+    fn event(&mut self, event: &Event, session: &Session) {
         match event {
             Event::SessionStarted { native_id, model, .. } => {
                 let label = |m: &str| {
-                    let def = driver.options().iter().find(|o| o.id == OptionId::Model);
+                    let def = session.options().iter().find(|o| o.id == OptionId::Model);
                     def.map_or(m, |d| d.label(m)).to_owned()
                 };
                 let model = model
@@ -677,7 +1076,7 @@ impl Printer {
                 self.line(&format!("● session {native_id}{model}"));
                 self.line(&format!(
                     "  resume later with: acc run {} --resume {native_id}",
-                    crate::doctor::name(self.harness)
+                    short_name(self.harness)
                 ));
             }
             Event::StateChanged(s) => {
@@ -692,15 +1091,26 @@ impl Printer {
                     RunState::Exited => "exited".to_owned(),
                 };
                 let msg = s.message.as_deref().map(|m| format!(": {m}")).unwrap_or_default();
-                let at = match status_line(&self.progress) {
-                    Some(p) if matches!(s.state, RunState::Working { .. } | RunState::Blocked { .. }) => {
-                        format!(" · {p}")
-                    }
-                    _ => String::new(),
-                };
-                self.line(&format!("[state {state}{msg}{at}]"));
+                let view = session.progress().view();
+                let prog = view
+                    .counts
+                    .map(|c| {
+                        let step = view
+                            .current_step
+                            .map(|e| format!(" · {}", truncate(&e.content)))
+                            .unwrap_or_default();
+                        format!(" ({}/{}{step})", c.completed, c.total)
+                    })
+                    .unwrap_or_default();
+                self.line(&format!("[state {state}{prog}{msg}]"));
             }
-            Event::ItemStarted { id, kind, detail, .. } => {
+            Event::ItemStarted {
+                id,
+                kind,
+                detail,
+                parent,
+                ..
+            } => {
                 self.kinds.insert(id.clone(), *kind);
                 if self.mid_line {
                     println!();
@@ -710,8 +1120,8 @@ impl Printer {
                     kind,
                     ItemKind::AgentMessage | ItemKind::UserMessage | ItemKind::Reasoning
                 ) {
-                    let label = format!("{kind:?}");
-                    self.line(&format!("→ {label} {}", summary(detail)));
+                    let prefix = if parent.is_some() { "  ↳" } else { "→" };
+                    self.line(&format!("{prefix} {kind:?} {}", summary(detail)));
                 }
             }
             Event::ItemDelta { id, text } => {
@@ -722,44 +1132,51 @@ impl Printer {
                     self.mid_line = !text.ends_with('\n');
                 }
             }
-            Event::ItemApproval { approval, .. } => {
-                let who = match approval.approved_by {
-                    ApprovedBy::Agent => "auto-approved by the agent",
-                    ApprovedBy::User => "escalated to you by the agent",
-                    ApprovedBy::Policy => "approved by policy",
-                };
-                let why = approval
-                    .trigger
-                    .as_deref()
-                    .map(|t| format!(": {t}"))
-                    .unwrap_or_default();
-                self.line(&format!("  [{who}{why}]"));
+            Event::ItemUpdated { id, detail, .. } if self.verbose => {
+                self.line(&format!("↻ item {id} {}", summary(detail)));
+            }
+            Event::ItemCompleted { id, status, .. } if self.verbose => {
+                self.line(&format!("✓ item {id} ({status:?})"));
+            }
+            Event::ItemApproval { id, approval } if self.verbose => {
+                self.line(&format!("✓ approval {id}: {approval:?}"));
+            }
+            Event::AuthRequired { message, methods } => {
+                self.line(&format!("! auth required: {message}"));
+                for m in methods {
+                    let desc = m.description.as_deref().unwrap_or("");
+                    self.line(&format!("    {:<16} {} {desc}", m.id, m.name));
+                }
+                self.line("  authenticate with :authenticate <method-id>");
             }
             Event::PermissionRequested {
                 request_id,
+                kind,
                 title,
                 options,
+                native,
                 ..
             } => {
-                self.line(&format!("? permission: {title}"));
-                for o in options {
-                    self.line(&format!("    {:<16} {}", o.id, o.label));
-                }
-                self.line(&format!(
-                    "  answer with :answer <option-id>   (request {request_id})"
-                ));
-            }
-            Event::AuthRequired { methods, .. } => {
-                self.line("? login needed; methods:");
-                for m in methods {
-                    self.line(&format!("    {:<16} {}", m.id, m.name));
-                    if let Some(t) = &m.terminal {
-                        let mut cmd = vec![t.command.as_str()];
-                        cmd.extend(t.args.iter().map(String::as_str));
-                        self.line(&format!("    {:<16} run first: {}", "", cmd.join(" ")));
+                self.line(&format!("? {kind:?}: {title}"));
+                let qs = acc_core::question::parse(native);
+                if !qs.is_empty() {
+                    for (idx, q) in qs.iter().enumerate() {
+                        self.line(&format!("  Q{}: {}", idx + 1, q.question));
+                        for opt in &q.options {
+                            self.line(&format!("      - {}", opt.label));
+                        }
                     }
+                    self.line(&format!(
+                        "  answer with :answers [[\"...\"]]   (request {request_id})"
+                    ));
+                } else {
+                    for o in options {
+                        self.line(&format!("    {:<16} {}", o.id, o.label));
+                    }
+                    self.line(&format!(
+                        "  answer with :answer <option-id>   (request {request_id})"
+                    ));
                 }
-                self.line("  log in with :login <method-id>");
             }
             Event::PermissionResolved { request_id } => {
                 if self.last_request.as_deref() == Some(request_id) {
@@ -773,6 +1190,9 @@ impl Printer {
                 }
                 if let Some(c) = u.cost_usd {
                     parts.push(format!("${c:.4}"));
+                }
+                if let Some(other) = &u.other_cost {
+                    parts.push(format!("{} {}", other.amount, other.currency));
                 }
                 match (u.context_used, u.context_window) {
                     (Some(used), Some(w)) => parts.push(format!("context {used}/{w}")),
@@ -809,21 +1229,7 @@ impl Printer {
                 }
             }
             Event::Plan(plan) => {
-                let head = match &plan.parent {
-                    Some(parent) => format!("☰ plan of subagent {parent}"),
-                    None => match status_line(&self.progress) {
-                        Some(p) if self.progress.plan.is_some() => format!("☰ plan {p}"),
-                        _ => "☰ plan".to_owned(),
-                    },
-                };
-                let head = match (&plan.id, &plan.parent) {
-                    (Some(id), None) => format!("{head} {id}"),
-                    _ => head,
-                };
-                self.line(&head);
-                for l in plan.markdown.iter().flat_map(|m| m.lines()) {
-                    self.line(&format!("  {l}"));
-                }
+                self.line("☰ plan");
                 for e in &plan.entries {
                     let mark = match e.status {
                         PlanStatus::Pending => ' ',
@@ -833,19 +1239,28 @@ impl Printer {
                     self.line(&format!("  [{mark}] {}", e.content));
                 }
             }
-            Event::Goal { goal: Some(g) } => {
-                let status = format!("{:?}", g.status).to_lowercase();
-                self.line(&format!("◎ goal ({status}): {}", g.objective));
+            Event::PlanRemoved { id } if self.verbose => {
+                self.line(&format!("[plan removed {id}]"));
             }
-            Event::Goal { goal: None } => self.line("◎ goal cleared"),
-            Event::PlanRemoved { id } => self.line(&format!("☰ plan {id} removed")),
+            Event::Goal { goal: Some(g) } => {
+                self.line(&format!("[goal {}]", truncate(&g.objective)));
+            }
+            Event::TurnDiff { diff, .. } if self.verbose => {
+                self.line(&format!("[turn-diff {} bytes]", diff.len()));
+            }
+            Event::Unrecognized { raw } if self.verbose => {
+                self.line(&format!("[unrecognized {}]", truncate(&raw.to_string())));
+            }
+            Event::Native { kind, .. } if self.verbose => {
+                self.line(&format!("[native {kind}]"));
+            }
             Event::Exited { code } => self.line(&format!(
                 "● exited ({})",
                 code.map_or("signal".into(), |c| c.to_string())
             )),
             Event::CommandsChanged => {}
             Event::OptionsChanged => {
-                let current: Vec<String> = driver
+                let current: Vec<String> = session
                     .options()
                     .iter()
                     .filter_map(|o| {
@@ -859,6 +1274,9 @@ impl Printer {
             }
             Event::ItemUpdated { .. }
             | Event::ItemCompleted { .. }
+            | Event::ItemApproval { .. }
+            | Event::PlanRemoved { .. }
+            | Event::Goal { goal: None }
             | Event::TurnDiff { .. }
             | Event::Unrecognized { .. }
             | Event::Native { .. } => {}
@@ -866,23 +1284,6 @@ impl Printer {
     }
 }
 
-/// Where the agent is, in a few words: `3/7 · Running tests` with a plan,
-/// else what it is doing right now.
-fn status_line(p: &Progress) -> Option<String> {
-    match (p.counts(), p.current_step()) {
-        (Some(c), Some(step)) => {
-            let text = match (&step.active, step.status) {
-                (Some(active), PlanStatus::InProgress) => active,
-                _ => &step.content,
-            };
-            Some(format!("{}/{} · {}", c.completed, c.total, truncate(text)))
-        }
-        (Some(c), None) => Some(format!("{}/{}", c.completed, c.total)),
-        (None, _) => p.activity.current.as_ref().map(|c| truncate(&c.label)),
-    }
-}
-
-/// A short one-line view of a tool item's native details.
 fn summary(detail: &ItemDetail) -> String {
     let s = match detail {
         ItemDetail::Tool { tool, title, .. } if title.is_empty() => tool.clone(),
@@ -907,42 +1308,79 @@ fn truncate(s: &str) -> String {
     }
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
-/// Launch env with a leading `~/` in a value expanded, as the host scripts do.
-fn expand_home(env: &[(String, String)]) -> Vec<(String, String)> {
-    let home = std::env::var("HOME").unwrap_or_default();
-    env.iter()
-        .map(|(k, v)| match v.strip_prefix("~/") {
-            Some(rest) if !home.is_empty() => (k.clone(), format!("{home}/{rest}")),
-            _ => (k.clone(), v.clone()),
-        })
-        .collect()
-}
-
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use acc_core::claude::ClaudeDriver;
-
     use super::*;
 
+    fn test_session() -> Session {
+        let req = LaunchRequest {
+            harness: Some(Harness::Claude),
+            cwd: "/tmp".into(),
+            ..LaunchRequest::default()
+        };
+        Session::launch(req, "t1", "cli", 0).unwrap().0
+    }
+
     fn parse(line: &str, last_request: Option<&str>) -> Option<Command> {
-        let mut out = Printer::new(Harness::Claude, false);
-        out.last_request = last_request.map(str::to_owned);
-        parse_line(line, &ClaudeDriver::default(), &out)
+        let s = test_session();
+        let mut p = Printer::new(Harness::Claude, false, false, false);
+        p.last_request = last_request.map(str::to_owned);
+        match parse_interactive_line(line, &s, &p) {
+            LocalAction::Command(c) => Some(c),
+            _ => None,
+        }
     }
 
     #[test]
-    fn lines_become_commands() {
+    fn parses_all_interactive_commands() {
         assert_eq!(parse("  hi there ", None), Some(Command::prompt("hi there")));
         assert_eq!(parse(":interrupt", None), Some(Command::Interrupt));
         assert_eq!(
-            parse(r#"{"type":"compact","hint":null}"#, None),
-            Some(Command::Compact { hint: None })
+            parse(":compact focus on tests", None),
+            Some(Command::Compact {
+                hint: Some("focus on tests".into())
+            })
+        );
+        assert_eq!(
+            parse(":rename my-chat", None),
+            Some(Command::Rename {
+                name: "my-chat".into()
+            })
+        );
+        assert_eq!(parse(":review", None), Some(Command::Review));
+        assert_eq!(
+            parse(":shell ls -la", None),
+            Some(Command::Shell {
+                command: "ls -la".into()
+            })
+        );
+        assert_eq!(
+            parse(":authenticate cursor_login", None),
+            Some(Command::Authenticate {
+                method_id: "cursor_login".into()
+            })
+        );
+        assert_eq!(
+            parse(":switch-account work", None),
+            Some(Command::SwitchAccount {
+                account: Some("work".into())
+            })
+        );
+        assert_eq!(
+            parse(":switch-account", None),
+            Some(Command::SwitchAccount { account: None })
+        );
+        assert_eq!(
+            parse(":relayed from other", None),
+            Some(Command::relayed("from other"))
+        );
+        assert_eq!(
+            parse(":handoff codex continue please", None),
+            Some(Command::Handoff {
+                harness: Harness::Codex,
+                prompt: Some("continue please".into()),
+            })
         );
         assert_eq!(
             parse(":set model opus", None),
@@ -959,9 +1397,17 @@ mod tests {
             })
         );
         assert_eq!(
-            parse(":login copilot-login", None),
-            Some(Command::Authenticate {
-                method_id: "copilot-login".into()
+            parse(":answer allow", Some("r1")),
+            Some(Command::AnswerPermission {
+                request_id: "r1".into(),
+                option_id: "allow".into()
+            })
+        );
+        assert_eq!(
+            parse(":answers r2 [[\"Postgres\"],[\"A\",\"B\"]]", None),
+            Some(Command::AnswerPermission {
+                request_id: "r2".into(),
+                option_id: r#"[["Postgres"],["A","B"]]"#.into()
             })
         );
         assert_eq!(parse("", None), None);
@@ -969,27 +1415,21 @@ mod tests {
     }
 
     #[test]
-    fn attach_refuses_only_launch_flags() {
-        let mut req = LaunchRequest {
-            harness: Some(Harness::Codex),
-            cwd: "/srv".into(),
-            ..LaunchRequest::default()
-        };
-        assert_eq!(launch_flags(&req), LaunchRequest::default());
-        req.system_prompt = Some("Be terse.".into());
-        assert_ne!(launch_flags(&req), LaunchRequest::default());
-    }
-
-    #[test]
-    fn answer_defaults_to_the_latest_request() {
-        let answer = |r: &str, o: &str| {
-            Some(Command::AnswerPermission {
-                request_id: r.into(),
-                option_id: o.into(),
-            })
-        };
-        assert_eq!(parse(":answer allow", Some("r1")), answer("r1", "allow"));
-        assert_eq!(parse(":answer r2 deny", Some("r1")), answer("r2", "deny"));
-        assert_eq!(parse(":answer allow", None), None);
+    fn parses_spend_caps() {
+        assert_eq!(
+            parse_spend_cap("2.5:usd").unwrap(),
+            SpendCap {
+                amount: 2.5,
+                unit: SpendUnit::Usd
+            }
+        );
+        assert_eq!(
+            parse_spend_cap("10:credits").unwrap(),
+            SpendCap {
+                amount: 10.0,
+                unit: SpendUnit::Credits
+            }
+        );
+        assert!(parse_spend_cap("bad").is_err());
     }
 }

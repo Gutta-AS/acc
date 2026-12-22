@@ -1,154 +1,131 @@
-//! `acc`: a small command-line front end to acc-core, mainly for spikes on
-//! real hosts. Scripts it prints can be piped to `ssh host sh`, which is
-//! exactly what the mobile client does over an SSH exec channel.
+//! `acc`: command-line front end to `acc-core`, `acc-accounts`, and `acc-ssh`.
 
 mod accounts;
 mod doctor;
-mod remote;
+mod host;
 mod run;
+mod session_rt;
 
 use std::io::{Read as _, Write as _};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
-use acc_core::Harness;
-use acc_core::detached::SessionDir;
+use acc_core::detached::{SessionDir, Status};
+use acc_core::sandbox::{Preset, Sandbox};
 use acc_core::session::SessionSpec;
+use acc_ssh::Detached;
+use clap::{Args, Parser, Subcommand};
 
-const USAGE: &str = "\
-usage:
-  acc doctor                            installed harnesses, whether they are signed in, and
-                                        whether sessions can be sandboxed
-  acc accounts [--ssh host] [--profile NAME]
-                                        sign-in of every harness; `acc accounts help` for
-                                        login, logout and account profiles
-  acc run <harness> [cwd] [--resume ID] [--model M] [--program PATH] [--json]
-                                        drive a harness headlessly (claude, codex, pi, cursor,
-                                        copilot, opencode, agy); type prompts or :help on stdin
-      [--ask-for-plan]                  ask the agent to keep a to-do list; its progress
-                                        (3/7 · step) shows beside the state
-      [--permission P] [--agent NAME] [--system-prompt TEXT] [--deny-instead-of-prompting]
-                                        permission mode or profile, agent persona (Copilot),   
-                                        text appended to the system prompt, deny tool calls that
-                                        would wait on a prompt (Claude)
-      [--worktree NAME]                 run in git worktree NAME (~/.acc/w/NAME, branch acc/NAME),
-                                        made from cwd's repository or reused
-      [--sandbox [workspace|read-only]] [--sandbox-write PATH]... [--sandbox-hide PATH]...
-      [--sandbox-show-credentials]
-                                        confine it (Seatbelt on macOS, bubblewrap on Linux): write
-                                        only the workspace and its own state, credentials hidden
-      [--account NAME]                  run under an account profile (acc accounts profile add)
-      [--ssh [user@]host[:port] [--identity KEY] [--insecure] [--attach ID]]
-                                        run it detached on a host over SSH, nothing installed
-                                        there; end stdin to detach, --attach to rejoin
-  acc ssh-sessions [user@]host[:port] [--identity KEY] [--insecure] [--stop ID]... [--revive ID]...
-      [--prune]                         detached sessions on a host; stop one, start an ended one
-                                        again resuming its conversation, remove ended ones
-  acc harnesses                         detect installed harnesses and versions
-  acc script launch <harness> <id> <cwd> [resume-id] [--sandbox [preset]] [--sandbox-...]
-  acc script attach <id> [offset]
-  acc script input <id>
-  acc script status <id>                print a host-side shell script (pipe to `ssh host sh`)
-  acc decode <harness>                  read a harness's protocol output (a session log) on
-                                        stdin, print events as NDJSON
-";
+use crate::host::{HostArgs, Target, parse_harness};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "acc",
+    version,
+    about = "Agent Control Core CLI: drive, inspect, configure and test CLI agent harnesses locally or over SSH"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: TopCmd,
+}
+
+#[derive(Debug, Subcommand)]
+enum TopCmd {
+    /// Probe installed harnesses, sign-in status, version compatibility, and sandbox support (local or --ssh).
+    Doctor(doctor::DoctorArgs),
+    /// List supported harnesses, installed versions, and compatibility status.
+    Harnesses(doctor::HarnessesArgs),
+    /// Check sign-in status, sign in/out, and manage account profiles (`acc-accounts`).
+    Accounts(accounts::AccountsArgs),
+    /// Drive any harness through `acc_core::session::Session` (local detached or --ssh).
+    Run(Box<run::RunArgs>),
+    /// Alias for `acc run` restricted to native ACP harnesses (cursor, copilot, opencode, agy).
+    Acp(Box<run::RunArgs>),
+    /// List, stop, revive, or prune detached sessions on an SSH host.
+    #[command(name = "ssh-sessions")]
+    SshSessions(SshSessionsArgs),
+    /// Print raw sans-IO host shell scripts (pipe to `sh` or `ssh host sh`).
+    Script(ScriptArgs),
+    /// Decode raw harness wire output from stdin into ACC Events (NDJSON).
+    Decode {
+        /// Harness name (`claude`, `codex`, `pi`, `cursor`, `copilot`, `opencode`, `agy`).
+        harness: String,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+struct SshSessionsArgs {
+    dest: String,
+    #[arg(long, value_name = "KEY")]
+    identity: Option<String>,
+    #[arg(long)]
+    insecure: bool,
+    #[arg(long, value_name = "SHA256")]
+    fingerprint: Vec<String>,
+    #[arg(long, value_name = "HOST:PORT")]
+    proxy: Option<String>,
+    #[arg(long)]
+    proxy_local_dns: bool,
+    #[arg(long, value_name = "ID")]
+    stop: Vec<String>,
+    #[arg(long, value_name = "ID")]
+    revive: Vec<String>,
+    #[arg(long)]
+    prune: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+struct ScriptArgs {
+    #[command(subcommand)]
+    command: ScriptCmd,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum ScriptCmd {
+    Launch {
+        harness: String,
+        id: String,
+        cwd: String,
+        resume: Option<String>,
+        #[arg(long, value_name = "PRESET", num_args = 0..=1, default_missing_value = "workspace")]
+        sandbox: Option<String>,
+        #[arg(long = "sandbox-write")]
+        sandbox_write: Vec<String>,
+        #[arg(long = "sandbox-hide")]
+        sandbox_hide: Vec<String>,
+        #[arg(long)]
+        sandbox_show_credentials: bool,
+        #[arg(long)]
+        require_sandbox: bool,
+    },
+    Attach {
+        id: String,
+        #[arg(default_value_t = 0)]
+        offset: u64,
+    },
+    Input {
+        id: String,
+    },
+    Status {
+        id: String,
+    },
+}
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match args.as_slice() {
-        ["harnesses"] => harnesses(),
-        ["doctor"] => doctor::doctor(),
-        ["accounts", rest @ ..] => or_usage(accounts::accounts(rest)),
-        ["run", harness, rest @ ..] => or_usage(parse_harness(harness).and_then(|h| run::run(h, rest))),
-        // `acc acp` predates `acc run` and is kept for ACP harnesses.
-        ["acp", harness, rest @ ..] => or_usage(parse_harness(harness).and_then(|h| {
-            if h.native_acp() {
-                run::run(h, rest)
-            } else {
-                Err(format!("{} has no native ACP server", h.display_name()))
-            }
-        })),
-        ["ssh-sessions", dest, rest @ ..] => or_usage(remote::sessions(dest, rest)),
-        ["script", rest @ ..] => script(rest),
-        ["decode", harness] => match parse_harness(harness) {
-            Ok(h) => decode(h),
-            Err(e) => or_usage(Err(e)),
-        },
-        _ => {
-            eprint!("{USAGE}");
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn or_usage(r: Result<ExitCode, String>) -> ExitCode {
-    r.unwrap_or_else(|e| {
-        eprintln!("acc: {e}");
-        ExitCode::from(2)
-    })
-}
-
-fn harnesses() -> ExitCode {
-    for h in Harness::ALL {
-        let version = |program: &str| {
-            Command::new(program)
-                .args(h.version_args())
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_owned()
-                })
-        };
-        let found = h.programs().iter().find_map(|p| version(p).map(|v| (*p, v)));
-        match found {
-            Some((program, v)) => {
-                println!("{:<10} {:<12} {v}{}", h.id(), program, doctor::compat_note(h, &v))
-            }
-            None => println!("{:<10} {:<12} (not found)", h.id(), h.programs().join("/")),
-        }
-    }
-    ExitCode::SUCCESS
-}
-
-fn script(args: &[&str]) -> ExitCode {
-    let dir = |id: &str| SessionDir::new(id).ok_or_else(|| format!("invalid session id {id:?}"));
-    let out = match args {
-        ["launch", harness, id, cwd, rest @ ..] => parse_harness(harness).and_then(|h| {
-            let mut sandbox = run::SandboxFlags::default();
-            let mut resume = None;
-            let mut it = rest.iter().copied().peekable();
-            while let Some(arg) = it.next() {
-                if !sandbox.take(arg, &mut it)? {
-                    if arg.starts_with("--") || resume.is_some() {
-                        return Err(USAGE.to_owned());
-                    }
-                    resume = Some(arg);
-                }
-            }
-            let mut spec = h.launch(resume);
-            spec.sandbox = sandbox.get().map(|s| acc_core::sandbox::rules(h, &s));
-            Ok(dir(id)?.launch_script(&spec, cwd))
-        }),
-        ["attach", id] => dir(id).map(|d| d.attach_script(0)),
-        ["attach", id, offset] => offset
-            .parse()
-            .map_err(|_| format!("invalid offset {offset:?}"))
-            .and_then(|o| Ok(dir(id)?.attach_script(o))),
-        ["input", id] => dir(id).map(|d| d.input_script()),
-        ["status", id] => dir(id).map(|d| d.status_script()),
-        _ => Err(USAGE.to_owned()),
+    let cli = Cli::parse();
+    let res = match cli.command {
+        TopCmd::Doctor(a) => doctor::doctor(a),
+        TopCmd::Harnesses(a) => doctor::harnesses(a),
+        TopCmd::Accounts(a) => accounts::run(a),
+        TopCmd::Run(a) => run::run(*a, false),
+        TopCmd::Acp(a) => run::run(*a, true),
+        TopCmd::SshSessions(a) => ssh_sessions(a),
+        TopCmd::Script(a) => run_script(a),
+        TopCmd::Decode { harness } => decode(&harness),
     };
-    match out {
-        Ok(s) => {
-            print!("{s}");
-            ExitCode::SUCCESS
-        }
+    match res {
+        Ok(code) => code,
         Err(e) => {
             eprintln!("acc: {e}");
             ExitCode::from(2)
@@ -156,35 +133,137 @@ fn script(args: &[&str]) -> ExitCode {
     }
 }
 
-fn parse_harness(s: &str) -> Result<Harness, String> {
-    Harness::ALL
-        .into_iter()
-        .find(|h| h.id() == s || h.program() == s || format!("{h:?}").eq_ignore_ascii_case(s))
-        .ok_or_else(|| format!("unknown harness {s:?}"))
+fn ssh_sessions(args: SshSessionsArgs) -> Result<ExitCode, String> {
+    let host_args = HostArgs {
+        ssh: Some(args.dest.clone()),
+        identity: args.identity,
+        insecure: args.insecure,
+        fingerprint: args.fingerprint,
+        proxy: args.proxy,
+        proxy_local_dns: args.proxy_local_dns,
+        keep_env: Vec::new(),
+    };
+    let target = Target::connect(&host_args)?;
+    for id in &args.stop {
+        let d = Detached::attach(target.host().clone(), id, 0).map_err(|e| e.to_string())?;
+        target.block_on(d.stop()).map_err(|e| format!("stop {id}: {e}"))?;
+        println!("stopped {id}");
+    }
+    for id in &args.revive {
+        let tag = format!("cli{}", std::process::id());
+        target.block_on(session_rt::ManagedSession::revive(
+            target.host().clone(),
+            id,
+            &tag,
+            None,
+        ))?;
+        println!("revived {id}");
+    }
+    let mut listed = target
+        .block_on(acc_ssh::list(target.host()))
+        .map_err(|e| e.to_string())?;
+    if args.prune {
+        listed.retain(|l| {
+            if matches!(l.status, Status::Alive { .. }) {
+                return true;
+            }
+            let removed = Detached::attach(target.host().clone(), &l.id, 0)
+                .ok()
+                .is_some_and(|d| target.block_on(d.remove()).is_ok());
+            if removed {
+                println!("removed {}", l.id);
+            }
+            !removed
+        });
+    }
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&listed).unwrap_or_default());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if listed.is_empty() {
+        println!("no detached sessions on {}", args.dest);
+    }
+    for l in listed {
+        let status = match l.status {
+            Status::Alive { pid, .. } => format!("running (pid {pid})"),
+            Status::Exited { code: Some(c), .. } => format!("exited {c}"),
+            Status::Exited { code: None, .. } => "exited".to_owned(),
+            Status::Interrupted { .. } => "interrupted (revive to resume)".to_owned(),
+            Status::Missing => "never started".to_owned(),
+        };
+        let what = l
+            .spec_json
+            .as_deref()
+            .and_then(SessionSpec::from_json)
+            .map(|s| format!("{} in {}", s.launch.program, s.cwd))
+            .unwrap_or_default();
+        println!("{:<20} {status:<28} {:>9} B  {what}", l.id, l.status.size());
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
-fn decode(harness: Harness) -> ExitCode {
-    // The driver a client attaching to a running session uses: it adopts
-    // the session from the traffic instead of expecting its own requests.
-    let spec = SessionSpec::new("decode", harness, "/", harness.launch(None), 0);
-    let mut driver = acc_core::session::driver_for(&spec, true, "decode");
+fn run_script(args: ScriptArgs) -> Result<ExitCode, String> {
+    let dir = |id: &str| SessionDir::new(id).ok_or_else(|| format!("invalid session id {id:?}"));
+    let script = match args.command {
+        ScriptCmd::Launch {
+            harness,
+            id,
+            cwd,
+            resume,
+            sandbox,
+            sandbox_write,
+            sandbox_hide,
+            sandbox_show_credentials,
+            require_sandbox,
+        } => {
+            let h = parse_harness(&harness)?;
+            let mut spec = h.launch(resume.as_deref());
+            let sb_on = sandbox.is_some()
+                || !sandbox_write.is_empty()
+                || !sandbox_hide.is_empty()
+                || sandbox_show_credentials
+                || require_sandbox;
+            if sb_on {
+                let preset = match sandbox.as_deref().unwrap_or("workspace") {
+                    "workspace" => Preset::Workspace,
+                    "read-only" | "readonly" | "read_only" => Preset::ReadOnly,
+                    other => return Err(format!("unknown sandbox preset {other:?}")),
+                };
+                let sb = Sandbox {
+                    preset,
+                    write: sandbox_write,
+                    hide: sandbox_hide,
+                    show_credentials: sandbox_show_credentials,
+                };
+                let mut rules = acc_core::sandbox::rules(h, &sb);
+                rules.required = require_sandbox;
+                spec.sandbox = Some(rules);
+            }
+            dir(&id)?.launch_script(&spec, &cwd)
+        }
+        ScriptCmd::Attach { id, offset } => dir(&id)?.attach_script(offset),
+        ScriptCmd::Input { id } => dir(&id)?.input_script(),
+        ScriptCmd::Status { id } => dir(&id)?.status_script(),
+    };
+    print!("{script}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn decode(harness: &str) -> Result<ExitCode, String> {
+    let h = parse_harness(harness)?;
+    let spec = SessionSpec::new("decode", h, "/", h.launch(None), 0);
+    let mut session = acc_core::session::Session::attach(spec, "decode").map_err(|e| e.to_string())?;
     let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
     let mut buf = [0u8; 65536];
     loop {
-        let n = match stdin.read(&mut buf) {
-            Ok(0) => return ExitCode::SUCCESS,
-            Ok(n) => n,
-            Err(e) => {
-                eprintln!("acc: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        for ev in driver.on_output(&buf[..n]) {
-            let line = serde_json::to_string(&ev).unwrap_or_default();
-            if writeln!(stdout, "{line}").is_err() {
-                return ExitCode::FAILURE;
-            }
+        let n = stdin.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(ExitCode::SUCCESS);
+        }
+        for u in session.feed(&buf[..n], 0) {
+            let line = serde_json::to_string(&u.event).unwrap_or_default();
+            writeln!(stdout, "{line}").map_err(|e| e.to_string())?;
         }
     }
 }
