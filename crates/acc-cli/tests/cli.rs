@@ -33,9 +33,17 @@ fn help_lists_core_subcommands() {
         "ssh",
         "decode",
         "script",
+        "test",
     ] {
         assert!(stdout.contains(cmd), "missing subcommand {cmd} in:\n{stdout}");
     }
+
+    let list = acc().args(["test", "--list"]).output().expect("acc test --list");
+    assert!(list.status.success());
+    let list_out = String::from_utf8_lossy(&list.stdout);
+    assert!(list_out.contains("host.worktree"));
+    assert!(list_out.contains("attach_replay_snapshot"));
+    assert!(list_out.contains("session_mcp"));
 }
 
 #[test]
@@ -265,4 +273,26 @@ fn skills_and_mcp_round_trip_with_isolated_home() {
     }
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn host_tier_conformance_suite_passes_locally() {
+    let fake_home = std::env::temp_dir().join(format!("acc-cli-home-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&fake_home);
+    let out = acc()
+        .env("HOME", &fake_home)
+        .args(["test", "--tier", "host", "--json"])
+        .output()
+        .expect("run acc test --tier host");
+    let _ = std::fs::remove_dir_all(&fake_home);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "host tier failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("report json");
+    assert_eq!(report["failed"], 0, "{report}");
+    assert!(report["passed"].as_u64().unwrap() >= 7, "{report}");
 }
