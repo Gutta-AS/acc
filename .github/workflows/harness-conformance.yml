@@ -199,9 +199,11 @@ jobs:
         run: exit 1
 
   # Optional remote test box over SSH for subscription/OAuth-authenticated
-  # harnesses (e.g. Antigravity `agy` or a dedicated macOS/Linux runner).
+  # harnesses (e.g. a Mac mini at home over Tailscale, or a dedicated dev box).
   # Enabled automatically when ACC_CONFORMANCE_SSH_DEST and ACC_CONFORMANCE_SSH_KEY
-  # repository secrets are configured.
+  # repository secrets are configured. Add TS_OAUTH_CLIENT_ID and TS_OAUTH_SECRET
+  # to connect privately over Tailscale without exposing port 22 publicly.
+  # See docs/TEST_BOX.md for setup instructions.
   remote-box:
     needs: build-cli
     runs-on: ubuntu-latest
@@ -210,6 +212,9 @@ jobs:
       SSH_KEY: ${{ secrets.ACC_CONFORMANCE_SSH_KEY }}
       SSH_FINGERPRINT: ${{ secrets.ACC_CONFORMANCE_SSH_FINGERPRINT }}
       REMOTE_HARNESSES: ${{ secrets.ACC_CONFORMANCE_REMOTE_HARNESSES }}
+      TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+      TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Check if remote conformance host secrets are configured
         id: gate
@@ -217,10 +222,24 @@ jobs:
         run: |
           if [ -z "${SSH_DEST:-}" ] || [ -z "${SSH_KEY:-}" ]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Skipping remote-box conformance — set ACC_CONFORMANCE_SSH_DEST and ACC_CONFORMANCE_SSH_KEY secrets to enable."
+            echo "tailscale=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping remote-box conformance — set ACC_CONFORMANCE_SSH_DEST and ACC_CONFORMANCE_SSH_KEY secrets to enable (see docs/TEST_BOX.md)."
             exit 0
           fi
           echo "run=true" >> "$GITHUB_OUTPUT"
+          if [ -n "${TS_OAUTH_CLIENT_ID:-}" ] && [ -n "${TS_OAUTH_SECRET:-}" ]; then
+            echo "tailscale=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tailscale=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Join Tailscale ephemerally (tag:ci)
+        if: steps.gate.outputs.tailscale == 'true'
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
 
       - uses: actions/download-artifact@v4
         if: steps.gate.outputs.run == 'true'
@@ -228,39 +247,73 @@ jobs:
           name: acc-cli-linux
           path: bin
 
+      - name: Pre-flight doctor & accounts auth check
+        id: preflight
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: |
+          chmod +x bin/acc
+          mkdir -p recordings .ssh-ci
+          printf '%s\n' "$SSH_KEY" > .ssh-ci/key
+          chmod 600 .ssh-ci/key
+          HOST_KEY_FLAG="--insecure"
+          if [ -n "${SSH_FINGERPRINT:-}" ]; then
+            HOST_KEY_FLAG="--fingerprint $SSH_FINGERPRINT"
+          fi
+          echo "host_key_flag=$HOST_KEY_FLAG" >> "$GITHUB_OUTPUT"
+
+          # shellcheck disable=SC2086
+          ./bin/acc doctor --ssh "$SSH_DEST" --identity .ssh-ci/key $HOST_KEY_FLAG --json \
+            > recordings/doctor-remote.json
+          # shellcheck disable=SC2086
+          ./bin/acc accounts --ssh "$SSH_DEST" --identity .ssh-ci/key $HOST_KEY_FLAG --json \
+            > recordings/accounts-remote.json || echo '[]' > recordings/accounts-remote.json
+
+          SIGNED_OUT=$(jq -r '[.[] | select(.state.state == "signed_out") | .harness] | join(",")' recordings/accounts-remote.json)
+          echo "signed_out=$SIGNED_OUT" >> "$GITHUB_OUTPUT"
+          if [ -n "$SIGNED_OUT" ]; then
+            echo "::warning::Signed-out harness(es) on remote test box: $SIGNED_OUT (re-login needed on the host)"
+          fi
+
       - name: Run acc test against remote host over SSH
         id: remote
         if: steps.gate.outputs.run == 'true'
         shell: bash
         continue-on-error: true
         run: |
-          chmod +x bin/acc
-          TMP=$(mktemp -d)
-          trap 'rm -rf "$TMP"' EXIT
-          printf '%s\n' "$SSH_KEY" > "$TMP/key"
-          chmod 600 "$TMP/key"
-          HOST_KEY_FLAG="--insecure"
-          if [ -n "${SSH_FINGERPRINT:-}" ]; then
-            HOST_KEY_FLAG="--fingerprint $SSH_FINGERPRINT"
-          fi
-          TARGET_ARGS="--all"
-          if [ -n "${REMOTE_HARNESSES:-}" ]; then
-            TARGET_ARGS="$REMOTE_HARNESSES"
+          HOST_KEY_FLAG="${{ steps.preflight.outputs.host_key_flag }}"
+          WANT="${{ inputs.harnesses || 'all' }}"
+          if [ "$WANT" != "all" ]; then
+            TARGET_ARGS="${WANT//,/ }"
+          elif [ -n "${REMOTE_HARNESSES:-}" ]; then
+            TARGET_ARGS="${REMOTE_HARNESSES//,/ }"
+          else
+            TARGET_ARGS="--all"
           fi
           STRICT_FLAG=""
           if [ "${{ inputs.strict || 'true' }}" = "true" ]; then
             STRICT_FLAG="--strict"
           fi
-          mkdir -p recordings
+          SUITE_FLAG=""
+          if [ -n "${{ inputs.suite }}" ]; then
+            SUITE_FLAG="--suite ${{ inputs.suite }}"
+          fi
+          set +e
           # shellcheck disable=SC2086
           ./bin/acc test $TARGET_ARGS \
             --ssh "$SSH_DEST" \
-            --identity "$TMP/key" \
+            --identity .ssh-ci/key \
             $HOST_KEY_FLAG \
             --tier "${{ inputs.tier || 'quick' }}" \
             $STRICT_FLAG \
+            $SUITE_FLAG \
             --record-dir recordings/remote \
             --json > recordings/report-remote.json
+          RC=$?
+          set -e
+          rm -rf .ssh-ci
+          cat recordings/report-remote.json || true
+          exit "$RC"
 
       - uses: actions/upload-artifact@v4
         if: steps.gate.outputs.run == 'true' && always()
@@ -269,6 +322,53 @@ jobs:
           path: recordings/
           retention-days: 14
           if-no-files-found: ignore
+
+      - name: File or update issue on scheduled remote-box failure or expired auth
+        if: steps.gate.outputs.run == 'true' && github.event_name == 'schedule' && (steps.remote.outcome == 'failure' || steps.preflight.outputs.signed_out != '')
+        shell: bash
+        run: |
+          SIGNED_OUT="${{ steps.preflight.outputs.signed_out }}"
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          if [ -n "$SIGNED_OUT" ]; then
+            AUTH_TITLE="Test box auth expired: $SIGNED_OUT"
+            AUTH_BODY=$(cat <<EOF
+          One or more harnesses on the remote conformance test box are signed out: **$SIGNED_OUT**.
+
+          Sign back in on the test box:
+          \`\`\`sh
+          acc accounts login <harness>
+          \`\`\`
+          Workflow run: $RUN_URL
+          EOF
+            )
+            EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "\"$AUTH_TITLE\" in:title" --json number -q '.[0].number')
+            if [ -n "$EXISTING" ]; then
+              gh issue comment "$EXISTING" --repo "${{ github.repository }}" --body "$AUTH_BODY"
+            else
+              gh issue create --repo "${{ github.repository }}" --title "$AUTH_TITLE" --body "$AUTH_BODY"
+            fi
+          fi
+          if [ "${{ steps.remote.outcome }}" = "failure" ]; then
+            TITLE="Harness conformance regression: remote-box"
+            FAILED_LIST=$(jq -r '[.cases[] | select(.outcome == "fail") | "- `\(.target).\(.scenario)`: \(.detail // "failed")"] | join("\n")' recordings/report-remote.json 2>/dev/null || echo "- (see report-remote.json)")
+            BODY=$(cat <<EOF
+          Automated conformance tests failed on the remote test box.
+
+          - Workflow run & wire recordings artifact: $RUN_URL
+          - Tier: \`${{ inputs.tier || 'quick' }}\` (strict=${{ inputs.strict || 'true' }})
+          - Signed-out harnesses (if any): \`${SIGNED_OUT:-none}\`
+
+          ### Failed scenarios
+          $FAILED_LIST
+          EOF
+            )
+            EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "\"$TITLE\" in:title" --json number -q '.[0].number')
+            if [ -n "$EXISTING" ]; then
+              gh issue comment "$EXISTING" --repo "${{ github.repository }}" --body "$BODY"
+            else
+              gh issue create --repo "${{ github.repository }}" --title "$TITLE" --body "$BODY"
+            fi
+          fi
 
       - name: Fail job if remote conformance failed
         if: steps.gate.outputs.run == 'true' && steps.remote.outcome == 'failure'
