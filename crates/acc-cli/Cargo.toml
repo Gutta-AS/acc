@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 acc-accounts.workspace = true
 acc-core = { workspace = true, features = ["drivers", "host"] }
+acc-loadout.workspace = true
 acc-ssh = { workspace = true, features = ["local"] }
 clap = { version = "4", features = ["derive"] }
 serde.workspace = true

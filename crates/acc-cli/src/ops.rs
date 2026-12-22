@@ -973,6 +973,11 @@ pub enum ScriptCmd {
         #[arg(long)]
         webhook: Option<String>,
     },
+    /// Print skills listing script.
+    SkillsList {
+        #[arg(long)]
+        project: Option<String>,
+    },
 }
 
 pub fn run_script(args: ScriptArgs) -> Result<ExitCode, String> {
@@ -1049,6 +1054,13 @@ pub fn run_script(args: ScriptArgs) -> Result<ExitCode, String> {
                 (None, None) => None,
             };
             watch::watch_script(&dir(&id)?, h, hook.as_ref())
+        }
+        ScriptCmd::SkillsList { project } => {
+            let scope = match project {
+                Some(dir) => acc_loadout::Scope::Project { dir },
+                None => acc_loadout::Scope::User,
+            };
+            acc_loadout::skills::list_script(&scope)
         }
     };
     print!("{script}");
