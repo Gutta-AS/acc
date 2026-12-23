@@ -1429,3 +1429,22 @@ fn thread_goal_is_set_and_cleared() {
     );
     assert!(other.is_empty());
 }
+
+#[test]
+fn thread_read_state_changed_is_ignored() {
+    let mut d = started();
+    let events = feed(
+        &mut d,
+        json!({
+            "method": "thread/readState/changed",
+            "params": {
+                "threadId": THREAD,
+                "readState": {
+                    "firstUnread": {"type": "turn", "turnId": "t1"},
+                    "revision": "rev-1"
+                }
+            }
+        }),
+    );
+    assert!(events.is_empty());
+}
