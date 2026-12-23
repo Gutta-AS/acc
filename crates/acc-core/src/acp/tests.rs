@@ -2902,7 +2902,11 @@ fn system_prompt_rides_on_fork_and_antigravity_meta_counts() {
     );
     assert!(!events.iter().any(|e| matches!(e, Event::Notice { .. })));
     let new = one(&d.poll_transmit());
-    assert_eq!(new["params"]["systemPrompt"]["content"][0]["text"], "Be brief.");
+    assert!(new["params"].get("systemPrompt").is_none());
+    assert_eq!(
+        new["params"]["_meta"]["antigravity"]["systemPrompt"]["append"],
+        "Be brief."
+    );
     feed(
         &mut d,
         &[result(new["id"].clone(), antigravity_session("s1", "default"))],
@@ -2911,7 +2915,11 @@ fn system_prompt_rides_on_fork_and_antigravity_meta_counts() {
     let fork = one(&d.command(Command::Fork).expect("fork"));
     assert_eq!(fork["method"], "session/fork");
     assert_eq!(fork["params"]["sessionId"], "s1");
-    assert_eq!(fork["params"]["systemPrompt"]["mode"], "append");
+    assert!(fork["params"].get("systemPrompt").is_none());
+    assert_eq!(
+        fork["params"]["_meta"]["antigravity"]["systemPrompt"]["append"],
+        "Be brief."
+    );
     // The prompt itself carries nothing extra.
     let prompt = one(&d.command(Command::prompt("hi")).expect("prompt"));
     assert_eq!(prompt["params"]["prompt"][0]["text"], "hi");
