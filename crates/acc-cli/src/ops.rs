@@ -1066,3 +1066,45 @@ pub fn run_script(args: ScriptArgs) -> Result<ExitCode, String> {
     print!("{script}");
     Ok(ExitCode::SUCCESS)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acc_core::policy::Decision;
+
+    #[test]
+    fn splits_an_optional_offset_off_an_id() {
+        assert_eq!(split_id_offset("s1"), Ok(("s1", 0)));
+        assert_eq!(split_id_offset("s1:42"), Ok(("s1", 42)));
+        // Only the last colon separates the offset, so paths may hold others.
+        assert_eq!(split_id_offset("/tmp/a:b:7"), Ok(("/tmp/a:b", 7)));
+        assert!(split_id_offset("s1:").is_err());
+        assert!(split_id_offset("s1:-1").is_err());
+    }
+
+    #[test]
+    fn loads_rules_from_a_policy_or_an_array_before_the_arguments() {
+        let path = std::env::temp_dir().join(crate::host::new_session_id("acc-cli-rules"));
+        let file = path.to_str().unwrap();
+        let arg = [r#"{"decision":"allow","tool":"read"}"#.to_owned()];
+        for text in [
+            r#"{"rules":[{"decision":"deny","tool":"shell"}]}"#,
+            r#"[{"decision":"deny","tool":"shell"}]"#,
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let rules = load_rules(&arg, Some(file)).unwrap();
+            let got: Vec<_> = rules.iter().map(|r| (r.decision, r.tool.as_deref())).collect();
+            assert_eq!(
+                got,
+                [(Decision::Deny, Some("shell")), (Decision::Allow, Some("read"))]
+            );
+        }
+        std::fs::write(&path, "{}").unwrap();
+        assert!(load_rules(&[], Some(file)).unwrap_err().contains(file));
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(load_rules(&[], Some(file)).is_err());
+        assert!(load_rules(&["nope".into()], None).is_err());
+        assert_eq!(load_rules(&[], None), Ok(Vec::new()));
+    }
+}
