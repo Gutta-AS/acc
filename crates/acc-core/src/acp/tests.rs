@@ -2912,9 +2912,65 @@ fn system_prompt_rides_on_fork_and_antigravity_meta_counts() {
     assert_eq!(fork["method"], "session/fork");
     assert_eq!(fork["params"]["sessionId"], "s1");
     assert_eq!(fork["params"]["systemPrompt"]["mode"], "append");
+    feed(
+        &mut d,
+        &[result(fork["id"].clone(), antigravity_session("s2", "default"))],
+    );
+    let _ = d.poll_transmit();
     // The prompt itself carries nothing extra.
     let prompt = one(&d.command(Command::prompt("hi")).expect("prompt"));
+    assert_eq!(prompt["params"]["sessionId"], "s2");
     assert_eq!(prompt["params"]["prompt"][0]["text"], "hi");
+}
+
+#[test]
+fn prompts_wait_for_in_flight_fork_or_new_session() {
+    let mut d = driver(Harness::Opencode, Start::New);
+    let init = one(&d.handshake());
+    feed(
+        &mut d,
+        &[result(
+            init["id"].clone(),
+            init_result(json!({ "sessionCapabilities": { "fork": {} } })),
+        )],
+    );
+    let new = one(&d.poll_transmit());
+    feed(
+        &mut d,
+        &[result(new["id"].clone(), opencode_session("s1", "mock/mock-1"))],
+    );
+    let _ = d.poll_transmit();
+
+    // Prompt sent right after `Command::Fork` waits for `session/fork` and lands on `s2`.
+    let fork = one(&d.command(Command::Fork).expect("fork"));
+    assert_eq!(fork["method"], "session/fork");
+    assert!(d.command(Command::prompt("on fork")).unwrap().is_empty());
+    feed(
+        &mut d,
+        &[result(fork["id"].clone(), opencode_session("s2", "mock/mock-1"))],
+    );
+    let flushed = sent(&d.poll_transmit());
+    let prompt = flushed
+        .iter()
+        .find(|m| m["method"] == "session/prompt")
+        .expect("flushed prompt");
+    assert_eq!(prompt["params"]["sessionId"], "s2");
+    assert_eq!(prompt["params"]["prompt"][0]["text"], "on fork");
+
+    // A rejected fork flushes queued prompts onto the existing session `s2`.
+    let fork2 = one(&d.command(Command::Fork).expect("fork2"));
+    assert!(d.command(Command::prompt("still s2")).unwrap().is_empty());
+    feed(
+        &mut d,
+        &[json!({"jsonrpc": "2.0", "id": fork2["id"], "error": {"code": -32000, "message": "busy"}})],
+    );
+    let flushed = sent(&d.poll_transmit());
+    let prompt = flushed
+        .iter()
+        .find(|m| m["method"] == "session/prompt")
+        .expect("flushed prompt after fork error");
+    assert_eq!(prompt["params"]["sessionId"], "s2");
+    assert_eq!(prompt["params"]["prompt"][0]["text"], "still s2");
 }
 
 #[test]

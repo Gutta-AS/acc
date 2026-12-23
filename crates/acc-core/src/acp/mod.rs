@@ -367,7 +367,13 @@ pub struct AcpDriver {
     early: Vec<(String, Value)>,
     /// Prompts sent before any session has opened, flushed in order once it
     /// does. Unlike `early`, this holds client commands, not agent traffic.
+    /// Prompts sent before a session opens, or while `Command::New` /
+    /// `Command::Fork` is awaiting its new session.
     queued_prompts: Vec<(String, Vec<Attachment>)>,
+    /// True while a `Command::New` or `Command::Fork` RPC is awaiting its
+    /// new session so prompts queue instead of hitting the old session.
+    #[serde(default)]
+    switching: bool,
 
     /// The message or thought currently streaming in chunks.
     open_item: Option<(ItemId, ItemKind)>,
@@ -539,6 +545,7 @@ impl AcpDriver {
             permissions: BTreeMap::new(),
             early: Vec::new(),
             queued_prompts: Vec::new(),
+            switching: false,
             open_item: None,
             open_tools: BTreeSet::new(),
             detached_tools: BTreeSet::new(),
@@ -750,6 +757,18 @@ impl AcpDriver {
         let bytes = self.prompt(&text, &attachments)?;
         self.echo_prompt(&shown, &attachments);
         Ok(bytes)
+    }
+
+    /// Flushes prompts queued while a session was opening or switching.
+    fn flush_queued_prompts(&mut self) {
+        if self.switching || self.session_id.is_none() {
+            return;
+        }
+        for (text, attachments) in std::mem::take(&mut self.queued_prompts) {
+            if let Ok(bytes) = self.try_prompt(text, attachments) {
+                self.outgoing.extend(bytes);
+            }
+        }
     }
 
     /// Whether a `session/prompt` is awaiting its response.
@@ -1040,6 +1059,7 @@ impl AcpDriver {
             }),
             Pending::Initialize | Pending::NewSession | Pending::Load { .. } | Pending::Resume { .. } => {
                 self.replaying = false;
+                self.switching = false;
                 self.fail(&message, out);
             }
             Pending::Prompt => {
@@ -1068,6 +1088,10 @@ impl AcpDriver {
                 out.push(Event::Notice {
                     message: format!("Couldn't {what}: {message}"),
                 });
+                if matches!(kind, Pending::Fork) {
+                    self.switching = false;
+                    self.flush_queued_prompts();
+                }
             }
             // The session keeps the name it has; a session that wouldn't
             // close is the agent's to keep. A steered prompt's turn ends with
@@ -1189,6 +1213,7 @@ impl AcpDriver {
             self.reset_session();
         }
         self.replaying = false;
+        self.switching = false;
         self.turn_open = false;
         self.phase = Phase::Ready;
         self.close_open_item(out);
@@ -1218,11 +1243,7 @@ impl AcpDriver {
                 self.on_notification("session/update", &msg, out);
             }
         }
-        for (text, attachments) in std::mem::take(&mut self.queued_prompts) {
-            if let Ok(bytes) = self.try_prompt(text, attachments) {
-                self.outgoing.extend(bytes);
-            }
-        }
+        self.flush_queued_prompts();
     }
 
     fn reset_session(&mut self) {
@@ -2997,9 +3018,10 @@ impl AcpDriver {
             } => {
                 validate_attachments(&attachments)?;
                 // No session yet (still handshaking, opening, or waiting on
-                // auth): hold the prompt instead of dropping it, and send it
-                // the moment a session opens.
-                if self.session_id.is_none() && self.phase != Phase::Failed {
+                // auth), or switching to a new/forked session: hold the prompt
+                // instead of dropping it or sending it to the old session, and
+                // send it the moment the new session opens.
+                if (self.session_id.is_none() || self.switching) && self.phase != Phase::Failed {
                     self.queued_prompts.push((text, attachments));
                     return Ok(Vec::new());
                 }
@@ -3034,6 +3056,7 @@ impl AcpDriver {
                 };
                 // The new session keeps the launch system prompt.
                 let params = self.session_params(None);
+                self.switching = true;
                 bytes.extend(self.request("session/new", params, Pending::NewSession));
                 Ok(bytes)
             }
@@ -3044,6 +3067,7 @@ impl AcpDriver {
                 let sid = self.require_session()?;
                 self.check_http_mcp()?;
                 let params = self.session_params(Some(&sid));
+                self.switching = true;
                 Ok(self.request("session/fork", params, Pending::Fork))
             }
             Command::Compact { hint } => self.slash(
