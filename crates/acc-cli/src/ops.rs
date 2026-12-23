@@ -782,6 +782,26 @@ pub enum SshCmd {
     },
 }
 
+/// Writes `bytes` to a file only its owner can read, from before the first
+/// byte is in it.
+fn write_private(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // `mode` applies only to a file it creates.
+    #[cfg(unix)]
+    if file.metadata()?.is_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)
+}
+
 pub fn run_ssh(args: SshArgs) -> Result<ExitCode, String> {
     match args.command {
         SshCmd::Keygen {
@@ -802,12 +822,7 @@ pub fn run_ssh(args: SshArgs) -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
             if let Some(p) = out_private {
-                std::fs::write(&p, &pair.private_key).map_err(|e| format!("write {p}: {e}"))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
-                }
+                write_private(&p, pair.private_key.as_bytes()).map_err(|e| format!("write {p}: {e}"))?;
                 eprintln!("wrote private key to {p}");
             }
             if let Some(p) = out_public {

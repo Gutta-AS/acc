@@ -135,7 +135,7 @@ jobs:
         run: |
           TIER="${{ inputs.tier || 'quick' }}"
           STRICT_FLAG=""
-          if [ "${{ inputs.strict || 'true' }}" = "true" ]; then
+          if [ "${{ github.event_name != 'workflow_dispatch' || inputs.strict }}" = "true" ]; then
             STRICT_FLAG="--strict"
           fi
           SUITE_FLAG=""
@@ -182,7 +182,7 @@ jobs:
           Automated conformance test failed for **$H**.
 
           - Workflow run & wire recordings artifact: $RUN_URL
-          - Tier: \`${{ inputs.tier || 'quick' }}\` (strict=${{ inputs.strict || 'true' }})
+          - Tier: \`${{ inputs.tier || 'quick' }}\` (strict=${{ github.event_name != 'workflow_dispatch' || inputs.strict }})
 
           Download \`conformance-$H-${{ github.run_id }}\` from the workflow artifacts to inspect \`in.ndjson\`, \`out.ndjson\`, \`err.txt\`, \`events.ndjson\`, and \`unrecognized.ndjson\`.
           EOF
@@ -291,7 +291,7 @@ jobs:
             TARGET_ARGS="--all"
           fi
           STRICT_FLAG=""
-          if [ "${{ inputs.strict || 'true' }}" = "true" ]; then
+          if [ "${{ github.event_name != 'workflow_dispatch' || inputs.strict }}" = "true" ]; then
             STRICT_FLAG="--strict"
           fi
           SUITE_FLAG=""
@@ -355,7 +355,7 @@ jobs:
           Automated conformance tests failed on the remote test box.
 
           - Workflow run & wire recordings artifact: $RUN_URL
-          - Tier: \`${{ inputs.tier || 'quick' }}\` (strict=${{ inputs.strict || 'true' }})
+          - Tier: \`${{ inputs.tier || 'quick' }}\` (strict=${{ github.event_name != 'workflow_dispatch' || inputs.strict }})
           - Signed-out harnesses (if any): \`${SIGNED_OUT:-none}\`
 
           ### Failed scenarios
