@@ -167,9 +167,13 @@ pub struct CodexDriver {
     /// Each subagent thread's last agent message, its report to the parent.
     #[serde(default)]
     child_reports: HashMap<String, String>,
-    /// Prompts sent before `thread/start` or `thread/resume` answered,
-    /// flushed in order once the thread opens.
+    /// Prompts sent before `thread/start`, `thread/resume`, or `thread/fork`
+    /// answered, flushed in order once the thread opens.
     queued_prompts: Vec<(String, Vec<Attachment>)>,
+    /// True while a `Command::New` or `Command::Fork` RPC is awaiting its
+    /// new thread so prompts queue instead of hitting the old thread.
+    #[serde(default)]
+    switching: bool,
     commands: Vec<CommandEntry>,
     options: Vec<OptionDef>,
     transmit: Vec<u8>,
@@ -212,6 +216,7 @@ impl CodexDriver {
             unclaimed_spawns: Vec::new(),
             child_reports: HashMap::new(),
             queued_prompts: Vec::new(),
+            switching: false,
             commands: Vec::new(),
             options: Vec::new(),
             account: None,
@@ -221,6 +226,17 @@ impl CodexDriver {
         d.rebuild_commands();
         d.rebuild_options();
         d
+    }
+
+    fn flush_queued_prompts(&mut self) {
+        if self.switching || self.thread_id.is_none() {
+            return;
+        }
+        for (text, attachments) in std::mem::take(&mut self.queued_prompts) {
+            if let Ok(bytes) = self.try_prompt(text, attachments) {
+                self.transmit.extend(bytes);
+            }
+        }
     }
 
     /// The Codex thread id, once a thread is started or resumed.
@@ -333,6 +349,10 @@ impl CodexDriver {
                     message: format!("Codex: {msg}"),
                 });
             }
+            if kind == Req::Thread {
+                self.switching = false;
+                self.flush_queued_prompts();
+            }
             return;
         }
         let result = v.get("result").cloned().unwrap_or(Value::Null);
@@ -427,6 +447,7 @@ impl CodexDriver {
             return;
         };
         let Some(id) = owned(thread, "id") else { return };
+        self.switching = false;
         self.thread_id = Some(id.clone());
         self.turn_id = None;
         self.model = owned(result, "model").or_else(|| owned(thread, "model"));
@@ -464,11 +485,7 @@ impl CodexDriver {
             RunState::Idle
         };
         self.set_state(state, None, out);
-        for (text, attachments) in std::mem::take(&mut self.queued_prompts) {
-            if let Ok(bytes) = self.try_prompt(text, attachments) {
-                self.transmit.extend(bytes);
-            }
-        }
+        self.flush_queued_prompts();
     }
 
     // ---- notifications ---------------------------------------------------
@@ -1436,10 +1453,11 @@ impl Driver for CodexDriver {
                 text, attachments, ..
             } => {
                 validate_attachments(&attachments)?;
-                // `thread/start` or `thread/resume` hasn't answered yet: hold
-                // the prompt instead of `turn()` dropping it with
-                // `DriverError::NotStarted`, and send it once the thread opens.
-                if self.thread_id.is_none() {
+                // `thread/start`, `thread/resume`, or `thread/fork` hasn't
+                // answered yet: hold the prompt instead of dropping it or
+                // sending it to the old thread, and send it once the new
+                // thread opens.
+                if self.thread_id.is_none() || self.switching {
                     self.queued_prompts.push((text, attachments));
                     return Ok(Vec::new());
                 }
@@ -1459,7 +1477,10 @@ impl Driver for CodexDriver {
                 let thread = self.thread()?;
                 Ok(self.request("thread/compact/start", json!({"threadId": thread}), Req::Other))
             }
-            Command::New => Ok(self.request("thread/start", self.thread_params(), Req::Thread)),
+            Command::New => {
+                self.switching = true;
+                Ok(self.request("thread/start", self.thread_params(), Req::Thread))
+            }
             Command::Fork => {
                 let thread = self.thread()?;
                 let mut p = Map::new();
@@ -1471,6 +1492,7 @@ impl Driver for CodexDriver {
                 if let Some(config) = self.mcp_config() {
                     p.insert("config".into(), config);
                 }
+                self.switching = true;
                 Ok(self.request("thread/fork", Value::Object(p), Req::Thread))
             }
             Command::Rename { name } => {

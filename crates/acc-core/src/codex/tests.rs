@@ -1429,3 +1429,40 @@ fn thread_goal_is_set_and_cleared() {
     );
     assert!(other.is_empty());
 }
+
+#[test]
+fn prompts_wait_for_in_flight_fork_and_new_thread() {
+    let mut d = started();
+    let fork = sent(&d.command(Command::Fork).unwrap());
+    assert_eq!(fork[0]["method"], "thread/fork");
+
+    // Prompt sent while `thread/fork` is in flight queues instead of hitting the old thread.
+    assert!(d.command(Command::prompt("on forked")).unwrap().is_empty());
+
+    let events = feed(
+        &mut d,
+        json!({"id": fork[0]["id"], "result": {"model": "gpt-6.1-sol", "thread": {"id": "thr-forked"}}}),
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::SessionStarted { native_id, .. } if native_id == "thr-forked"
+    )));
+    let flushed = sent(&d.poll_transmit());
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0]["method"], "turn/start");
+    assert_eq!(flushed[0]["params"]["threadId"], "thr-forked");
+    assert_eq!(flushed[0]["params"]["input"][0]["text"], "on forked");
+
+    // If a subsequent `thread/fork` fails, queued prompts still flush to the current thread.
+    let fork2 = sent(&d.command(Command::Fork).unwrap());
+    assert!(d.command(Command::prompt("still forked")).unwrap().is_empty());
+    feed(
+        &mut d,
+        json!({"id": fork2[0]["id"], "error": {"code": -32000, "message": "cannot fork"}}),
+    );
+    let flushed = sent(&d.poll_transmit());
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0]["method"], "turn/start");
+    assert_eq!(flushed[0]["params"]["threadId"], "thr-forked");
+    assert_eq!(flushed[0]["params"]["input"][0]["text"], "still forked");
+}
