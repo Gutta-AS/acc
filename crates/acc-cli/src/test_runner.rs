@@ -1386,8 +1386,14 @@ async fn sc_checkpoints(ctx: &Ctx<'_>, h: Harness, recorder: WireRecorder) -> (C
          printf 'base\\n' > file.txt; git add file.txt; git commit -q -m init",
         r = acc_core::shell::quote(&cp_repo)
     );
-    if let Err(e) = ctx.target.exec_ok(&init, b"") {
-        return (CaseResult::Fail(e), 0);
+    if let Err(e) = ctx
+        .target
+        .host()
+        .exec(&init, b"")
+        .await
+        .and_then(acc_ssh::Output::ok)
+    {
+        return (CaseResult::Fail(e.to_string()), 0);
     }
 
     let id = new_session_id("t-cp");
@@ -1831,11 +1837,40 @@ async fn sc_fork(ctx: &Ctx<'_>, h: Harness, recorder: WireRecorder) -> (CaseResu
             ctx.timeout,
         )
         .await?;
+        let orig_native = m.session().spec().native_id.clone();
         match m.send(Command::Fork).await {
             Ok((_, relaunched)) => {
-                if relaunched.is_some() {
+                let new_native = if relaunched.is_some() {
                     orig_id_to_clean = Some(id.clone());
                     let _ = wait_started(&mut m, ctx.timeout).await?;
+                    m.session().spec().native_id.clone()
+                } else {
+                    let dl = tokio::time::Instant::now() + ctx.timeout;
+                    let mut forked_id = None;
+                    while tokio::time::Instant::now() < dl {
+                        match m.next(Some(Duration::from_secs(2))).await? {
+                            PollResult::Updates(updates) => {
+                                if let Some(nid) = updates.iter().find_map(|u| match &u.event {
+                                    Event::SessionStarted { native_id, .. } => Some(native_id.clone()),
+                                    _ => None,
+                                }) {
+                                    forked_id = Some(nid);
+                                    break;
+                                }
+                            }
+                            PollResult::Exited(c, _) => {
+                                return Err(format!("exited ({c:?}) while waiting for fork"));
+                            }
+                            PollResult::TimedOut => {}
+                        }
+                    }
+                    Some(forked_id.ok_or("timed out waiting for forked SessionStarted")?)
+                };
+                if orig_native.is_some() && new_native == orig_native {
+                    return Err(format!(
+                        "fork stayed on original native_id {:?}",
+                        orig_native.as_deref().unwrap_or("")
+                    ));
                 }
                 let (text, _) = run_turn(
                     &mut m,
@@ -1845,6 +1880,13 @@ async fn sc_fork(ctx: &Ctx<'_>, h: Harness, recorder: WireRecorder) -> (CaseResu
                 .await?;
                 if !text.contains("ACC_FORK_5521") {
                     return Err(format!("forked session forgot code word: {text:?}"));
+                }
+                let final_native = m.session().spec().native_id.clone();
+                if orig_native.is_some() && final_native == orig_native {
+                    return Err(format!(
+                        "forked session kept original native_id {:?}",
+                        orig_native.as_deref().unwrap_or("")
+                    ));
                 }
                 Ok(CaseResult::Pass(Some(format!(
                     "forked (relaunched={})",
