@@ -391,7 +391,10 @@ pub fn run(args: RunArgs, acp_only: bool) -> Result<ExitCode, String> {
     });
 
     let deadline = args.timeout.map(|s| Instant::now() + Duration::from_secs(s));
-    let mut busy = args.prompt.is_some() || !args.attach_image.is_empty() || args.attach.is_some();
+    let mut busy = args.prompt.is_some() || !args.attach_image.is_empty();
+    // A rejoined session may be mid-turn; known once its log is replayed.
+    // Apart from `busy`, which a prompt sent from here sets.
+    let mut rejoining = args.attach.is_some();
     let mut eof = false;
     let mut queued: Vec<Command> = Vec::new();
     let mut timed_out = false;
@@ -406,29 +409,35 @@ pub fn run(args: RunArgs, acp_only: bool) -> Result<ExitCode, String> {
             }
             let remaining = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
 
-            if eof && !busy && queued.is_empty() {
+            if rejoining
+                && !managed.session().is_replaying()
+                && (eof
+                    || matches!(
+                        managed.session().state().map(|s| &s.state),
+                        Some(RunState::Idle | RunState::Done | RunState::Error)
+                    ))
+            {
+                rejoining = false;
+            }
+            if eof && !busy && !rejoining && queued.is_empty() {
                 break;
             }
 
             tokio::select! {
-                polled = managed.next(remaining) => {
-                    match polled? {
+                // Only `wait` may be cancelled by a line from stdin: `handle`
+                // would lose the updates and replies it has in hand.
+                ready = managed.wait(remaining) => {
+                    let Some(polled) = managed.handle(ready?).await? else { continue };
+                    match polled {
                         PollResult::Updates(updates) => {
                             let mut became_ready = false;
                             for u in &updates {
                                 became_ready |= matches!(u.event, Event::SessionStarted { .. });
                                 if !u.replay && matches!(u.event, Event::TurnCompleted) {
                                     busy = false;
+                                    rejoining = false;
                                 }
                                 printer.update(u, managed.session());
-                            }
-                            if !managed.session().is_replaying() && args.attach.is_some() && !eof
-                                && matches!(managed.session().state().map(|s| &s.state), Some(RunState::Idle | RunState::Done | RunState::Error))
-                            {
-                                busy = false;
-                            }
-                            if !managed.session().is_replaying() && args.attach.is_some() && eof {
-                                busy = false;
                             }
                             if became_ready {
                                 for cmd in std::mem::take(&mut queued) {
@@ -486,12 +495,7 @@ pub fn run(args: RunArgs, acp_only: bool) -> Result<ExitCode, String> {
                                 }
                             }
                         }
-                        Some(None) | None => {
-                            eof = true;
-                            if !managed.session().is_replaying() && !busy && queued.is_empty() {
-                                break;
-                            }
-                        }
+                        Some(None) | None => eof = true,
                     }
                 }
             }
@@ -499,42 +503,41 @@ pub fn run(args: RunArgs, acp_only: bool) -> Result<ExitCode, String> {
         Ok(())
     });
 
-    if let Some(snap_path) = &args.snapshot_out
-        && let Some(snap) = managed.session().snapshot()
-    {
-        std::fs::write(snap_path, snap).map_err(|e| format!("write snapshot {snap_path}: {e}"))?;
-    }
+    // Reported after the cleanup below, which must run either way.
+    let snapshot_res = match (&args.snapshot_out, managed.session().snapshot()) {
+        (Some(path), Some(snap)) => {
+            std::fs::write(path, snap).map_err(|e| format!("write snapshot {path}: {e}"))
+        }
+        _ => Ok(()),
+    };
 
     target.block_on(managed.capture_stderr_to_recorder());
 
     let detach = args.detach || args.host.is_remote();
-    if !managed.is_exited() {
-        if detach {
-            if !json_mode {
-                let ssh_flag = args
-                    .host
-                    .ssh
-                    .as_deref()
-                    .map(|d| format!(" --ssh {d}"))
-                    .unwrap_or_default();
-                eprintln!(
-                    "acc: detached; {} keeps running. Rejoin with: acc run {}{} --attach {}",
-                    managed.session().harness().display_name(),
-                    short_name(managed.session().harness()),
-                    ssh_flag,
-                    managed.id()
-                );
-            }
-        } else if explicit_persist {
-            let _ = target.block_on(managed.stop());
-        } else {
-            let _ = target.block_on(managed.remove());
+    if detach {
+        if !managed.is_exited() && !json_mode {
+            let ssh_flag = args
+                .host
+                .ssh
+                .as_deref()
+                .map(|d| format!(" --ssh {d}"))
+                .unwrap_or_default();
+            eprintln!(
+                "acc: detached; {} keeps running. Rejoin with: acc run {}{} --attach {}",
+                managed.session().harness().display_name(),
+                short_name(managed.session().harness()),
+                ssh_flag,
+                managed.id()
+            );
         }
-    } else if !explicit_persist {
-        let _ = target.block_on(managed.remove());
+    } else if explicit_persist {
+        let _ = target.block_on(managed.stop_all());
+    } else {
+        let _ = target.block_on(managed.remove_all());
     }
 
     loop_res?;
+    snapshot_res?;
 
     if timed_out {
         eprintln!("acc: timed out after {}s", args.timeout.unwrap_or(0));

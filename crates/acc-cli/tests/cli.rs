@@ -299,3 +299,223 @@ fn host_tier_conformance_suite_passes_locally() {
     assert_eq!(report["failed"], 0, "{report}");
     assert!(report["passed"].as_u64().unwrap() >= 8, "{report}");
 }
+
+#[cfg(unix)]
+#[test]
+fn keygen_writes_an_owner_only_private_key() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = std::env::temp_dir().join(format!("acc-cli-keygen-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let existing = dir.join("existing");
+    std::fs::write(&existing, "old").unwrap();
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+    for path in [dir.join("new"), existing] {
+        let out = acc()
+            .args(["ssh", "keygen", "--out-private"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+        let key = std::fs::read_to_string(&path).unwrap();
+        assert!(key.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `acc run` against a stand-in for Claude Code: a script speaking just
+/// enough of its protocol, in a `HOME` of its own.
+#[cfg(unix)]
+mod run {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Output, Stdio};
+    use std::time::Duration;
+
+    use super::acc;
+
+    /// Answers control requests at once and each prompt after a moment.
+    /// Leaves its pid in `$HOME/pids`.
+    const FAKE_CLAUDE: &str = r#"#!/bin/sh
+echo $$ >> "$HOME/pids"
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*)
+      id=$(printf '%s\n' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id" ;;
+    *'"type":"user"'*)
+      echo '{"type":"system","subtype":"init","cwd":"/","session_id":"5f3c1a52-8a3e-4c1e-9d47-2b6f0e9a7c11","tools":[],"mcp_servers":[],"model":"m","permissionMode":"default"}'
+      sleep 0.5
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"hi","session_id":"5f3c1a52-8a3e-4c1e-9d47-2b6f0e9a7c11"}' ;;
+  esac
+done
+"#;
+
+    struct Env {
+        home: PathBuf,
+    }
+
+    impl Env {
+        fn new(name: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            let home = std::env::temp_dir().join(format!("acc-cli-run-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let fake = home.join("fake-claude");
+            std::fs::write(&fake, FAKE_CLAUDE).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self { home }
+        }
+
+        /// `acc run <args> --json`, bounded so that a hang fails the test.
+        fn run(&self, args: &[&str]) -> Command {
+            let mut cmd = acc();
+            cmd.env("HOME", &self.home)
+                .arg("run")
+                .args(args)
+                .args(["--json", "--timeout", "20"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            cmd
+        }
+
+        fn launch(&self, args: &[&str]) -> Command {
+            let mut cmd = self.run(&["claude"]);
+            cmd.arg(&self.home)
+                .arg("--program")
+                .arg(self.home.join("fake-claude"));
+            cmd.args(args);
+            cmd
+        }
+
+        fn started(&self) -> Vec<String> {
+            let pids = std::fs::read_to_string(self.home.join("pids")).unwrap_or_default();
+            pids.lines().map(str::to_owned).collect()
+        }
+
+        fn running(&self) -> Vec<String> {
+            let alive = |pid: &String| {
+                let probe = Command::new("kill")
+                    .args(["-0", pid])
+                    .stderr(Stdio::null())
+                    .status();
+                probe.unwrap().success()
+            };
+            self.started().into_iter().filter(alive).collect()
+        }
+
+        fn sessions(&self) -> usize {
+            std::fs::read_dir(self.home.join(".acc/s")).map_or(0, Iterator::count)
+        }
+    }
+
+    impl Drop for Env {
+        fn drop(&mut self) {
+            for pid in self.running() {
+                let _ = Command::new("kill").arg(pid).status();
+            }
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    /// Writes `input`, ends stdin and waits.
+    fn finish(mut child: Child, input: &str) -> Output {
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn turns_completed(out: &Output) -> usize {
+        String::from_utf8_lossy(&out.stdout)
+            .matches("turn_completed")
+            .count()
+    }
+
+    #[test]
+    fn input_during_a_turn_loses_no_events() {
+        let env = Env::new("race");
+        let record = env.home.join("record");
+        let mut child = env
+            .launch(&["--record", record.to_str().unwrap()])
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"hi\n").unwrap();
+        // Blank lines do nothing but wake the loop, all through the turn.
+        for _ in 0..1500 {
+            if stdin.write_all(b"\n").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(turns_completed(&out), 1, "{out:?}");
+        // Everything the session reported was printed.
+        let events = std::fs::read_to_string(record.join("events.ndjson")).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), events);
+    }
+
+    #[test]
+    fn a_prompt_to_an_attached_session_runs_to_its_end() {
+        let env = Env::new("attach");
+        let first = finish(env.launch(&["--id", "s1", "--detach"]).spawn().unwrap(), "hi\n");
+        assert_eq!(turns_completed(&first), 1, "{first:?}");
+        assert_eq!(env.running().len(), 1);
+
+        let second = finish(env.run(&["--attach", "s1"]).spawn().unwrap(), "again\n");
+        assert!(second.status.success(), "{second:?}");
+        // The replayed turn and the new one.
+        assert_eq!(turns_completed(&second), 2, "{second:?}");
+    }
+
+    #[test]
+    fn attaching_with_no_input_ends() {
+        let env = Env::new("attach-eof");
+        finish(env.launch(&["--id", "s1", "--detach"]).spawn().unwrap(), "hi\n");
+        let out = finish(env.run(&["--attach", "s1", "--detach"]).spawn().unwrap(), "");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(turns_completed(&out), 1, "{out:?}");
+    }
+
+    #[test]
+    fn a_fork_does_not_outlive_the_run() {
+        for (name, args, sessions) in [("fork", &[][..], 0), ("fork-keep", &["--keep"][..], 2)] {
+            let env = Env::new(name);
+            let mut child = env.launch(args).spawn().unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"hi\n").unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            assert!(lines.any(|l| l.unwrap().contains("turn_completed")));
+            stdin.write_all(b":fork\nhi\n").unwrap();
+            drop(stdin);
+            assert!(lines.any(|l| l.unwrap().contains("turn_completed")));
+            lines.for_each(drop);
+            assert!(child.wait().unwrap().success());
+            assert_eq!(env.started().len(), 2, "{name}: the fork is a process of its own");
+            assert_eq!(env.running(), Vec::<String>::new(), "{name}");
+            assert_eq!(env.sessions(), sessions, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_failed_snapshot_write_still_stops_the_harness() {
+        let env = Env::new("snapshot");
+        let out = finish(
+            env.launch(&["--snapshot-out", "/nonexistent/snapshot.json"])
+                .spawn()
+                .unwrap(),
+            "hi\n",
+        );
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("write snapshot"),
+            "{out:?}"
+        );
+        assert_eq!(env.started().len(), 1);
+        assert_eq!(env.running(), Vec::<String>::new());
+        assert_eq!(env.sessions(), 0);
+    }
+}

@@ -42,7 +42,7 @@ for cmd in git ssh-keygen; do
 done
 
 if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
-  echo "warning: node/npm not found on PATH; install via Homebrew (`brew install node`) or fnm before installing npm-distributed harnesses." >&2
+  echo "warning: node/npm not found on PATH; install via Homebrew (brew install node) or fnm before installing npm-distributed harnesses." >&2
 fi
 
 mkdir -p "$HOME/.ssh" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs" "$HOME/.local/bin"
@@ -83,7 +83,7 @@ if command -v brew >/dev/null 2>&1; then
   done
 fi
 
-if command -v agent >/dev/null 2>&1 || command -v build >/dev/null 2>&1; then
+if command -v agent >/dev/null 2>&1 || command -v grok >/dev/null 2>&1; then
   echo "-> updating Cursor / Grok Build CLI"
   curl -fsSL https://cursor.com/install | bash || echo "warn: cursor update failed"
 fi
