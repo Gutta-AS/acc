@@ -731,6 +731,7 @@ impl CodexDriver {
             | "thread/goal/updated"
             | "thread/goal/cleared"
             | "thread/queue/changed"
+            | "thread/readState/changed"
             | "item/autoApprovalReview/started"
             | "item/autoApprovalReview/completed"
             | "turn/moderationMetadata"
