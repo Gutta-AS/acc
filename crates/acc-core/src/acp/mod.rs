@@ -331,10 +331,16 @@ pub struct AcpDriver {
     #[serde(default, deserialize_with = "Steering::from_snapshot")]
     steering: Steering,
     /// `sessionCapabilities.systemPrompt` (or Antigravity's
-    /// `_meta.antigravity.systemPrompt.append`): `systemPrompt` (append
+    /// `_meta.antigravity.systemPrompt.append`): a system prompt (append
     /// mode) is accepted by the session requests.
     #[serde(default)]
     system_prompt: bool,
+    /// Antigravity advertises `_meta.antigravity.systemPrompt.append`
+    /// without `sessionCapabilities.systemPrompt` and expects the text
+    /// under `params._meta.antigravity.systemPrompt.append` rather than
+    /// top-level `params.systemPrompt`.
+    #[serde(default)]
+    system_prompt_in_meta: bool,
     /// `_meta.antigravity.autoReview` (agy 1.5.25): tool calls and
     /// permission requests say whether its auto review approved or
     /// escalated them.
@@ -525,6 +531,7 @@ impl AcpDriver {
             close_session: false,
             steering: Steering::None,
             system_prompt: false,
+            system_prompt_in_meta: false,
             auto_review: false,
             http_mcp: false,
             injected_prompt: Injection::No,
@@ -648,10 +655,18 @@ impl AcpDriver {
         )
         .filter(|_| self.injected_prompt == Injection::No);
         if let Some(text) = &text {
-            p["systemPrompt"] = json!({
-                "mode": "append",
-                "content": [{ "type": "text", "text": text }],
-            });
+            if self.system_prompt_in_meta {
+                p["_meta"] = json!({
+                    "antigravity": {
+                        "systemPrompt": { "append": text },
+                    },
+                });
+            } else {
+                p["systemPrompt"] = json!({
+                    "mode": "append",
+                    "content": [{ "type": "text", "text": text }],
+                });
+            }
         }
         p
     }
@@ -1161,11 +1176,13 @@ impl AcpDriver {
         } else {
             Steering::None
         };
-        self.system_prompt = has("systemPrompt")
-            || caps
-                .pointer("/_meta/antigravity/systemPrompt/append")
-                .and_then(Value::as_bool)
-                == Some(true);
+        let standard_system_prompt = has("systemPrompt");
+        let agy_system_prompt = caps
+            .pointer("/_meta/antigravity/systemPrompt/append")
+            .and_then(Value::as_bool)
+            == Some(true);
+        self.system_prompt = standard_system_prompt || agy_system_prompt;
+        self.system_prompt_in_meta = !standard_system_prompt && agy_system_prompt;
         self.http_mcp = caps
             .pointer("/mcpCapabilities/http")
             .and_then(Value::as_bool)
