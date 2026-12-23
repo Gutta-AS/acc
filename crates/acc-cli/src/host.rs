@@ -326,3 +326,67 @@ pub fn parse_kv(s: &str) -> Result<(String, String), String> {
     }
     Ok((k.to_owned(), v.to_owned()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_every_harness_spelling() {
+        for h in Harness::ALL {
+            assert_eq!(parse_harness(&short_name(h)), Ok(h));
+            assert_eq!(parse_harness(h.id()), Ok(h));
+            for p in h.programs() {
+                assert_eq!(parse_harness(p), Ok(h), "{p}");
+            }
+        }
+        assert_eq!(parse_harness(" CLAUDE "), Ok(Harness::Claude));
+
+        let err = parse_harness("emacs").unwrap_err();
+        assert!(
+            err.contains("\"emacs\"") && err.contains("claude, codex"),
+            "{err}"
+        );
+        assert!(parse_harness("").is_err());
+    }
+
+    #[test]
+    fn splits_key_values_at_the_first_equals() {
+        assert_eq!(parse_kv("A=b=c"), Ok(("A".into(), "b=c".into())));
+        assert_eq!(parse_kv("A="), Ok(("A".into(), String::new())));
+        assert!(parse_kv("A").is_err());
+        assert!(parse_kv("=b").is_err());
+    }
+
+    #[test]
+    fn session_ids_are_valid_and_unique() {
+        let ids: Vec<_> = (0..100).map(|_| new_session_id("s")).collect();
+        for id in &ids {
+            assert!(acc_core::detached::SessionDir::new(id).is_some(), "{id}");
+        }
+        let distinct: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(distinct.len(), ids.len());
+    }
+
+    #[test]
+    fn image_type_comes_from_the_extension_then_the_bytes() {
+        let dir = std::env::temp_dir().join(new_session_id("acc-cli-img"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            read_image_attachment(path.to_str().unwrap()).map(|a| a.media_type)
+        };
+        assert_eq!(read("a.JPG", b"x").as_deref(), Ok("image/jpeg"));
+        assert_eq!(read("png", b"\x89PNG\r\n\x1a\n").as_deref(), Ok("image/png"));
+        assert_eq!(read("jpeg", &[0xff, 0xd8, 0xff]).as_deref(), Ok("image/jpeg"));
+        assert_eq!(read("gif", b"GIF89a").as_deref(), Ok("image/gif"));
+        assert_eq!(read("webp", b"RIFF\0\0\0\0WEBP").as_deref(), Ok("image/webp"));
+        // A RIFF header cut short, or holding something other than WebP.
+        assert!(read("short", b"RIFF").is_err());
+        assert!(read("wav", b"RIFF\0\0\0\0WAVE").is_err());
+        assert!(read("empty.png", b"").is_err());
+        assert!(read_image_attachment(dir.join("missing.png").to_str().unwrap()).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

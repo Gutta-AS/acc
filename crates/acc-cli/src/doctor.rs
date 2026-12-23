@@ -188,3 +188,43 @@ pub fn harnesses(args: HarnessesArgs) -> Result<ExitCode, String> {
     }
     Ok(ExitCode::SUCCESS)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_every_harness_installed_or_not() {
+        let found = [Availability {
+            harness: Harness::Cursor,
+            path: "/opt/bin/cursor-agent".into(),
+            version: None,
+            compat: Compat::Unknown,
+        }];
+        let reports = build_harness_reports(&found, &[]);
+        assert_eq!(reports.len(), Harness::ALL.len());
+        for r in &reports {
+            let cursor = r.harness == Harness::Cursor;
+            assert_eq!(r.installed, cursor);
+            assert_eq!(r.compat, cursor.then_some(Compat::Unknown));
+            // The program that was found, not the harness's default one.
+            let program = if cursor {
+                "cursor-agent"
+            } else {
+                r.harness.program()
+            };
+            assert_eq!(r.program, program);
+        }
+    }
+
+    #[test]
+    fn compat_note_is_silent_only_for_tested_versions() {
+        let (min, max) = Harness::Codex.tested_versions();
+        assert_eq!(compat_note(Harness::Codex, max), "");
+        let old = compat_note(Harness::Codex, "0.0.1");
+        assert!(old.contains("older than tested") && old.contains(min), "{old}");
+        let new = compat_note(Harness::Codex, "999.0.0");
+        assert!(new.contains("newer than tested") && new.contains(max), "{new}");
+        assert!(compat_note(Harness::Codex, "dev").contains("unknown version"));
+    }
+}

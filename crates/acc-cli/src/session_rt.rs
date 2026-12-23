@@ -516,3 +516,43 @@ impl ManagedSession {
             .map_err(|e| format!("remove session: {e}"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorder_splits_the_wire_and_flags_unrecognized_events() {
+        let dir = std::env::temp_dir().join(new_session_id("acc-cli-rec"));
+        let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap();
+        let update = |event| Update {
+            event,
+            replay: false,
+            item: None,
+        };
+
+        let mut rec = WireRecorder::create(&dir).unwrap();
+        rec.record_in(b"in 1\n");
+        rec.record_in(b"in 2\n");
+        rec.record_out(b"out\n");
+        rec.record_updates(&[
+            update(Event::TurnCompleted),
+            update(Event::Unrecognized { raw: "??".into() }),
+        ]);
+        assert_eq!(read("in.ndjson"), "in 1\nin 2\n");
+        assert_eq!(read("out.ndjson"), "out\n");
+        assert_eq!(read("events.ndjson").lines().count(), 2);
+        let odd: Vec<Event> = read("unrecognized.ndjson")
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(odd, [Event::Unrecognized { raw: "??".into() }]);
+
+        // Recording into the same directory again starts over.
+        drop(rec);
+        WireRecorder::create(&dir).unwrap();
+        assert_eq!(read("in.ndjson"), "");
+        assert_eq!(read("events.ndjson"), "");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

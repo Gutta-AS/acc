@@ -1432,4 +1432,171 @@ mod tests {
         );
         assert!(parse_spend_cap("bad").is_err());
     }
+
+    #[test]
+    fn spend_cap_units_ignore_case_and_reject_unknown_ones() {
+        assert_eq!(parse_spend_cap("1:USD").unwrap().unit, SpendUnit::Usd);
+        assert_eq!(parse_spend_cap("1:credit").unwrap().unit, SpendUnit::Credits);
+        assert!(parse_spend_cap("1:eur").unwrap_err().contains("eur"));
+        assert!(parse_spend_cap("much:usd").unwrap_err().contains("much"));
+    }
+
+    /// `acc run`'s flags, parsed as the command line would be.
+    fn run_args(flags: &[&str]) -> RunArgs {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: RunArgs,
+        }
+        let argv = ["acc", "claude"].iter().chain(flags);
+        <Cli as clap::Parser>::try_parse_from(argv).unwrap().args
+    }
+
+    fn request(flags: &[&str]) -> Result<LaunchRequest, String> {
+        build_launch_request(&run_args(flags), Harness::Claude, "/w".into(), None)
+    }
+
+    #[test]
+    fn launch_request_carries_the_flags() {
+        let req = request(&[
+            "--label",
+            "a=1",
+            "--label",
+            "b=x=y",
+            "--mcp",
+            r#"{"name":"one","command":"srv"}"#,
+            "--spend-cap",
+            "2:usd",
+            "--launcher-prefix",
+            "nice",
+            "--program",
+            "/opt/claude",
+            "--system-prompt",
+            "Be brief",
+        ])
+        .unwrap();
+        assert_eq!((req.harness, req.cwd.as_str()), (Some(Harness::Claude), "/w"));
+        assert_eq!(req.labels["a"], "1");
+        assert_eq!(req.labels["b"], "x=y");
+        assert_eq!(req.mcp_servers.len(), 1);
+        assert_eq!(req.mcp_servers[0].name, "one");
+        assert_eq!(req.spend_cap.unwrap().unit, SpendUnit::Usd);
+        assert_eq!(req.system_prompt.as_deref(), Some("Be brief"));
+        let launcher = req.launcher.unwrap();
+        assert_eq!(launcher.prefix, ["nice"]);
+        assert_eq!(launcher.program.as_deref(), Some("/opt/claude"));
+
+        // Nothing asked for: no launcher override and no sandbox.
+        let plain = request(&[]).unwrap();
+        assert!(plain.launcher.is_none() && plain.sandbox.is_none());
+    }
+
+    #[test]
+    fn launch_request_rejects_bad_flags() {
+        for flags in [
+            &["--system-prompt", "a", "--system-prompt-file", "b"][..],
+            &["--system-prompt-file", "/nonexistent/acc"],
+            &["--mcp", "{}"],
+            &["--label", "novalue"],
+            &["--spend-cap", "5"],
+            &["--sandbox", "loose"],
+            &["--attach-image", "/nonexistent/acc.png"],
+        ] {
+            assert!(request(flags).is_err(), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn any_sandbox_flag_turns_the_sandbox_on() {
+        let sandbox = |flags: &[&str]| run_args(flags).build_sandbox().unwrap();
+        assert_eq!(sandbox(&[]), None);
+        assert_eq!(sandbox(&["--sandbox"]).unwrap().preset, Preset::Workspace);
+        assert_eq!(
+            sandbox(&["--sandbox", "read-only"]).unwrap().preset,
+            Preset::ReadOnly
+        );
+        let hide = sandbox(&["--sandbox-hide", "/secret"]).unwrap();
+        assert_eq!(hide.preset, Preset::Workspace);
+        assert_eq!(hide.hide, ["/secret"]);
+        assert!(!hide.show_credentials);
+        assert!(sandbox(&["--require-sandbox"]).is_some());
+    }
+
+    #[test]
+    fn loads_a_policy_from_one_source_only() {
+        let json = r#"{"rules":[{"decision":"deny","tool":"shell"}]}"#;
+        assert_eq!(load_policy(None, None), Ok(None));
+        assert_eq!(load_policy(Some(json), None).unwrap().unwrap().rules.len(), 1);
+        assert!(load_policy(Some(json), Some("p.json")).is_err());
+        assert!(load_policy(Some("{"), None).is_err());
+        assert!(load_policy(None, Some("/nonexistent/acc.json")).is_err());
+    }
+
+    #[test]
+    fn interactive_lines_reject_missing_or_bad_arguments() {
+        for line in [
+            ":rename",
+            ":shell",
+            ":authenticate",
+            ":relayed",
+            ":handoff",
+            ":handoff emacs go",
+            ":image",
+            ":invoke",
+            ":set model",
+            ":answer",
+            // An option alone needs a pending request to answer.
+            ":answer allow",
+            ":answers [[\"A\"]]",
+            ":answers r1 nope",
+            ":unknown",
+            "{\"type\":\"nope\"}",
+        ] {
+            assert_eq!(parse(line, None), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn interactive_lines_accept_json_and_explicit_requests() {
+        let json = serde_json::to_string(&Command::Compact { hint: None }).unwrap();
+        assert_eq!(parse(&json, None), Some(Command::Compact { hint: None }));
+        assert_eq!(parse(":compact", None), Some(Command::Compact { hint: None }));
+        // A named request wins over the latest one.
+        assert_eq!(
+            parse(":answer r2 deny", Some("r1")),
+            Some(Command::AnswerPermission {
+                request_id: "r2".into(),
+                option_id: "deny".into()
+            })
+        );
+        assert_eq!(
+            parse(":answers [[\"A\"]]", Some("r1")),
+            Some(Command::AnswerPermission {
+                request_id: "r1".into(),
+                option_id: r#"[["A"]]"#.into()
+            })
+        );
+    }
+
+    #[test]
+    fn interactive_policy_sets_and_clears() {
+        let session = test_session();
+        let printer = Printer::new(Harness::Claude, false, false, false);
+        let action = |line: &str| parse_interactive_line(line, &session, &printer);
+        assert!(matches!(
+            action(r#":policy {"rules":[]}"#),
+            LocalAction::SetPolicy(Some(_))
+        ));
+        assert!(matches!(action(":policy CLEAR"), LocalAction::SetPolicy(None)));
+        // A typo must not clear the policy in force.
+        assert!(matches!(action(":policy clera"), LocalAction::None));
+    }
+
+    #[test]
+    fn truncates_on_character_boundaries() {
+        assert_eq!(truncate("a\nb"), "a b");
+        let exact = "é".repeat(100);
+        assert_eq!(truncate(&exact), exact);
+        assert_eq!(truncate(&"é".repeat(101)), format!("{exact}…"));
+    }
 }
