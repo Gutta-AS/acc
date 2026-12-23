@@ -904,17 +904,33 @@ impl CodexDriver {
                 let text = str_at(&params, "message")
                     .or_else(|| str_at(&params, "title"))
                     .unwrap_or("");
-                // Forms need structured content ACC can't fill in yet; only URL flows can be accepted.
-                let mut options = Vec::new();
-                if matches!(str_at(&params, "mode"), Some("url" | "openai/userVerification")) {
-                    options.push(opt("accept", "Accept"));
+                let title = format!("{server}: {}", wire::one_line(text, 200));
+                if is_mcp_tool_approval(&params) {
+                    let mut options = vec![opt("accept", "Allow").with_kind(PermissionOptionKind::AllowOnce)];
+                    if elicitation_persists(&params, "session") {
+                        options.push(
+                            opt("accept_session", "Allow for session")
+                                .with_kind(PermissionOptionKind::AllowAlways),
+                        );
+                    }
+                    if elicitation_persists(&params, "always") {
+                        options.push(
+                            opt("accept_always", "Always allow").with_kind(PermissionOptionKind::AllowAlways),
+                        );
+                    }
+                    options.push(opt("decline", "Deny").with_kind(PermissionOptionKind::RejectOnce));
+                    options.push(opt("cancel", "Cancel"));
+                    (title, options, BlockKind::Permission)
+                } else {
+                    // Forms with fields need structured content ACC can't fill in yet;
+                    // URL flows, user verification, and empty confirmation forms can be accepted.
+                    let mut options = Vec::new();
+                    if elicitation_can_accept(&params) {
+                        options.push(opt("accept", "Accept"));
+                    }
+                    options.extend([opt("decline", "Decline"), opt("cancel", "Cancel")]);
+                    (title, options, BlockKind::Question)
                 }
-                options.extend([opt("decline", "Decline"), opt("cancel", "Cancel")]);
-                (
-                    format!("{server}: {}", wire::one_line(text, 200)),
-                    options,
-                    BlockKind::Question,
-                )
             }
             // Dynamic tools, auth refresh, attestation and the v1 approval
             // methods aren't used by ACC; refuse them so Codex never hangs.
@@ -928,16 +944,40 @@ impl CodexDriver {
         };
         let key = request_key(&id);
         let item_id = owned(&params, "itemId");
-        let item = match method.as_str() {
-            "item/commandExecution/requestApproval" => Some(("commandExecution", ItemKind::CommandExecution)),
-            "item/fileChange/requestApproval" => Some(("fileChange", ItemKind::FileChange)),
+        let detail = match method.as_str() {
+            "item/commandExecution/requestApproval" => {
+                let mut native = json!({ "type": "commandExecution" });
+                crate::item::merge(&mut native, &params);
+                Some(
+                    self.items
+                        .preview(item_id.as_deref(), ItemKind::CommandExecution, &native),
+                )
+            }
+            "item/fileChange/requestApproval" => {
+                let mut native = json!({ "type": "fileChange" });
+                crate::item::merge(&mut native, &params);
+                Some(
+                    self.items
+                        .preview(item_id.as_deref(), ItemKind::FileChange, &native),
+                )
+            }
+            "mcpServer/elicitation/request" if is_mcp_tool_approval(&params) => {
+                let native = json!({
+                    "type": "mcpToolCall",
+                    "server": str_at(&params, "serverName").unwrap_or("mcp"),
+                    "tool": params
+                        .pointer("/_meta/tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool"),
+                    "arguments": params
+                        .pointer("/_meta/tool_params")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                });
+                Some(self.items.preview(None, ItemKind::ToolCall, &native))
+            }
             _ => None,
         };
-        let detail = item.map(|(ty, kind)| {
-            let mut native = json!({ "type": ty });
-            crate::item::merge(&mut native, &params);
-            self.items.preview(item_id.as_deref(), kind, &native)
-        });
         let native = params.clone();
         self.requests
             .insert(key.clone(), ServerRequest { id, method, params });
@@ -988,10 +1028,32 @@ impl CodexDriver {
                 json!({"answers": answers})
             }
             "mcpServer/elicitation/request" => {
-                if !matches!(option_id, "accept" | "decline" | "cancel") {
-                    return Err(invalid());
+                let form_content = if str_at(&req.params, "mode") == Some("form") {
+                    json!({})
+                } else {
+                    Value::Null
+                };
+                match option_id {
+                    "accept" if is_mcp_tool_approval(&req.params) || elicitation_can_accept(&req.params) => {
+                        json!({"action": "accept", "content": form_content, "_meta": null})
+                    }
+                    "accept_session"
+                        if is_mcp_tool_approval(&req.params)
+                            && elicitation_persists(&req.params, "session") =>
+                    {
+                        json!({"action": "accept", "content": form_content, "_meta": {"persist": "session"}})
+                    }
+                    "accept_always"
+                        if is_mcp_tool_approval(&req.params)
+                            && elicitation_persists(&req.params, "always") =>
+                    {
+                        json!({"action": "accept", "content": form_content, "_meta": {"persist": "always"}})
+                    }
+                    "decline" | "cancel" => {
+                        json!({"action": option_id, "content": null, "_meta": null})
+                    }
+                    _ => return Err(invalid()),
                 }
-                json!({"action": option_id, "content": null, "_meta": null})
             }
             _ => return Err(DriverError::UnknownRequest(request_id.to_owned())),
         };
@@ -1626,6 +1688,31 @@ fn request_key(id: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
+}
+
+/// Codex 0.177+ asks for MCP tool-call approval via `mcpServer/elicitation/request`
+/// with `mode: "form"` and `_meta.codex_approval_kind == "mcp_tool_call"`.
+fn is_mcp_tool_approval(params: &Value) -> bool {
+    params
+        .pointer("/_meta/codex_approval_kind")
+        .and_then(Value::as_str)
+        == Some("mcp_tool_call")
+}
+
+fn elicitation_persists(params: &Value, scope: &str) -> bool {
+    params
+        .pointer("/_meta/persist")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(scope)))
+}
+
+fn elicitation_can_accept(params: &Value) -> bool {
+    matches!(str_at(params, "mode"), Some("url" | "openai/userVerification"))
+        || (str_at(params, "mode") == Some("form")
+            && params
+                .pointer("/requestedSchema/properties")
+                .and_then(Value::as_object)
+                .is_some_and(Map::is_empty))
 }
 
 fn decision_options(offered: &[&str]) -> Vec<PermissionOption> {

@@ -1429,3 +1429,153 @@ fn thread_goal_is_set_and_cleared() {
     );
     assert!(other.is_empty());
 }
+
+#[test]
+fn mcp_tool_call_elicitation_is_a_permission_with_accept_and_policy_detail() {
+    let mut d = started();
+    let req = json!({
+        "method": "mcpServer/elicitation/request",
+        "id": 0,
+        "params": {
+            "threadId": THREAD,
+            "turnId": "t1",
+            "serverName": "acc_test",
+            "mode": "form",
+            "_meta": {
+                "codex_approval_kind": "mcp_tool_call",
+                "persist": ["session", "always"],
+                "tool_name": "acc_ping",
+                "tool_params": {"x": 1}
+            },
+            "message": "Allow the acc_test MCP server to run tool \"acc_ping\"?",
+            "requestedSchema": {"type": "object", "properties": {}}
+        }
+    });
+    let events = feed(&mut d, req);
+    let (rid, options, kind, detail) = events
+        .iter()
+        .find_map(|e| match e {
+            Event::PermissionRequested {
+                request_id,
+                options,
+                kind,
+                detail,
+                ..
+            } => Some((request_id.clone(), options.clone(), *kind, detail.clone())),
+            _ => None,
+        })
+        .expect("permission requested");
+    assert_eq!(rid, "0");
+    assert_eq!(kind, BlockKind::Permission);
+    assert_eq!(
+        options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+        ["accept", "accept_session", "accept_always", "decline", "cancel"]
+    );
+    assert_eq!(options[0].kind, Some(PermissionOptionKind::AllowOnce));
+    assert_eq!(options[1].kind, Some(PermissionOptionKind::AllowAlways));
+    assert_eq!(options[3].kind, Some(PermissionOptionKind::RejectOnce));
+    assert!(matches!(
+        detail,
+        Some(crate::item::ItemDetail::Tool {
+            ref tool,
+            kind: crate::item::ToolKind::Mcp,
+            ..
+        }) if tool == "acc_test/acc_ping"
+    ));
+
+    // A policy matching `mcp` picks the AllowOnce option.
+    let policy = crate::policy::Policy {
+        rules: vec![crate::policy::Rule {
+            decision: crate::policy::Decision::Allow,
+            tool: Some("mcp".into()),
+            path: None,
+            command: None,
+        }],
+    };
+    let pr = crate::policy::Request::new(None, detail.as_ref());
+    assert_eq!(
+        policy.decide(&pr, "/tmp"),
+        Some((crate::policy::Decision::Allow, 0))
+    );
+    let chosen = crate::policy::option_for(crate::policy::Decision::Allow, &options).unwrap();
+    assert_eq!(chosen.id, "accept");
+
+    let reply = sent(
+        &d.command(Command::AnswerPermission {
+            request_id: rid,
+            option_id: "accept".into(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(
+        reply[0],
+        json!({"id": 0, "result": {"action": "accept", "content": {}, "_meta": null}})
+    );
+
+    // Persisted session approval carries `_meta.persist`.
+    feed(
+        &mut d,
+        json!({
+            "method": "mcpServer/elicitation/request",
+            "id": 1,
+            "params": {
+                "threadId": THREAD,
+                "serverName": "acc_test",
+                "mode": "form",
+                "_meta": {"codex_approval_kind": "mcp_tool_call", "persist": ["session"], "tool_name": "acc_ping"},
+                "message": "Allow?",
+                "requestedSchema": {"type": "object", "properties": {}}
+            }
+        }),
+    );
+    assert!(matches!(
+        d.command(Command::AnswerPermission {
+            request_id: "1".into(),
+            option_id: "accept_always".into(),
+        }),
+        Err(DriverError::InvalidOption(_))
+    ));
+    let reply = sent(
+        &d.command(Command::AnswerPermission {
+            request_id: "1".into(),
+            option_id: "accept_session".into(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(
+        reply[0],
+        json!({"id": 1, "result": {"action": "accept", "content": {}, "_meta": {"persist": "session"}}})
+    );
+
+    // A non-empty form elicitation without approval metadata stays a Question without accept.
+    let events = feed(
+        &mut d,
+        json!({
+            "method": "mcpServer/elicitation/request",
+            "id": 2,
+            "params": {
+                "threadId": THREAD,
+                "serverName": "other",
+                "mode": "form",
+                "message": "Enter token",
+                "requestedSchema": {"type": "object", "properties": {"token": {"type": "string"}}}
+            }
+        }),
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::PermissionRequested {
+            kind: BlockKind::Question,
+            options,
+            detail: None,
+            ..
+        } if options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>() == ["decline", "cancel"]
+    )));
+    assert!(matches!(
+        d.command(Command::AnswerPermission {
+            request_id: "2".into(),
+            option_id: "accept".into(),
+        }),
+        Err(DriverError::InvalidOption(_))
+    ));
+}
