@@ -563,7 +563,7 @@ mod tests {
             )),
         );
         assert!(cursor.contains(
-            "set -- \"$@\" env GROK_DISABLE_AUTOUPDATER=1 nice agent --model gpt-5\n\
+            "set -- \"$@\" env GROK_DISABLE_AUTOUPDATER=1 nice agent --model gpt-5 --trust\n\
              if [ \"$acc_sb\" = seatbelt ]; then set -- \"$@\" --sandbox disabled; fi\n\
              set -- \"$@\" acp\n"
         ));

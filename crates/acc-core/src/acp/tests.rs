@@ -1046,7 +1046,10 @@ fn resume_loads_and_replays_history_quietly() {
         (model.apply, model.current.as_deref()),
         (Apply::Restart, Some("composer-2"))
     );
-    assert_eq!(d.launch(Some("s9")).args, ["--model", "composer-2", "acp"]);
+    assert_eq!(
+        d.launch(Some("s9")).args,
+        ["--model", "composer-2", "--trust", "acp"]
+    );
 }
 
 #[test]
@@ -1532,14 +1535,17 @@ fn garbage_is_kept_not_fatal() {
 
 #[test]
 fn launch_specs() {
-    assert_eq!(launch_spec(Harness::Cursor, None, None, None).args, ["acp"]);
+    assert_eq!(
+        launch_spec(Harness::Cursor, None, None, None).args,
+        ["--trust", "acp"]
+    );
     assert_eq!(
         launch_spec(Harness::Cursor, None, Some("yolo"), None).args,
         ["--yolo", "acp"]
     );
     assert_eq!(
         launch_spec(Harness::Cursor, Some("gpt-5"), Some("auto-review"), None).args,
-        ["--model", "gpt-5", "--auto-review", "acp"]
+        ["--model", "gpt-5", "--auto-review", "--trust", "acp"]
     );
     assert_eq!(
         launch_spec(Harness::Copilot, Some("gpt-5.4"), None, None).args,
@@ -1550,7 +1556,10 @@ fn launch_specs() {
         ["--acp", "--model", "gpt-5.4", "--agent", "reviewer"]
     );
     // Only Copilot takes a persona at spawn.
-    assert_eq!(launch_spec(Harness::Cursor, None, None, Some("x")).args, ["acp"]);
+    assert_eq!(
+        launch_spec(Harness::Cursor, None, None, Some("x")).args,
+        ["--trust", "acp"]
+    );
     let oc = launch_spec(Harness::Opencode, Some("ignored"), Some("auto"), None);
     assert_eq!(
         (oc.program.as_str(), oc.args.as_slice()),

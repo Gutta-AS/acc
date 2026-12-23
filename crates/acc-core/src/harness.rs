@@ -457,8 +457,17 @@ pub fn acp_launch_spec(
     match harness {
         Harness::Cursor => {
             model_flag(&mut args);
-            if let Some(flag) = cursor_permission_flag(permission) {
+            let perm = cursor_permission_flag(permission);
+            if let Some(flag) = perm {
                 args.push(flag.into());
+            }
+            // Cursor Agent 2026.12+ rejects `session/new` in untrusted
+            // directories (fresh checkouts, ACC git worktrees under
+            // `~/.acc/w/...`) with `-32600 Workspace Trust Required` unless
+            // started with `--trust` or `--yolo`. `--trust` trusts the
+            // workspace without auto-approving tool calls.
+            if perm != Some("--yolo") {
+                args.push("--trust".into());
             }
             args.push("acp".into());
             let (k, v) = GROK_NO_AUTO_UPDATE;
@@ -751,7 +760,7 @@ mod tests {
         let cursor = acp_launch_spec(Harness::Cursor, Some("m"), Some("yolo"), None);
         assert_eq!(cursor.args, ["--model", "m", "--yolo", "acp"]);
         let cursor = acp_launch_spec(Harness::Cursor, None, Some("default"), None);
-        assert_eq!(cursor.args, ["acp"]);
+        assert_eq!(cursor.args, ["--trust", "acp"]);
         // Grok Build 2.x behind `agent` must not update itself mid-session;
         // the legacy Cursor CLI rejects `--no-auto-update`, so it is the variable.
         assert_eq!(
