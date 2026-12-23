@@ -982,10 +982,19 @@ fn run_harness_scenario(
     (result, unrec, rec_path)
 }
 
-/// Waits until `SessionStarted` arrives (returns `native_id`).
-async fn wait_started(m: &mut ManagedSession, timeout: Duration) -> Result<String, String> {
+/// Waits until the harness is ready to accept prompts.
+///
+/// Most harnesses emit `Event::SessionStarted` during handshake; Claude Code
+/// (`-p --input-format stream-json`) finishes `initialize` in `RunState::Idle`
+/// and only emits `system/init` (`SessionStarted`) after the first user prompt
+/// arrives, so `Idle` counts as ready for Claude.
+async fn wait_started(m: &mut ManagedSession, timeout: Duration) -> Result<Option<String>, String> {
     if let Some(id) = m.session().spec().native_id.clone() {
-        return Ok(id);
+        return Ok(Some(id));
+    }
+    let prompt_before_init = m.session().harness() == Harness::Claude;
+    if prompt_before_init && matches!(m.session().state().map(|s| &s.state), Some(RunState::Idle)) {
+        return Ok(m.session().spec().native_id.clone());
     }
     let dl = tokio::time::Instant::now() + timeout;
     while tokio::time::Instant::now() < dl {
@@ -994,22 +1003,25 @@ async fn wait_started(m: &mut ManagedSession, timeout: Duration) -> Result<Strin
             PollResult::Updates(updates) => {
                 for u in updates {
                     if let Event::SessionStarted { native_id, .. } = u.event {
-                        return Ok(native_id);
+                        return Ok(Some(native_id));
                     }
-                    if let Event::StateChanged(s) = &u.event
-                        && s.state == RunState::Error
-                    {
-                        return Err(format!(
-                            "session entered Error before starting: {}",
-                            s.message.as_deref().unwrap_or("(no message)")
-                        ));
+                    if let Event::StateChanged(s) = &u.event {
+                        if prompt_before_init && s.state == RunState::Idle {
+                            return Ok(m.session().spec().native_id.clone());
+                        }
+                        if s.state == RunState::Error {
+                            return Err(format!(
+                                "session entered Error before starting: {}",
+                                s.message.as_deref().unwrap_or("(no message)")
+                            ));
+                        }
                     }
                 }
             }
             PollResult::Exited(code, _) => {
                 let err = m.read_stderr().await;
                 return Err(format!(
-                    "exited ({code:?}) before SessionStarted; stderr: {}",
+                    "exited ({code:?}) before session was ready; stderr: {}",
                     err.trim()
                 ));
             }
@@ -1018,7 +1030,7 @@ async fn wait_started(m: &mut ManagedSession, timeout: Duration) -> Result<Strin
     }
     let err = m.read_stderr().await;
     Err(format!(
-        "timed out waiting for SessionStarted; stderr: {}",
+        "timed out waiting for session to become ready; stderr: {}",
         err.trim()
     ))
 }
@@ -1099,7 +1111,7 @@ async fn sc_prompt(ctx: &Ctx<'_>, h: Harness, recorder: WireRecorder) -> (CaseRe
             Err(e) => return (CaseResult::Fail(e), 0),
         };
     let res = async {
-        let native_id = wait_started(&mut m, ctx.timeout).await?;
+        let _ = wait_started(&mut m, ctx.timeout).await?;
         let (text, _events) = run_turn(&mut m, "Reply with exactly: ACC_OK", ctx.timeout).await?;
         if !text.contains("ACC_OK") {
             return Err(format!("expected 'ACC_OK' in reply, got {text:?}"));
@@ -1107,6 +1119,12 @@ async fn sc_prompt(ctx: &Ctx<'_>, h: Harness, recorder: WireRecorder) -> (CaseRe
         if m.session().transcript().is_empty() {
             return Err("transcript is empty after completed turn".into());
         }
+        let native_id = m
+            .session()
+            .spec()
+            .native_id
+            .clone()
+            .ok_or("session never reported native_id")?;
         Ok::<String, String>(format!(
             "native_id={native_id}, items={}, opts={}, cmds={}",
             m.session().transcript().len(),
@@ -1132,13 +1150,19 @@ async fn sc_attach_replay_snapshot(ctx: &Ctx<'_>, h: Harness, recorder: WireReco
             Err(e) => return (CaseResult::Fail(e), 0),
         };
     let res = async {
-        let native_id = wait_started(&mut m, ctx.timeout).await?;
+        let _ = wait_started(&mut m, ctx.timeout).await?;
         let (text, _) = run_turn(&mut m, "Reply with exactly: ACC_REPLAY_OK", ctx.timeout).await?;
         if !text.contains("ACC_REPLAY_OK") {
             return Err(format!("turn 1 missing ACC_REPLAY_OK: {text:?}"));
         }
         // Persist any dirty spec before second client attaches.
         m.flush_transmit().await?;
+        let native_id = m
+            .session()
+            .spec()
+            .native_id
+            .clone()
+            .ok_or("session never reported native_id")?;
         let orig_items = m.session().transcript().len();
 
         // Attach a second client from offset 0 and replay the log.
@@ -1624,13 +1648,19 @@ async fn sc_resume(ctx: &Ctx<'_>, h: Harness, recorder: WireRecorder) -> (CaseRe
         };
     let mut unrec = 0usize;
     let res = async {
-        let native_id = wait_started(&mut m1, ctx.timeout).await?;
+        let _ = wait_started(&mut m1, ctx.timeout).await?;
         let _ = run_turn(
             &mut m1,
             "Remember this exact code word: ACC_MEM_7391. Reply with OK.",
             ctx.timeout,
         )
         .await?;
+        let native_id = m1
+            .session()
+            .spec()
+            .native_id
+            .clone()
+            .ok_or("session never reported native_id")?;
         unrec += m1.unrecognized().len();
         cleanup_session(ctx, &mut m1).await;
 
