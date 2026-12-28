@@ -82,6 +82,11 @@ const AUTH_REQUIRED: i64 = -32000;
 /// `session/set_mode` and `session/set_config_option` from 1.5.23
 /// (earlier: -32602).
 const RESOURCE_NOT_FOUND: i64 = -32002;
+/// Ends the request id of every `session/prompt` (`acc-2-prompt`), and of no
+/// other request. An error reply names only the id it answers, so this is
+/// how [`crate::watch`] tells a failed turn from another failed request in
+/// the log.
+const PROMPT_ID_SUFFIX: &str = "-prompt";
 /// How opencode titles a session it hasn't named yet (`New session - <ISO time>`).
 const PLACEHOLDER_TITLE: &str = "New session - ";
 /// How long the agent has to stay silent before a turn it started on its
@@ -618,8 +623,14 @@ impl AcpDriver {
 
     // ---- Outgoing -------------------------------------------------------
 
+    /// The id of a `session/prompt` ends in [`PROMPT_ID_SUFFIX`].
     fn request(&mut self, method: &str, params: Value, kind: Pending) -> Vec<u8> {
-        let id = format!("{}-{}", self.cfg.client_tag, self.next_id);
+        let suffix = if kind == Pending::Prompt {
+            PROMPT_ID_SUFFIX
+        } else {
+            ""
+        };
+        let id = format!("{}-{}{suffix}", self.cfg.client_tag, self.next_id);
         self.next_id += 1;
         self.pending.insert(id.clone(), kind);
         line(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))

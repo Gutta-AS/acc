@@ -81,6 +81,16 @@ function field(k,   m) {
   }
   return ""
 }
+# An error's message, which may hold escapes (quotes, newlines).
+function message(   m) {
+  if (!match($0, /"message": *"([^"\\]|\\.)*"/)) return ""
+  m = substr($0, RSTART, RLENGTH)
+  sub(/^"message": *"/, "", m); sub(/"$/, "", m)
+  gsub(/\\u[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]/, "", m)
+  gsub(/\\[nrt]/, " ", m)
+  gsub(/[^A-Za-z0-9 _.,:\/@=+-]/, "", m)
+  return substr(m, 1, 80)
+}
 {
   off += length($0) + 1
   st = ""; kind = ""; det = ""
@@ -122,6 +132,9 @@ function field(k,   m) {
       st = "error"
     } else if ($0 ~ /"stopReason": *"/ && $0 !~ /"stopReason": *"cancelled"/) {
       st = "done"
+    } else if ($0 ~ /"id": *"[A-Za-z0-9_-]+-[0-9]+-prompt"/ && $0 ~ /"error": *\{/ && $0 !~ /"(stopReason|result)": *["{]/ && $0 !~ /"method": *"session\/update"/) {
+      # A JSON-RPC error reply; the id says it answers a `session/prompt`.
+      st = "error"; det = message()
     }
   }
   if (st != "") {
@@ -425,6 +438,46 @@ mod sh_tests {
         let (events, home) = follow("acp-error", Harness::Opencode, log, None);
         let states: Vec<_> = events.iter().map(|e| e.state).collect();
         assert_eq!(states, [HostState::Error, HostState::Exited], "{events:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn acp_error_replies_are_errors_only_for_prompts() {
+        let log = [
+            // Other failed requests, one from a client whose tag ends in `-prompt`.
+            r#"{"jsonrpc":"2.0","id":"acc-3","error":{"code":-32602,"message":"Unknown option"}}"#,
+            r#"{"jsonrpc":"2.0","id":"my-prompt-4","error":{"code":-32601,"message":"Method not found","data":{"method":"session/list"}}}"#,
+            // A tool that printed such a reply.
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","rawOutput":{"id":"acc-2-prompt","error":{"code":-32603,"message":"Old"}}}}}"#,
+            r#"{"jsonrpc":"2.0","id":"acc-5-prompt","result":{"stopReason":"cancelled","_meta":{"error":{"message":"Aborted"}}}}"#,
+            // Failed prompts.
+            r#"{"jsonrpc":"2.0","id":"acc-6-prompt","error":{"code":-32003,"message":"Quota exceeded: \"free\" plan\nTry later","data":{"method":"session/prompt"}}}"#,
+            r#"{"error": {"code": -32603, "message": "Internal error"}, "id": "phone-3f2a-7-prompt", "jsonrpc": "2.0"}"#,
+            r#"{"jsonrpc":"2.0","id":"acc-8-prompt","result":{"stopReason":"end_turn"}}"#,
+        ]
+        .map(|l| format!("{l}\n"))
+        .concat();
+        let (events, home) = follow(
+            "acp-reply",
+            Harness::Opencode,
+            &log,
+            Some(Hook::Command {
+                command: "echo \"$ACC_STATE\" >>\"$HOME/hook.out\"".into(),
+            }),
+        );
+        let got: Vec<_> = events.iter().map(|e| (e.state, e.detail.as_deref())).collect();
+        assert_eq!(
+            got,
+            [
+                (HostState::Error, Some("Quota exceeded: free plan Try later")),
+                (HostState::Error, Some("Internal error")),
+                (HostState::Done, None),
+                (HostState::Exited, None),
+            ],
+            "{events:?}"
+        );
+        let hook = wait_for(&home.join("hook.out"), |c| c.lines().count() == 4);
+        assert_eq!(hook.matches("error").count(), 2, "{hook}");
         let _ = std::fs::remove_dir_all(&home);
     }
 }

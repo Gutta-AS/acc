@@ -402,8 +402,9 @@ detached like the harness and with nothing installed: `tail -f` on the log throu
 that knows each protocol's markers. Claude's `can_use_tool` control requests and `result`, Codex's
 approval and user-input requests, the main thread's `turn/completed` (a subagent's turn, whose
 `rootTurnId` differs, isn't the session's) and final `error`, ACP's `session/request_permission`,
-form `elicitation/create` (a URL one is declined at once) and `stopReason` (`error` or another
-end), and pi's dialogs and the assistant's `message_end` with `stop` or `error`. Each
+form `elicitation/create` (a URL one is declined at once), `stopReason` (`error` or another
+end) and an error reply to `session/prompt` (a reply names only the id it answers, so the driver ends
+the ids of its prompts, and of no other request, in `-prompt`), and pi's dialogs and the assistant's `message_end` with `stop` or `error`. Each
 becomes one line of `events.ndjson` (`watch::HostEvent`: host time, `blocked` with
 permission/question, `done`, `error`, `exited` with the code, a short detail such as the tool or
 command, and the log offset at that moment). A reconnecting client reads them with `events_exec` or

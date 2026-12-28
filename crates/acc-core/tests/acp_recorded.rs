@@ -4,7 +4,8 @@
 //! and Antigravity CLI 1.5.25 (see [`AGY_OUT`]; and its auto review escalating a call, [`AGY_REVIEW_OUT`]), Grok Build 2.0.21, which replaced the Cursor
 //! CLI, signed out (see [`GROK_OUT`]), and a steered turn on Copilot CLI 1.0.127 and
 //! Antigravity CLI 1.5.31 (see [`COPILOT_STEER_OUT`]). `*.out.ndjson` is what the agent wrote, `*.in.ndjson` what
-//! ACC wrote back. Paths and request-id tags were normalized after recording.
+//! ACC wrote back. Paths and request ids (their tags, and the `-prompt`
+//! that ends a prompt's) were normalized after recording.
 #![cfg(feature = "drivers")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -431,7 +432,7 @@ fn attach_replays_another_clients_log() {
             .is_err()
         );
         let next: Value = serde_json::from_slice(&d.command(Command::prompt("next")).unwrap()).unwrap();
-        assert_eq!(next["id"], "phone-1-0");
+        assert_eq!(next["id"], "phone-1-0-prompt");
         // Both recorded agents advertise `promptCapabilities.image`, which the
         // attaching client learned from the replayed `initialize` reply.
         let with_image = d
