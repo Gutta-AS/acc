@@ -101,7 +101,7 @@ either result:
 | pi | `abort` | not confirmed by a recording |
 | Cursor | ACP `session/cancel` | not confirmed by a recording |
 | Copilot | ACP `session/cancel` | keeps running: cancel stops only the active turn, and background tasks and shell commands go on (Copilot CLI 1.0.106+, ACP v2's foreground-only cancel) |
-| opencode | ACP `session/cancel` | not confirmed by a recording (opencode 2.3 runs subagents and timed-out shells in the background) |
+| opencode | ACP `session/cancel` | keeps running: cancel stops only the active turn, and a background subagent goes on, its open permission request included (recorded on 2.6.7) |
 | Antigravity | ACP `session/cancel` | stopped: cancelling a prompt or closing the session stops its subagents and background tasks, such as dev servers (agy 1.5.10+; earlier versions left them running) |
 
 A background subagent that keeps running stays `Running` in the transcript (see **Items**).
@@ -159,6 +159,20 @@ are closed with it, and their later `tool_call_update`s update the item (and com
 without moving the `RunState` back to `Working`. Antigravity 1.5.25 closes the cancelled call (`failed`)
 before it replies `cancelled`, then reports it once more with its output: a final report on a finished
 tool call after its turn ended completes the item again, and leaves the state alone too.
+
+**Requests from background work.** A permission or question belongs to the turn, or to work that
+outlives it: a background subagent's child session, or a job whose tool call returned already
+(opencode's `rawOutput.metadata.jobID`). opencode 2.6.7 keeps the second kind open across `end_turn`,
+later prompts and `session/cancel`, so the driver does too: the turn still completes, but the state
+stays `Blocked` (unless the turn failed) until the request is answered or withdrawn, then goes to
+`Waiting` or `Idle` when no turn runs. `Command::Interrupt` answers only the turn's own requests with
+`cancelled` (and reports them `PermissionResolved`); decline a background one to refuse it. An agent
+that stops the background work after all withdraws its requests with `$/cancel_request`, as opencode
+does for the cancelled turn's own. Antigravity's requests are always the turn's, since it keeps the
+prompt open for background work and a cancel stops it. Once the prompt that launched it is over,
+opencode reports nothing else of a child, so when another client answers its request, the log shows
+it only by opencode's next request (it asks one at a time); until then a client that replays
+the log still offers it, and answering it there clears it.
 
 **Steering.** A prompt sent while a turn runs joins that turn instead of opening another: it shows
 as a user message, and the turn ends once, with one `Done`. Agents that advertise

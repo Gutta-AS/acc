@@ -1149,3 +1149,113 @@ fn antigravity_lazy_mcp_call_is_the_servers_tool() {
         ]
     );
 }
+
+/// opencode 2.6.7 against a real model: a prompt starts a background
+/// subagent and ends; the child asks for a permission; a second prompt runs
+/// and ends, a third is cancelled, and only then is the child's request
+/// answered, which it was still waiting for: its report wakes the agent.
+/// Recorded with a raw ACP client that wrote what ACC writes. Paths
+/// normalized, model and command lists cut down.
+const OPENCODE_CHILD_ASKS_OUT: &str =
+    include_str!("fixtures/acp/opencode-2.6.7-background-permission.out.ndjson");
+const OPENCODE_CHILD_ASKS_IN: &str =
+    include_str!("fixtures/acp/opencode-2.6.7-background-permission.in.ndjson");
+
+#[test]
+fn opencode_background_permission_outlives_later_prompts_and_a_cancel() {
+    use acc_core::acp::WOKEN_TURN_QUIET_MS;
+
+    let prompts: Vec<String> = json_lines(OPENCODE_CHILD_ASKS_IN)
+        .iter()
+        .filter(|m| m["method"] == "session/prompt")
+        .map(|m| m["params"]["prompt"][0]["text"].as_str().unwrap().to_owned())
+        .collect();
+    let blocked = RunState::Blocked {
+        kind: BlockKind::Permission,
+    };
+    let mut d = AcpDriver::new(Harness::Opencode, AcpConfig::new("/home/v/proj", Start::New));
+    let mut written = d.handshake();
+    let mut events = Vec::new();
+    let mut state = None;
+    let mut turns = 0;
+    let mut asked = None;
+    let mut cancelled = false;
+    for line in OPENCODE_CHILD_ASKS_OUT.split_inclusive('\n') {
+        let got = d.on_output(line.as_bytes());
+        written.extend(d.poll_transmit());
+        for ev in got {
+            match &ev {
+                Event::SessionStarted { .. } => {
+                    written.extend(d.command(Command::prompt(&prompts[0])).unwrap());
+                }
+                Event::StateChanged(s) => state = Some(s.state.clone()),
+                Event::PermissionRequested {
+                    request_id, item_id, ..
+                } => {
+                    assert_eq!(turns, 1, "the child asks after the turn that started it");
+                    asked = Some((request_id.clone(), item_id.clone().unwrap()));
+                    written.extend(d.command(Command::prompt(&prompts[1])).unwrap());
+                }
+                Event::PermissionResolved { .. } => panic!("the child still waits: {ev:?}"),
+                Event::TurnCompleted => {
+                    turns += 1;
+                    match turns {
+                        1 => assert_eq!(state, Some(RunState::Waiting)),
+                        2 => written.extend(d.command(Command::prompt(&prompts[2])).unwrap()),
+                        3 => {
+                            assert_eq!(state.as_ref(), Some(&blocked), "blocked after the cancel");
+                            d.take_events();
+                            written.extend(
+                                d.command(Command::AnswerPermission {
+                                    request_id: asked.clone().unwrap().0,
+                                    option_id: "once".into(),
+                                })
+                                .expect("the request is still open"),
+                            );
+                            // Nothing more comes until the child is done.
+                            assert_eq!(states(&d.take_events()), [RunState::Waiting]);
+                        }
+                        n => panic!("turn {n}"),
+                    }
+                }
+                _ => {}
+            }
+            events.push(ev);
+        }
+        if asked.is_some() && turns < 3 {
+            assert_eq!(state.as_ref(), Some(&blocked), "{line}");
+        }
+        if turns == 2 && !cancelled && line.contains("agent_thought_chunk") {
+            cancelled = true;
+            written.extend(d.command(Command::Interrupt).unwrap());
+        }
+    }
+    assert_eq!(turns, 3);
+    assert_eq!(
+        json_lines(&String::from_utf8(written).unwrap()),
+        json_lines(OPENCODE_CHILD_ASKS_IN),
+        "ACC wrote what the recording client did"
+    );
+    assert!(!events.iter().any(|e| matches!(e, Event::Unrecognized { .. })));
+
+    // The tool call it asked about shows under the subagent. opencode never
+    // reports it finished, which doesn't keep the woken turn from ending.
+    let tool = asked.unwrap().1;
+    let subagent = events
+        .iter()
+        .find_map(|e| match e {
+            Event::ItemStarted {
+                id,
+                kind: ItemKind::Subagent,
+                ..
+            } => Some(id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(events.iter().any(|e| matches!(e,
+        Event::ItemStarted { id, parent, .. } if *id == tool && parent.as_ref() == Some(&subagent))));
+    assert_eq!(d.quiet_after_ms(), Some(WOKEN_TURN_QUIET_MS));
+    let quiet = d.on_quiet();
+    assert_eq!(states(&quiet), [RunState::Done]);
+    assert_eq!(quiet.last(), Some(&Event::TurnCompleted));
+}

@@ -256,6 +256,23 @@ struct PermissionWait {
     /// with an action and content rather than a permission outcome.
     #[serde(default)]
     form: Option<Value>,
+    /// What the state says while it waits.
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    owner: Owner,
+}
+
+/// Whose work a permission request or question holds up.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+enum Owner {
+    /// The turn: it is over once the turn is.
+    #[default]
+    Turn,
+    /// A child session, by id, or `None` when the agent didn't name it.
+    Child(Option<String>),
+    /// A job whose tool call returned already.
+    Job,
 }
 
 /// A child session the agent announced with `subagent_update`.
@@ -372,6 +389,12 @@ pub struct AcpDriver {
     /// The message or thought currently streaming in chunks.
     open_item: Option<(ItemId, ItemKind)>,
     open_tools: BTreeSet<String>,
+    /// Open tool calls that background work asked about. opencode reports a
+    /// child's tool calls only during the prompt that launched it, so these
+    /// may never finish and, outside a prompt, don't hold up
+    /// [`Driver::on_quiet`].
+    #[serde(default)]
+    background_tools: BTreeSet<String>,
     /// Tool calls a cancelled turn left unfinished. `session/cancel` stops
     /// only the foreground turn (Copilot 1.0.106, ACP v2), so a background
     /// shell goes on and reports through `tool_call_update`s after the
@@ -541,6 +564,7 @@ impl AcpDriver {
             queued_prompts: Vec::new(),
             open_item: None,
             open_tools: BTreeSet::new(),
+            background_tools: BTreeSet::new(),
             detached_tools: BTreeSet::new(),
             unclaimed_subagents: Vec::new(),
             returned_subagents: Vec::new(),
@@ -1080,6 +1104,7 @@ impl AcpDriver {
     /// [`DriverError::SessionNotFound`] (through [`Driver::failure`] too),
     /// since nothing more can happen on it.
     fn session_gone(&mut self, session_id: String, out: &mut Vec<Event>) {
+        self.drop_requests(out);
         let err = DriverError::SessionNotFound(session_id.clone());
         self.missing_session = Some(session_id);
         self.fail(&err.to_string(), out);
@@ -1186,6 +1211,7 @@ impl AcpDriver {
 
     fn on_session_open(&mut self, session_id: String, r: &Value, out: &mut Vec<Event>) {
         if self.session_id.as_ref().is_some_and(|old| *old != session_id) {
+            self.drop_requests(out);
             self.reset_session();
         }
         self.replaying = false;
@@ -1208,10 +1234,7 @@ impl AcpDriver {
         self.refresh_palette(out);
         // A prompt the agent asked while `session/load` replayed (Antigravity
         // 1.5.15 asks a running session's open prompts again) still waits.
-        let blocked = matches!(self.state, Some((RunState::Blocked { .. }, _)));
-        if !blocked || self.permissions.is_empty() {
-            self.set_state(RunState::Idle, None, out);
-        }
+        self.rest(RunState::Idle, None, out);
         // In order, so a child's announcement precedes its own updates.
         for (sid, msg) in std::mem::take(&mut self.early) {
             if self.session_id.as_deref() == Some(sid.as_str()) || self.subagents.contains_key(&sid) {
@@ -1230,6 +1253,7 @@ impl AcpDriver {
         self.permissions.clear();
         self.open_item = None;
         self.open_tools.clear();
+        self.background_tools.clear();
         self.detached_tools.clear();
         self.unclaimed_subagents.clear();
         self.returned_subagents.clear();
@@ -1247,7 +1271,8 @@ impl AcpDriver {
     }
 
     /// Completes whatever the turn left open. A cancelled or failed turn can
-    /// leave tool calls without a final status.
+    /// leave tool calls without a final status. Requests from background
+    /// work stay open, and so do the tool calls they are about.
     fn close_turn_items(&mut self, out: &mut Vec<Event>) {
         self.close_open_item(out);
         // agy keeps the prompt open while a subagent works (1.5.15).
@@ -1255,11 +1280,129 @@ impl AcpDriver {
         for (_, (id, _)) in std::mem::take(&mut self.child_open) {
             self.items.complete(id, Value::Null, out);
         }
-        for id in std::mem::take(&mut self.open_tools) {
-            self.items.complete(id, Value::Null, out);
+        let over = self.take_turn_requests();
+        self.background_tools = self
+            .permissions
+            .values()
+            .filter_map(|w| w.tool_call_id.clone())
+            .filter(|id| self.open_tools.contains(id))
+            .collect();
+        let kept = self.background_tools.clone();
+        for id in std::mem::replace(&mut self.open_tools, kept) {
+            if !self.open_tools.contains(&id) {
+                self.items.complete(id, Value::Null, out);
+            }
         }
+        for request_id in over.into_keys() {
+            out.push(Event::PermissionResolved { request_id });
+        }
+    }
+
+    /// Takes the open requests that end with the turn, leaving those from
+    /// work that goes on without it.
+    fn take_turn_requests(&mut self) -> BTreeMap<String, PermissionWait> {
+        let (kept, over) = std::mem::take(&mut self.permissions)
+            .into_iter()
+            .partition(|(_, w)| self.in_background(w));
+        self.permissions = kept;
+        over
+    }
+
+    /// The session is gone or replaced: nobody waits for an answer anymore.
+    fn drop_requests(&mut self, out: &mut Vec<Event>) {
         for request_id in std::mem::take(&mut self.permissions).into_keys() {
             out.push(Event::PermissionResolved { request_id });
+        }
+    }
+
+    /// Whether a request comes from work that outlives the turn: a
+    /// background subagent, or a job whose tool call returned. Antigravity
+    /// keeps the prompt open while such work runs, and cancelling the
+    /// prompt stops it, so its requests are always the turn's.
+    fn in_background(&self, wait: &PermissionWait) -> bool {
+        if self.harness == Harness::Antigravity {
+            return false;
+        }
+        match &wait.owner {
+            Owner::Turn => false,
+            Owner::Job | Owner::Child(None) => true,
+            Owner::Child(Some(child)) => self.child_outlives_turn(child),
+        }
+    }
+
+    /// Whether child session `child` runs on when the turn ends: it, or a
+    /// child session it runs under, isn't held by a subagent call the main
+    /// conversation still waits on.
+    fn child_outlives_turn(&self, child: &str) -> bool {
+        let mut child = child;
+        let mut seen = BTreeSet::new();
+        while seen.insert(child) {
+            let announced = self.subagents.get(child);
+            let Some(item) = announced
+                .map(|c| &c.item)
+                .or_else(|| self.child_sessions.get(child))
+            else {
+                return true;
+            };
+            if self.background_runs.contains_key(item) {
+                return true;
+            }
+            let above = match announced {
+                Some(c) => Some(c.parent.as_str()).filter(|p| self.subagents.contains_key(*p)),
+                None => self.opencode_child(item),
+            };
+            match above {
+                Some(parent) => child = parent,
+                None => return !self.open_tools.contains(item),
+            }
+        }
+        true
+    }
+
+    /// The child session in the id opencode gives a child's tool call,
+    /// `<child session>:<call id>`.
+    fn opencode_child<'a>(&self, tool_call_id: &'a str) -> Option<&'a str> {
+        let (child, _) = tool_call_id.split_once(':')?;
+        (self.harness == Harness::Opencode && child.starts_with("ses_")).then_some(child)
+    }
+
+    /// Sets `state`, unless a request is open: then the session stays
+    /// blocked on it.
+    fn rest(&mut self, state: RunState, message: Option<String>, out: &mut Vec<Event>) {
+        let blocked = |w: &PermissionWait| {
+            let kind = if w.form.is_some() {
+                BlockKind::Question
+            } else {
+                BlockKind::Permission
+            };
+            (RunState::Blocked { kind }, Some(w.title.clone()))
+        };
+        // The one the state already names, if it is still open.
+        let open = self
+            .permissions
+            .values()
+            .map(blocked)
+            .find(|b| self.state.as_ref() == Some(b))
+            .or_else(|| self.permissions.values().next().map(blocked));
+        let (state, message) = open.unwrap_or((state, message));
+        self.set_state(state, message, out);
+    }
+
+    /// A background request was answered or withdrawn. Outside a turn
+    /// nothing else may be reported until the work is done, so the state
+    /// moves on now.
+    fn unblock(&mut self, out: &mut Vec<Event>) {
+        if !self.turn_open && matches!(self.state, Some((RunState::Blocked { .. }, _))) {
+            self.rest(self.between_turns(), None, out);
+        }
+    }
+
+    /// The state outside a turn, with nothing to answer.
+    fn between_turns(&self) -> RunState {
+        if self.background_runs.is_empty() {
+            RunState::Idle
+        } else {
+            RunState::Waiting
         }
     }
 
@@ -1288,7 +1431,11 @@ impl AcpDriver {
             ),
             other => (RunState::Done, Some(other.to_owned())),
         };
-        self.set_state(state, message, out);
+        if state == RunState::Error {
+            self.set_state(state, message, out);
+        } else {
+            self.rest(state, message, out);
+        }
         out.push(Event::TurnCompleted);
     }
 
@@ -1384,13 +1531,20 @@ impl AcpDriver {
             .and_then(Value::as_str)
             .map(|t| self.scoped_tool(sid, t));
         let tool_call_id = scoped.as_ref().map(|(id, _)| id.clone());
+        let tagged = tool.pointer("/_meta/opencode~1child-session");
+        let owner = self.request_owner(sid, tagged, tool_call_id.as_deref());
         // agy puts its review on the request; the tool call may carry it too.
         let approval = self.approval_of(params).or_else(|| self.approval_of(tool));
         if let Some((tid, child)) = scoped {
+            let child = child.or_else(|| {
+                let id = str_at(tagged?, "id")?;
+                let item = self.subagent_for(id, str_at(tagged?, "parentID"))?;
+                Some((id.to_owned(), item))
+            });
             let before = self.reviewed(&tid);
             if self.open_tools.contains(&tid) {
                 self.upgrade_to_subagent(&tid, tool, child.map(|(c, _)| c), out);
-            } else {
+            } else if !matches!(owner, Owner::Job) {
                 self.start_tool(tid.clone(), tool, child, out);
             }
             self.note_approval(&tid, before, approval.clone(), out);
@@ -1419,15 +1573,19 @@ impl AcpDriver {
             .unwrap_or("Permission requested")
             .to_owned();
         let request_id = id_key(&id);
-        self.permissions.insert(
-            request_id.clone(),
-            PermissionWait {
-                rpc_id: id,
-                tool_call_id,
-                option_ids: options.iter().map(|o| o.id.clone()).collect(),
-                form: None,
-            },
-        );
+        let wait = PermissionWait {
+            rpc_id: id,
+            tool_call_id,
+            option_ids: options.iter().map(|o| o.id.clone()).collect(),
+            form: None,
+            title: title.clone(),
+            owner,
+        };
+        if let Some(tid) = wait.tool_call_id.clone().filter(|_| self.in_background(&wait)) {
+            self.background_tools.insert(tid);
+        }
+        self.settle_queued(out);
+        self.permissions.insert(request_id.clone(), wait);
         let native = tool
             .get("rawInput")
             .or_else(|| {
@@ -1461,6 +1619,38 @@ impl AcpDriver {
         );
     }
 
+    /// opencode asks one request at a time, so a new one means the last was
+    /// answered. For background work nothing else says so when another
+    /// client answered it: the child's own updates aren't reported.
+    fn settle_queued(&mut self, out: &mut Vec<Event>) {
+        if self.harness != Harness::Opencode {
+            return;
+        }
+        let (answered, open) = std::mem::take(&mut self.permissions)
+            .into_iter()
+            .partition(|(_, w)| self.in_background(w));
+        self.permissions = open;
+        for request_id in BTreeMap::into_keys(answered) {
+            out.push(Event::PermissionResolved { request_id });
+        }
+    }
+
+    /// Whose work a request from session `sid` about `tool_call_id` holds
+    /// up. `tagged` is opencode's `_meta` for a child session's request.
+    fn request_owner(&self, sid: Option<&str>, tagged: Option<&Value>, tool_call_id: Option<&str>) -> Owner {
+        let child = sid
+            .filter(|s| self.subagents.contains_key(*s))
+            .or_else(|| str_at(tagged?, "id"))
+            .or_else(|| self.opencode_child(tool_call_id?));
+        if let Some(child) = child {
+            return Owner::Child(Some(child.to_owned()));
+        }
+        let returned = tool_call_id.is_some_and(|t| {
+            !self.open_tools.contains(t) && self.items.native(t).is_some_and(|n| !n.is_null())
+        });
+        if returned { Owner::Job } else { Owner::Turn }
+    }
+
     /// A form elicitation (opencode's question tool), asked as an ACC
     /// question: the `questions` in its `native` are the form's fields.
     fn on_form(&mut self, id: Value, params: &Value, out: &mut Vec<Event>) {
@@ -1490,8 +1680,15 @@ impl AcpDriver {
             message
         };
         let request_id = id_key(&id);
-        let item_id =
-            str_at(params, "toolCallId").map(|t| self.scoped_tool(str_at(params, "sessionId"), t).0);
+        let sid = str_at(params, "sessionId");
+        let item_id = str_at(params, "toolCallId").map(|t| self.scoped_tool(sid, t).0);
+        let owner = match self.request_owner(sid, None, item_id.as_deref()) {
+            // opencode names no tool call when a child asks after the prompt
+            // that launched it. It withdraws a turn's own form itself.
+            Owner::Turn if self.harness == Harness::Opencode && item_id.is_none() => Owner::Child(None),
+            owner => owner,
+        };
+        self.settle_queued(out);
         self.permissions.insert(
             request_id.clone(),
             PermissionWait {
@@ -1499,6 +1696,8 @@ impl AcpDriver {
                 tool_call_id: item_id.clone(),
                 option_ids: Vec::new(),
                 form: Some(schema),
+                title: title.clone(),
+                owner,
             },
         );
         out.push(Event::PermissionRequested {
@@ -1529,6 +1728,7 @@ impl AcpDriver {
             && self.permissions.remove(&request_id).is_some()
         {
             out.push(Event::PermissionResolved { request_id });
+            self.unblock(out);
             return;
         }
         if method != "session/update" {
@@ -1688,10 +1888,7 @@ impl AcpDriver {
             return;
         }
         self.open_turn(out);
-        let blocked = matches!(self.state, Some((RunState::Blocked { .. }, _)));
-        if !blocked || self.permissions.is_empty() {
-            self.set_state(RunState::Working { progress: None }, None, out);
-        }
+        self.rest(RunState::Working { progress: None }, None, out);
     }
 
     /// A compaction's progress, from `compaction_update` or opencode's
@@ -1703,7 +1900,7 @@ impl AcpDriver {
             return;
         }
         match status {
-            "in_progress" | "started" => self.set_state(
+            "in_progress" | "started" => self.rest(
                 RunState::Working { progress: None },
                 Some("Compacting".into()),
                 out,
@@ -1983,7 +2180,7 @@ impl AcpDriver {
                     return;
                 };
                 let id = id.as_str();
-                self.resolve_permissions_for(id, out);
+                self.resolve_permissions_for(id, update, out);
                 let before = self.reviewed(id);
                 if self.open_tools.contains(id) {
                     self.upgrade_to_subagent(id, update, Some(child.clone()), out);
@@ -2035,13 +2232,8 @@ impl AcpDriver {
         }
         if self.turn_open {
             self.working(out);
-        } else if matches!(self.state, Some((RunState::Blocked { .. }, _))) && self.permissions.is_empty() {
-            let rest = if self.background_runs.is_empty() {
-                RunState::Idle
-            } else {
-                RunState::Waiting
-            };
-            self.set_state(rest, None, out);
+        } else {
+            self.unblock(out);
         }
     }
 
@@ -2268,7 +2460,7 @@ impl AcpDriver {
             out.push(native("tool_call_update", update));
             return;
         };
-        self.resolve_permissions_for(id, out);
+        self.resolve_permissions_for(id, update, out);
         if self.on_detached_tool(id, update, out) || self.on_finished_tool(id, update, out) {
             return;
         }
@@ -2322,8 +2514,21 @@ impl AcpDriver {
 
     /// Progress on a tool call means its permission was answered, possibly
     /// by another client sharing this agent. Not a question: its tool call
-    /// runs on while it waits.
-    fn resolve_permissions_for(&mut self, id: &str, out: &mut Vec<Event>) {
+    /// runs on while it waits. Nor when the call moved to the background
+    /// (opencode: `rawOutput.metadata.jobID`): the job still waits for it.
+    fn resolve_permissions_for(&mut self, id: &str, update: &Value, out: &mut Vec<Event>) {
+        if is_final(update)
+            && update
+                .pointer("/rawOutput/metadata/jobID")
+                .is_some_and(Value::is_string)
+        {
+            for w in self.permissions.values_mut() {
+                if w.tool_call_id.as_deref() == Some(id) && matches!(w.owner, Owner::Turn) {
+                    w.owner = Owner::Job;
+                }
+            }
+            return;
+        }
         let answered: Vec<String> = self
             .permissions
             .iter()
@@ -2755,8 +2960,12 @@ impl Driver for AcpDriver {
     /// once nothing is waiting on the user and no tool call is running.
     fn quiet_after_ms(&self) -> Option<u64> {
         let woken = self.turn_open && !self.turn_running();
-        let held =
-            self.replaying || !self.heard || !self.permissions.is_empty() || !self.open_tools.is_empty();
+        let tools_run = if self.turn_running() {
+            !self.open_tools.is_empty()
+        } else {
+            !self.open_tools.is_subset(&self.background_tools)
+        };
+        let held = self.replaying || !self.heard || !self.permissions.is_empty() || tools_run;
         ((woken || !self.background_runs.is_empty()) && !held).then_some(WOKEN_TURN_QUIET_MS)
     }
 
@@ -2764,6 +2973,11 @@ impl Driver for AcpDriver {
         let mut out = Vec::new();
         if self.quiet_after_ms().is_none() {
             return out;
+        }
+        for id in std::mem::take(&mut self.background_tools) {
+            if self.open_tools.remove(&id) {
+                self.items.complete(id, Value::Null, &mut out);
+            }
         }
         self.finish_background_runs(&mut out);
         if self.turn_open && !self.turn_running() {
@@ -3008,8 +3222,11 @@ impl AcpDriver {
             Command::Interrupt => {
                 let sid = self.require_session()?;
                 // The spec requires answering open permission requests with
-                // `cancelled` once the client cancels.
-                for (_, wait) in std::mem::take(&mut self.permissions) {
+                // `cancelled` once the client cancels. Cancelling only stops
+                // the turn, so background work keeps its requests; if the
+                // agent stopped it too, it withdraws them.
+                for (request_id, wait) in self.take_turn_requests() {
+                    self.echoes.push(Event::PermissionResolved { request_id });
                     if wait.form.is_some() {
                         self.answer_form(wait.rpc_id, "cancel", None);
                     } else {
@@ -3086,6 +3303,18 @@ impl AcpDriver {
                     .permissions
                     .remove(&request_id)
                     .ok_or_else(|| DriverError::UnknownRequest(request_id.clone()))?;
+                if wait.form.is_none() && !wait.option_ids.is_empty() && !wait.option_ids.contains(&option_id)
+                {
+                    self.permissions.insert(request_id.clone(), wait);
+                    return Err(DriverError::InvalidOption(option_id));
+                }
+                // The state leaves `blocked` on the agent's next update,
+                // which may be long in coming from background work.
+                if self.in_background(&wait) {
+                    let mut out = std::mem::take(&mut self.echoes);
+                    self.unblock(&mut out);
+                    self.echoes = out;
+                }
                 if let Some(schema) = &wait.form {
                     match option_id.as_str() {
                         "decline" | "cancel" => self.answer_form(wait.rpc_id, &option_id, None),
@@ -3097,11 +3326,6 @@ impl AcpDriver {
                     }
                     return Ok(std::mem::take(&mut self.outgoing));
                 }
-                if !wait.option_ids.is_empty() && !wait.option_ids.contains(&option_id) {
-                    self.permissions.insert(request_id.clone(), wait);
-                    return Err(DriverError::InvalidOption(option_id));
-                }
-                // The state leaves `blocked` on the agent's next update.
                 self.answer_permission(
                     wait.rpc_id,
                     json!({ "outcome": "selected", "optionId": option_id }),
