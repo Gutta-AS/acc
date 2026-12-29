@@ -2115,6 +2115,110 @@ fn failed_prompt_shows_provider_status_and_retry_delay() {
 }
 
 #[test]
+fn reached_quota_says_so_and_when_it_resets() {
+    let mut d = ready_opencode(json!({}));
+    let error_message = |d: &mut AcpDriver, error: Value| {
+        let prompt = one(&d.command(Command::prompt("go")).expect("prompt"));
+        let events = feed(
+            d,
+            &[json!({ "jsonrpc": "2.0", "id": prompt["id"], "error": error })],
+        );
+        assert_eq!(events.last(), Some(&Event::TurnCompleted));
+        events
+            .iter()
+            .find_map(|e| match e {
+                Event::StateChanged(s) if s.state == RunState::Error => s.message.clone(),
+                _ => None,
+            })
+            .expect("error state")
+    };
+    // The frames opencode 2.6.7 sends (#73743), with and without a delay.
+    assert_eq!(
+        error_message(
+            &mut d,
+            json!({ "code": -32003, "message": "Weekly limit reached",
+                    "data": { "service": "session", "errorName": "provider.quota",
+                              "status": 429, "retryAfterMs": 3_600_000 } })
+        ),
+        "Quota reached: Weekly limit reached (429), retry in 1 h"
+    );
+    assert_eq!(
+        error_message(
+            &mut d,
+            json!({ "code": -32003, "message": "Monthly limit reached",
+                    "data": { "service": "session", "errorName": "provider.quota", "status": 429 } })
+        ),
+        "Quota reached: Monthly limit reached (429)"
+    );
+    // The quotas-and-limits RFD's shape.
+    assert_eq!(
+        error_message(
+            &mut d,
+            json!({ "code": -32003, "message": "5-hour limit reached",
+                    "data": { "poolId": "plan", "meterId": "five-hour",
+                              "resetsAt": "2026-10-06T18:00:00Z" } })
+        ),
+        "Quota reached: 5-hour limit reached, resets 2026-10-06 18:00 UTC"
+    );
+    // Every field is optional, and `null` means not reported.
+    assert_eq!(
+        error_message(
+            &mut d,
+            json!({ "code": -32003, "message": "Quota exceeded",
+                    "data": { "poolId": null, "meterId": null, "resetsAt": null } })
+        ),
+        "Quota exceeded"
+    );
+    assert_eq!(
+        error_message(&mut d, json!({ "code": -32003, "message": "Limit reached" })),
+        "Quota reached: Limit reached"
+    );
+}
+
+#[test]
+fn reached_quota_is_named_outside_a_prompt_too() {
+    let mut d = ready_opencode(json!({}));
+    let req = set_option(&mut d, OptionId::Model, "mock/mock-2");
+    let events = feed(
+        &mut d,
+        &[json!({ "jsonrpc": "2.0", "id": req["id"], "error": {
+            "code": -32003, "message": "Limit reached", "data": { "resetsAt": "2026-10-06T18:00:00Z" } } })],
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Notice { message }
+            if message.ends_with(": Quota reached: Limit reached, resets 2026-10-06 18:00 UTC"))),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn delays_and_reset_times_read_well() {
+    for (secs, want) in [
+        (60, "60 s"),
+        (119, "119 s"),
+        (120, "2 min"),
+        (121, "3 min"),
+        (3_541, "1 h"),
+        (5_400, "1 h 30 min"),
+        (604_800, "168 h"),
+    ] {
+        assert_eq!(delay(secs), want);
+    }
+    for (at, want) in [
+        ("2026-10-06T18:00:00Z", Some("2026-10-06 18:00 UTC")),
+        ("2026-10-06T18:00:00.123+00:00", Some("2026-10-06 18:00 UTC")),
+        ("2026-10-06T20:00:00+02:00", Some("2026-10-06 20:00 UTC+02:00")),
+        ("2026-10-06T18:00:00", None),
+        ("2026-10-06", None),
+        ("2026-10-06é18:00:00Z", None),
+        ("in a while, when it is ready", None),
+        ("", None),
+    ] {
+        assert_eq!(reset_time(at).as_deref(), want, "{at}");
+    }
+}
+
+#[test]
 fn opencode_tool_names_classify_its_calls() {
     let mut d = ready_opencode(json!({}));
     let events = feed(
