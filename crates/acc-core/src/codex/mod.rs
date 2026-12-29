@@ -14,7 +14,8 @@
 //! - State: `thread/status/changed` (idle / active with waiting flags /
 //!   systemError) plus `turn/started` and `turn/completed`.
 //! - Items: `item/started`, the `item/*/delta` notifications and
-//!   `item/completed`.
+//!   `item/completed`; `item/mcpToolCall/progress` (0.180) is the running
+//!   call's status message.
 //! - Permissions: `approvalsReviewer: "user"` on every thread, so approvals
 //!   reach ACC rather than Codex's automatic reviewer;
 //!   `item/commandExecution/requestApproval`,
@@ -30,7 +31,7 @@
 //!   `permissionProfile/list`. Changes ride on the next `turn/start`, where
 //!   Codex makes them sticky.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value, json};
 
@@ -167,6 +168,10 @@ pub struct CodexDriver {
     /// Each subagent thread's last agent message, its report to the parent.
     #[serde(default)]
     child_reports: HashMap<String, String>,
+    /// Running `mcpToolCall` items → the turn each belongs to, to clear
+    /// their status message when the turn ends without completing them.
+    #[serde(default)]
+    mcp_calls: BTreeMap<String, Option<String>>,
     /// Prompts sent before `thread/start` or `thread/resume` answered,
     /// flushed in order once the thread opens.
     queued_prompts: Vec<(String, Vec<Attachment>)>,
@@ -211,6 +216,7 @@ impl CodexDriver {
             child_threads: HashMap::new(),
             unclaimed_spawns: Vec::new(),
             child_reports: HashMap::new(),
+            mcp_calls: BTreeMap::new(),
             queued_prompts: Vec::new(),
             commands: Vec::new(),
             options: Vec::new(),
@@ -427,6 +433,7 @@ impl CodexDriver {
             return;
         };
         let Some(id) = owned(thread, "id") else { return };
+        self.end_mcp_calls(None, out);
         self.thread_id = Some(id.clone());
         self.turn_id = None;
         self.model = owned(result, "model").or_else(|| owned(thread, "model"));
@@ -476,6 +483,13 @@ impl CodexDriver {
     fn on_notification(&mut self, method: &str, v: &Value, raw: &str, out: &mut Vec<Event>) {
         let p = v.get("params").cloned().unwrap_or(Value::Null);
         let ours = str_at(&p, "threadId").is_none_or(|t| Some(t) == self.thread_id.as_deref());
+        if method == "turn/completed" {
+            // Any turn: a subagent's, or a stale one's late completion.
+            // Before the state changes, which settles the turn's items.
+            if let Some(turn) = p.pointer("/turn/id").and_then(Value::as_str) {
+                self.end_mcp_calls(Some(turn), out);
+            }
+        }
         match method {
             "thread/status/changed" if ours => {
                 let status = p.get("status").cloned().unwrap_or(Value::Null);
@@ -545,6 +559,9 @@ impl CodexDriver {
                     self.adopt_children(item);
                     let parent = self.parent_for(&p);
                     if let (Some(id), Some(kind)) = (owned(item, "id"), item_kind(item)) {
+                        if str_at(item, "type") == Some("mcpToolCall") {
+                            self.mcp_calls.insert(id.clone(), owned(&p, "turnId"));
+                        }
                         self.items.start(id.clone(), kind, parent, ext, out);
                         // User messages and some others have no delta stream.
                         if let Some(text) = initial_text(item) {
@@ -569,8 +586,18 @@ impl CodexDriver {
                     } else {
                         let mut native = item.clone();
                         drop_image_data(&mut native);
+                        self.mcp_calls.remove(&id);
                         self.items.complete(id, native, out);
                     }
+                }
+            }
+            // A late message must not mark a finished call as running.
+            "item/mcpToolCall/progress" => {
+                if let Some(id) = owned(&p, "itemId")
+                    && self.mcp_calls.contains_key(&id)
+                {
+                    let message = owned(&p, "message").filter(|m| !m.trim().is_empty());
+                    self.items.progress(id, message, out);
                 }
             }
             "item/agentMessage/delta"
@@ -723,7 +750,6 @@ impl CodexDriver {
             | "item/reasoning/summaryPartAdded"
             | "item/commandExecution/terminalInteraction"
             | "item/fileChange/patchUpdated"
-            | "item/mcpToolCall/progress"
             | "hook/started"
             | "hook/completed"
             | "mcpServer/startupStatus/updated"
@@ -744,6 +770,19 @@ impl CodexDriver {
             | "thread/environment/disconnected" => {}
             _ => out.push(Event::Unrecognized { raw: raw.to_owned() }),
         }
+    }
+
+    /// The MCP calls of `turn` (`None`: of every turn) no longer run,
+    /// completed or not: clears their status messages.
+    fn end_mcp_calls(&mut self, turn: Option<&str>, out: &mut Vec<Event>) {
+        let items = &mut self.items;
+        self.mcp_calls.retain(|id, of| {
+            let ended = turn.is_none() || of.as_deref() == turn;
+            if ended {
+                items.progress(id.as_str(), None, out);
+            }
+            !ended
+        });
     }
 
     /// Remembers which item spawned which thread, so the child thread's

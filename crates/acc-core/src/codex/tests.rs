@@ -1429,3 +1429,76 @@ fn thread_goal_is_set_and_cleared() {
     );
     assert!(other.is_empty());
 }
+
+/// `item/mcpToolCall/progress` in the 0.180 schema's shape:
+/// `{threadId, turnId, itemId, message}`.
+#[test]
+fn mcp_progress_shows_on_the_running_call_until_it_or_its_turn_ends() {
+    fn send(d: &mut CodexDriver, p: &mut crate::progress::Progress, v: Value) -> Vec<Event> {
+        let events = feed(d, v);
+        for e in &events {
+            p.apply(e, 1, false);
+        }
+        events
+    }
+    let item = |status: &str| {
+        json!({"type": "mcpToolCall", "id": "m1", "server": "ci", "tool": "deploy", "status": status,
+            "arguments": {"path": "app"}, "result": null, "error": null})
+    };
+    let start = |turn: &str| json!({"method": "item/started", "params": {"threadId": THREAD, "turnId": turn, "item": item("inProgress")}});
+    let message = |turn: &str, text: &str| {
+        json!({"method": "item/mcpToolCall/progress",
+            "params": {"threadId": THREAD, "turnId": turn, "itemId": "m1", "message": text}})
+    };
+    let turn_done = |turn: &str| {
+        json!({"method": "turn/completed", "params": {"threadId": THREAD,
+            "turn": {"id": turn, "status": "interrupted", "items": []}}})
+    };
+    let shown = |e: &Event| match e {
+        Event::ItemUpdated {
+            detail: ItemDetail::Tool { progress, .. },
+            ..
+        }
+        | Event::ItemCompleted {
+            detail: ItemDetail::Tool { progress, .. },
+            ..
+        } => progress.clone(),
+        other => panic!("{other:?}"),
+    };
+    let label = |p: &crate::progress::Progress| p.activity.current.as_ref().unwrap().label.clone();
+
+    let mut d = started();
+    let mut p = crate::progress::Progress::new();
+    // Unknown items have nothing to show it on.
+    assert!(send(&mut d, &mut p, message("t1", "early")).is_empty());
+
+    send(&mut d, &mut p, start("t1"));
+    assert_eq!(label(&p), "ci/deploy: app");
+    let events = send(&mut d, &mut p, message("t1", "Working"));
+    assert_eq!(shown(&events[0]).as_deref(), Some("Working"));
+    // The running calls survive a snapshot.
+    let mut d: CodexDriver = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+    let events = send(&mut d, &mut p, message("t1", "Waiting for input"));
+    assert_eq!(events.len(), 1);
+    assert_eq!(shown(&events[0]).as_deref(), Some("Waiting for input"));
+    assert_eq!(label(&p), "ci/deploy: Waiting for input");
+
+    let events = send(
+        &mut d,
+        &mut p,
+        json!({"method": "item/completed", "params": {"threadId": THREAD, "turnId": "t1", "item": item("completed")}}),
+    );
+    assert_eq!(shown(&events[0]), None);
+    assert!(send(&mut d, &mut p, message("t1", "late")).is_empty());
+
+    // An interrupted turn ends without `item/completed`; another turn's end
+    // leaves the call alone.
+    send(&mut d, &mut p, start("t2"));
+    send(&mut d, &mut p, message("t2", "Waiting for input"));
+    send(&mut d, &mut p, turn_done("t1"));
+    assert_eq!(label(&p), "ci/deploy: Waiting for input");
+    let events = send(&mut d, &mut p, turn_done("t2"));
+    assert_eq!(shown(&events[0]), None, "cleared before the state changes");
+    assert_eq!(label(&p), "ci/deploy: app");
+    assert!(send(&mut d, &mut p, message("t2", "late")).is_empty());
+}

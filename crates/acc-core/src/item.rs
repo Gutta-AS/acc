@@ -37,6 +37,11 @@ pub enum ItemDetail {
         /// Files the tool acts on, as the harness gave them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         paths: Vec<String>,
+        /// The latest status message of a call that is still running
+        /// ("Waiting for input"), where the harness sends one. `None` once
+        /// the call or its turn ended.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<String>,
     },
     Command {
         tool: String,
@@ -528,6 +533,7 @@ fn tool_of(name: &str, kind: ToolKind, input: &Value, output: Option<String>) ->
         input: input.clone(),
         output,
         paths: input_paths(input),
+        progress: None,
     }
 }
 
@@ -1112,6 +1118,7 @@ fn acp_mcp_call(ext: &Value, title: String, output: Option<String>) -> ItemDetai
         input,
         output,
         paths: Vec::new(),
+        progress: None,
     }
 }
 
@@ -1225,6 +1232,7 @@ fn acp(kind: ItemKind, ext: &Value, text: &str) -> ItemDetail {
         input,
         output,
         paths,
+        progress: None,
     }
 }
 
@@ -1275,6 +1283,9 @@ struct Tracked {
     text: String,
     /// Whether any text was streamed in.
     streamed: bool,
+    /// The running call's latest status message ([`ItemFeed::progress`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    progress: Option<String>,
 }
 
 impl ItemFeed {
@@ -1302,6 +1313,7 @@ impl ItemFeed {
             ext: Value::Null,
             text: String::new(),
             streamed: false,
+            progress: None,
         });
         tracked.kind = kind;
         if !is_message(kind) {
@@ -1339,11 +1351,33 @@ impl ItemFeed {
         out.push(Event::ItemUpdated { id, detail, native });
     }
 
+    /// The latest status message of a running tool call, or `None` when it
+    /// no longer has one. Items that never started, and clearing where
+    /// there is nothing to clear, emit nothing. The message is kept out of
+    /// the merged native JSON, which can't drop a key again.
+    pub fn progress(&mut self, id: impl Into<ItemId>, message: Option<String>, out: &mut Vec<Event>) {
+        let id = id.into();
+        let Some(t) = self.items.get_mut(&id) else { return };
+        if message.is_none() && t.progress.is_none() {
+            return;
+        }
+        t.progress = message;
+        let detail = self.view(&id);
+        out.push(Event::ItemUpdated {
+            id,
+            detail,
+            native: Value::Null,
+        });
+    }
+
     /// The item finished. Failed when the harness's JSON says so (an error
     /// flag, or a failed, declined or rejected status).
     pub fn complete(&mut self, id: impl Into<ItemId>, native: Value, out: &mut Vec<Event>) {
         let id = id.into();
         self.absorb(&id, &native);
+        if let Some(t) = self.items.get_mut(&id) {
+            t.progress = None;
+        }
         // Some harnesses only put a message's text in its completion.
         if let Some(t) = self.items.get_mut(&id)
             && is_message(t.kind)
@@ -1404,16 +1438,21 @@ impl ItemFeed {
                     ext: native.clone(),
                     text: String::new(),
                     streamed: false,
+                    progress: None,
                 },
             );
         }
     }
 
     fn view(&self, id: &str) -> ItemDetail {
-        match self.items.get(id) {
-            Some(t) => detail(self.harness, t.kind, &t.ext, &t.text),
-            None => ItemDetail::Text,
+        let Some(t) = self.items.get(id) else {
+            return ItemDetail::Text;
+        };
+        let mut detail = detail(self.harness, t.kind, &t.ext, &t.text);
+        if let ItemDetail::Tool { progress, .. } = &mut detail {
+            progress.clone_from(&t.progress);
         }
+        detail
     }
 }
 
@@ -1631,6 +1670,7 @@ mod tests {
                 input: json!({"path": "a"}),
                 output: Some("body".into()),
                 paths: vec!["a".into()],
+                progress: None,
             }
         );
     }
@@ -1647,6 +1687,7 @@ mod tests {
                 input: json!({"query": "rust 2024"}),
                 output: None,
                 paths: vec![],
+                progress: None,
             }
         );
         let ext = json!({"type": "imageView", "id": "iv1", "path": "/w/a.png",

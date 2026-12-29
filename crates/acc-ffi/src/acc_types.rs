@@ -672,6 +672,8 @@ pub enum AccItemDetail {
         output: Option<String>,
         /// Files the tool acts on.
         paths: Vec<String>,
+        /// The latest status message of a call that is still running.
+        progress: Option<String>,
     },
     Command {
         tool: String,
@@ -735,6 +737,7 @@ impl From<ItemDetail> for AccItemDetail {
                 input,
                 output,
                 paths,
+                progress,
             } => Self::Tool {
                 tool,
                 kind: kind.into(),
@@ -742,6 +745,7 @@ impl From<ItemDetail> for AccItemDetail {
                 input_json: json(&input),
                 output,
                 paths,
+                progress,
             },
             ItemDetail::Command {
                 tool,

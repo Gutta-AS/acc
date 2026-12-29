@@ -79,6 +79,8 @@ export type ItemDetail =
       input: unknown;
       output: string | null;
       paths?: string[];
+      /** The latest status message of a call that is still running. */
+      progress?: string;
     }
   | { type: "command"; tool: string; command: string; cwd: string | null; output: string; exit_code: number | null }
   | { type: "file_change"; tool: string; files: FileDiff[] }

@@ -199,7 +199,7 @@ both ends are known. The detail is the same shape on every harness:
 | Detail | Carries |
 |---|---|
 | `Text` | messages and reasoning; the content arrives only as `ItemDelta`s |
-| `Tool` | `tool` (the harness's own name), `kind` (ACC's `ToolKind`: shell, edit, read, fetch, mcp, other), a one-line `title`, the tool's arguments as `input`, `output`, and the `paths` it acts on |
+| `Tool` | `tool` (the harness's own name), `kind` (ACC's `ToolKind`: shell, edit, read, fetch, mcp, other), a one-line `title`, the tool's arguments as `input`, `output`, the `paths` it acts on, and a running call's latest status message as `progress` (Codex's `item/mcpToolCall/progress`; cleared when the call or its turn ends) |
 | `Command` | `tool`, the command line, `cwd`, output and exit code |
 | `FileChange` | `tool` and structured diffs (`FileDiff` with hunks) |
 | `Subagent` | `tool`, agent type, task, child conversation id, status, report, model, and `background` |
@@ -230,7 +230,7 @@ yet passes through as `Event::Native`.
 keeps the main plan (latest wins; an empty list clears it), each running subagent's plan (dropped
 when the subagent finishes), the goal, and `Activity`: turns begun, actions (tool calls, commands,
 file changes, subagent runs) finished and failed, the newest running item of the main
-conversation as a one-line label, when the running turn began, and when the session last did
+conversation as a one-line label (a tool's `progress` message when it has one), when the running turn began, and when the session last did
 anything, from which an embedder tells a stalled turn from a busy one. `counts()`, `percent()` and
 `current_step()` (the first entry in progress, else the first pending) read the main plan. Both
 `session::Session` and `live::Session` fold it after the transcript and hand it out as

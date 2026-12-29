@@ -90,8 +90,9 @@ pub struct Activity {
 pub struct CurrentItem {
     pub id: ItemId,
     pub kind: ItemKind,
-    /// What it is doing: the command, the tool and what it acts on, the
-    /// files changed, the subagent's task, or "Thinking" / "Writing".
+    /// What it is doing: the command, the tool and its latest status
+    /// message (else what it acts on), the files changed, the subagent's
+    /// task, or "Thinking" / "Writing".
     pub label: String,
 }
 
@@ -321,6 +322,11 @@ fn is_action(kind: ItemKind) -> bool {
 /// One line saying what an item is doing.
 pub fn label(kind: ItemKind, detail: &ItemDetail) -> String {
     let text = match detail {
+        ItemDetail::Tool {
+            tool,
+            progress: Some(progress),
+            ..
+        } => format!("{tool}: {progress}"),
         ItemDetail::Tool { tool, title, .. } if title.trim().is_empty() => tool.clone(),
         ItemDetail::Tool { tool, title, .. } => format!("{tool}: {title}"),
         ItemDetail::Command { command, .. } => command.clone(),
