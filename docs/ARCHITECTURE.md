@@ -3,7 +3,7 @@
 ## Goals and constraints
 
 - Control, observe and configure **CLI/TUI** agent harnesses: Claude Code, Codex, Cursor Agent,
-  Copilot CLI, pi, opencode, Antigravity CLI. IDE integrations are out of scope for now.
+  Copilot CLI, pi, opencode, Antigravity CLI, Mistral Vibe. IDE integrations are out of scope for now.
 - Embed natively on iOS and Android, and run on web and desktop. **Performance and stability** are
   the top criteria.
 - **Install nothing on hosts.** A phone (for example an iOS SSH app embedding ACC) must be able to
@@ -60,6 +60,7 @@ the split ever needs to be stronger than a feature.
 | pi | `--mode rpc` |
 | opencode | ACP (`opencode acp`) |
 | Antigravity CLI | ACP (`agy acp`) |
+| Mistral Vibe | ACP (`vibe-acp`) |
 
 ACC drives whatever version is installed. `Harness::tested_versions` is the range each driver was
 run against (live, or the recordings under `tests/fixtures`), and `parse_probe` grades each
@@ -103,6 +104,7 @@ either result:
 | Copilot | ACP `session/cancel` | keeps running: cancel stops only the active turn, and background tasks and shell commands go on (Copilot CLI 1.0.106+, ACP v2's foreground-only cancel) |
 | opencode | ACP `session/cancel` | not confirmed by a recording (opencode 2.3 runs subagents and timed-out shells in the background) |
 | Antigravity | ACP `session/cancel` | stopped: cancelling a prompt or closing the session stops its subagents and background tasks, such as dev servers (agy 1.5.10+; earlier versions left them running) |
+| Mistral Vibe | ACP `session/cancel` | not confirmed by a recording |
 
 A background subagent that keeps running stays `Running` in the transcript (see **Items**).
 
@@ -129,7 +131,7 @@ as the user's own instruction, permission decisions included. The other harnesse
 mark and get a plain prompt. The CLI's own synthetic messages stay out of the transcript, but
 the echo of a relayed prompt shows as a user message (matched by text).
 
-### ACP driver (Cursor, Copilot, opencode, Antigravity)
+### ACP driver (Cursor, Copilot, opencode, Antigravity, Mistral Vibe)
 
 `acc_core::acp::AcpDriver` speaks ACP protocol version 1 (schema 1.29, `@agentclientprotocol/sdk` 2.2.0). It
 sends `initialize`, then opens the session itself (`session/new`, or `session/load` / `session/resume`
@@ -144,8 +146,8 @@ question tool) are `BlockKind::Question` requests whose `native` carries the for
 `questions`; `$/cancel_request` withdraws a waiting permission or question. A cost in a unit other
 than dollars (Copilot's AI Credits) is `Usage::other_cost`, never summed with `cost_usd`. Request ids carry a per-client tag, and `Start::Attach` lets a second
 client (or a reconnect) adopt a running agent from its log, reading other clients' responses by shape.
-Recorded Copilot 1.0.95 and 1.0.127, opencode 1.18.35, Cursor 2026.10.01 and Antigravity 1.5.25 and
-1.5.31 sessions (and a signed-out Grok Build 2.0.21 handshake) under
+Recorded Copilot 1.0.95 and 1.0.127, opencode 1.18.35, Cursor 2026.10.01, Antigravity 1.5.25 and
+1.5.31, and Mistral Vibe 3.2.7 sessions (and a signed-out Grok Build 2.0.21 handshake) under
 `crates/acc-core/tests/fixtures/acp` are replayed in CI. `acc run <harness> [cwd]` drives any harness
 through its driver for spikes, locally or detached on a host with `--ssh` (`acc acp` is the same for
 ACP harnesses). A prompt sent before the driver has a session (`AcpDriver` before
@@ -669,8 +671,8 @@ the Mac and on any SSH host alike. Skills live once in a store, `~/.agents/skill
 (or `<project>/.agents/skills`, the layout the `skills` CLI uses), and a harness has one when its
 skills directory holds a relative symlink to the store entry (`~/.claude/skills`, `~/.codex/skills`,
 `~/.cursor/skills`, `~/.copilot/skills`, `~/.config/opencode/skills`) or when it reads the store
-itself (pi and Antigravity, which also have `~/.pi/agent/skills` and `~/.gemini/skills`, and every
-harness but Claude in a project). `skills::list_script` prints the store (each
+itself (pi, Antigravity and Mistral Vibe, which also have `~/.pi/agent/skills`, `~/.gemini/skills` and
+`~/.vibe/skills`, and every harness but Claude in a project). `skills::list_script` prints the store (each
 skill's front matter and files, the lock file) and every harness's directory, and `parse_listing`
 turns that into skills with a `LinkState` per harness (linked, native, missing, or foreign when a
 real directory or another symlink is in the way) and the skills living only inside a harness's
@@ -685,8 +687,9 @@ order and the unrelated state those files carry survive. `mcp::write_script` wri
 after a copy to `~/.acc/backups/`. Claude (`~/.claude.json`, `.mcp.json`, `type: stdio/http/sse`),
 Codex (`[mcp_servers.<name>]`), Cursor (`mcp.json`, `url`, `disabled`), Copilot
 (`mcp-config.json`, `type: local`, `tools`), opencode (`opencode.json(c)`, `mcp`, `command` as an
-array, `enabled`), pi (`~/.pi/agent/mcp.json`, `.pi/mcp.json`, `enabled`, no SSE) and Antigravity
-(`~/.gemini/config/mcp_config.json` only, `serverUrl`, `disabled`, no SSE); Claude's and
+array, `enabled`), pi (`~/.pi/agent/mcp.json`, `.pi/mcp.json`, `enabled`, no SSE), Antigravity
+(`~/.gemini/config/mcp_config.json` only, `serverUrl`, `disabled`, no SSE) and Mistral Vibe
+(`~/.vibe/config.toml`, `.vibe/config.toml`, `[[mcp_servers]]`, `disabled`, no SSE); Claude's and
 Copilot's files can't keep a disabled server, so `set_enabled` is `Unsupported` there.
 
 **Accounts.** `acc-accounts` owns sign-in, beside the core and in the same script-plus-pure-function
@@ -719,8 +722,8 @@ status script to confirm.
 
 *Profiles.* A profile is a config directory per harness and name, `~/.acc/a/<harness>/<name>/`
 (`harness::profile_dir`), selected with the harness's own variable (`Harness::config_dir_env`:
-`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CURSOR_CONFIG_DIR`, `COPILOT_HOME`, `PI_CODING_AGENT_DIR`;
-opencode and Antigravity have none known, so they are `Unsupported`). `profile::create_script`
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CURSOR_CONFIG_DIR`, `COPILOT_HOME`, `PI_CODING_AGENT_DIR`,
+`VIBE_HOME`; opencode and Antigravity have none known, so they are `Unsupported`). `profile::create_script`
 symlinks every entry of the default home into it except the login files (Claude `.credentials.json`
 and `.claude.json`, Codex and pi `auth.json`, Cursor `auth.json` and `cli-config.json`, Copilot
 `config.json`), so instructions, settings, skills and native sessions stay shared, which also keeps

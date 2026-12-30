@@ -36,7 +36,7 @@ enum TopCmd {
     Accounts(accounts::AccountsArgs),
     /// Drive any harness through `acc_core::session::Session` (local detached or --ssh).
     Run(Box<run::RunArgs>),
-    /// Alias for `acc run` restricted to native ACP harnesses (cursor, copilot, opencode, agy).
+    /// Alias for `acc run` restricted to native ACP harnesses (cursor, copilot, opencode, agy, vibe).
     Acp(Box<run::RunArgs>),
     /// Manage detached sessions (list, status, stop, kill, remove, prune, revive, logs, send, snapshot, transcript, tui).
     Sessions(sessions::SessionsArgs),
