@@ -3833,6 +3833,44 @@ fn vibe_applies_startup_permission_and_agent_config_options() {
 }
 
 #[test]
+fn vibe_does_not_resend_launch_model_via_set_config_option() {
+    let mut cfg = AcpConfig::new("/proj", Start::New);
+    cfg.model = Some("mistral-5-nano".into());
+    let mut d = AcpDriver::new(Harness::Vibe, cfg);
+    let init = one(&d.handshake());
+    let _ = feed(
+        &mut d,
+        &[result(
+            init["id"].as_str().unwrap(),
+            json!({
+                "protocolVersion": 1,
+                "agentInfo": { "name": "@mistralai/mistral-vibe", "version": "3.2.7" }
+            }),
+        )],
+    );
+    let new_req = one(&d.poll_transmit());
+    let _ = feed(
+        &mut d,
+        &[result(
+            new_req["id"].as_str().unwrap(),
+            json!({
+                "sessionId": "v1",
+                "configOptions": [
+                    {
+                        "id": "model", "name": "Model", "category": "model", "type": "select",
+                        "currentValue": "mistral-5-0-nano",
+                        "options": [
+                            { "value": "mistral-5-0-nano", "name": "Mistral 5 Nano" }
+                        ]
+                    }
+                ]
+            }),
+        )],
+    );
+    assert!(sent(&d.poll_transmit()).is_empty());
+}
+
+#[test]
 fn prompt_while_fork_is_in_flight_waits_for_the_forked_session() {
     let mut d = AcpDriver::new(Harness::Vibe, AcpConfig::new("/proj", Start::New));
     let init = one(&d.handshake());

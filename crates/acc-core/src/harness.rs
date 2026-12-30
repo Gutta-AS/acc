@@ -515,9 +515,14 @@ pub fn acp_launch_spec(
                 args.push("--dangerously-skip-permissions".into());
             }
         }
-        // vibe: separate `vibe-acp` binary; model, mode/approval policy,
-        // thinking level and agent are session-level config options.
+        // vibe: separate `vibe-acp` binary; `vibe-acp` rejects per-session
+        // `session/set_config_option` model switches when its active model is
+        // fixed by config, so pass a launch model through `VIBE_ACTIVE_MODEL`.
+        // Mode/approval policy, thinking level and agent stay session-level.
         Harness::Vibe => {
+            if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
+                env.push(("VIBE_ACTIVE_MODEL".to_owned(), m.to_owned()));
+            }
             return LaunchSpec {
                 program: "vibe-acp".to_owned(),
                 args,
@@ -753,6 +758,14 @@ mod tests {
         assert_eq!(
             (vibe.program.as_str(), vibe.args),
             ("vibe-acp", Vec::<String>::new())
+        );
+        assert!(vibe.env.is_empty());
+
+        let vibe_model = acp_launch_spec(Harness::Vibe, Some("mistral-5-nano"), None, None);
+        assert_eq!(vibe_model.program, "vibe-acp");
+        assert_eq!(
+            vibe_model.env,
+            vec![("VIBE_ACTIVE_MODEL".to_owned(), "mistral-5-nano".to_owned())]
         );
     }
 

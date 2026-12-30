@@ -230,10 +230,23 @@ impl SessionDir {
         // named FIFO which fires as EOF once 16 KiB sit buffered. An
         // anonymous `pipe(2)` avoids both; `exit.tmp` is moved into place
         // only after `cat` has flushed every trailing byte to `out.ndjson`.
+        // Also auto-select Vibe's file token store (`VIBE_TOKEN_STORE=file`)
+        // when `oidc_tokens.json` exists in `VIBE_HOME` and the caller didn't
+        // pin a store, so sandboxed/SSH sessions don't need macOS Keychain
+        // write access to refresh rotating OIDC tokens.
         let wrapper = if needs_stdout_pipe(spec) {
+            let vibe_home = spec
+                .env
+                .iter()
+                .find(|(k, _)| k == "VIBE_HOME")
+                .map(|(_, v)| quote_path(v))
+                .unwrap_or_else(|| "\"${VIBE_HOME:-$HOME/.vibe}\"".to_owned());
+            let vibe_store = format!(
+                "[ -z \"${{VIBE_TOKEN_STORE:-}}\" ] && [ -f {vibe_home}/oidc_tokens.json ] && export VIBE_TOKEN_STORE=file; "
+            );
             format!(
                 "cd {cwd} 2>>\"$0/err\" || {{ echo {EXIT_NO_CWD} >\"$0/exit\"; exit 1; }}; \
-                 {tee}{setup}( {run} <>\"$0/in\" {stderr} & \
+                 {vibe_store}{tee}{setup}( {run} <>\"$0/in\" {stderr} & \
                  echo $! >\"$0/pid\"; wait $!; echo $? >\"$0/exit.tmp\" ) \
                  | cat >>\"$0/out.ndjson\"; mv -f \"$0/exit.tmp\" \"$0/exit\"",
                 cwd = quote_path(cwd),
@@ -1841,5 +1854,30 @@ mod sh_tests {
         assert!(got_b == short.as_bytes(), "the short lines came apart");
         assert_eq!(ka, Some(long.len() as u64));
         assert_eq!(kb, Some(short.len() as u64));
+    }
+
+    #[test]
+    fn vibe_launch_auto_selects_file_token_store_when_present() {
+        let dir = SessionDir::new("s1").unwrap();
+        let spec = crate::harness::Harness::Vibe.launch(None);
+        let script = dir.launch_script(&spec, "/tmp");
+        assert!(
+            script.contains(r#"[ -z "${VIBE_TOKEN_STORE:-}" ] && [ -f "${VIBE_HOME:-$HOME/.vibe}"/oidc_tokens.json ] && export VIBE_TOKEN_STORE=file"#),
+            "{script}"
+        );
+
+        let mut profile_spec = crate::harness::Harness::Vibe.launch(None);
+        profile_spec
+            .env
+            .push(("VIBE_HOME".into(), "~/.acc/accounts/vibe/work".into()));
+        let profile_script = dir.launch_script(&profile_spec, "/tmp");
+        assert!(
+            profile_script.contains("oidc_tokens.json ] && export VIBE_TOKEN_STORE=file"),
+            "{profile_script}"
+        );
+        assert!(
+            profile_script.contains(r#""$HOME"/.acc/accounts/vibe/work/oidc_tokens.json"#),
+            "{profile_script}"
+        );
     }
 }
