@@ -2912,6 +2912,11 @@ fn system_prompt_rides_on_fork_and_antigravity_meta_counts() {
     assert_eq!(fork["method"], "session/fork");
     assert_eq!(fork["params"]["sessionId"], "s1");
     assert_eq!(fork["params"]["systemPrompt"]["mode"], "append");
+    feed(
+        &mut d,
+        &[result(fork["id"].clone(), antigravity_session("s2", "default"))],
+    );
+    let _ = d.poll_transmit();
     // The prompt itself carries nothing extra.
     let prompt = one(&d.command(Command::prompt("hi")).expect("prompt"));
     assert_eq!(prompt["params"]["prompt"][0]["text"], "hi");
@@ -3768,4 +3773,103 @@ fn a_session_lost_while_open_is_reported_as_not_found() {
         }]
     );
     assert_eq!(d.failure(), None);
+}
+
+#[test]
+fn vibe_applies_startup_permission_and_agent_config_options() {
+    let mut cfg = AcpConfig::new("/proj", Start::New);
+    cfg.permission = Some("yolo".into());
+    cfg.agent = Some("reviewer".into());
+    let mut d = AcpDriver::new(Harness::Vibe, cfg);
+    let init = one(&d.handshake());
+    let _ = feed(
+        &mut d,
+        &[result(
+            init["id"].as_str().unwrap(),
+            json!({
+                "protocolVersion": 1,
+                "agentCapabilities": { "loadSession": true, "sessionCapabilities": { "fork": {} } },
+                "agentInfo": { "name": "@mistralai/mistral-vibe", "version": "3.2.7" }
+            }),
+        )],
+    );
+    let new_req = one(&d.poll_transmit());
+    let _ = feed(
+        &mut d,
+        &[result(
+            new_req["id"].as_str().unwrap(),
+            json!({
+                "sessionId": "v1",
+                "configOptions": [
+                    {
+                        "id": "mode", "name": "Session Mode", "category": "mode", "type": "select",
+                        "currentValue": "accept-edits",
+                        "options": [
+                            { "value": "ask", "name": "Ask" },
+                            { "value": "accept-edits", "name": "Accept Edits" },
+                            { "value": "auto-approve", "name": "Auto Approve" }
+                        ]
+                    },
+                    {
+                        "id": "agent", "name": "Agent", "type": "select",
+                        "currentValue": "default",
+                        "options": [
+                            { "value": "default", "name": "Default" },
+                            { "value": "reviewer", "name": "Reviewer" }
+                        ]
+                    }
+                ]
+            }),
+        )],
+    );
+    let msgs = sent(&d.poll_transmit());
+    assert_eq!(msgs.len(), 2, "{msgs:#?}");
+    assert_eq!(msgs[0]["method"], "session/set_config_option");
+    assert_eq!(msgs[0]["params"]["configId"], "mode");
+    assert_eq!(msgs[0]["params"]["value"], "auto-approve");
+    assert_eq!(msgs[1]["method"], "session/set_config_option");
+    assert_eq!(msgs[1]["params"]["configId"], "agent");
+    assert_eq!(msgs[1]["params"]["value"], "reviewer");
+}
+
+#[test]
+fn prompt_while_fork_is_in_flight_waits_for_the_forked_session() {
+    let mut d = AcpDriver::new(Harness::Vibe, AcpConfig::new("/proj", Start::New));
+    let init = one(&d.handshake());
+    let _ = feed(
+        &mut d,
+        &[result(
+            init["id"].as_str().unwrap(),
+            json!({
+                "protocolVersion": 1,
+                "agentCapabilities": { "sessionCapabilities": { "fork": {} } }
+            }),
+        )],
+    );
+    let new_req = one(&d.poll_transmit());
+    let _ = feed(
+        &mut d,
+        &[result(
+            new_req["id"].as_str().unwrap(),
+            json!({ "sessionId": "s1" }),
+        )],
+    );
+    let _ = d.poll_transmit();
+
+    let fork_req = one(&d.command(Command::Fork).unwrap());
+    assert_eq!(fork_req["method"], "session/fork");
+    // A prompt sent before `session/fork` replies is queued, not sent to `s1`.
+    let immediate = d.command(Command::prompt("after fork")).unwrap();
+    assert!(immediate.is_empty(), "must queue until fork opens");
+
+    let _ = feed(
+        &mut d,
+        &[result(
+            fork_req["id"].as_str().unwrap(),
+            json!({ "sessionId": "s2" }),
+        )],
+    );
+    let flushed = one(&d.poll_transmit());
+    assert_eq!(flushed["method"], "session/prompt");
+    assert_eq!(flushed["params"]["sessionId"], "s2");
 }

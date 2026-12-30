@@ -17,6 +17,8 @@ pub enum Harness {
     Opencode,
     /// Google Antigravity CLI (`agy`).
     Antigravity,
+    /// Mistral Vibe (`vibe` / `vibe-acp`).
+    Vibe,
 }
 
 /// The wire protocol a driver speaks to a harness.
@@ -99,7 +101,7 @@ impl Launcher {
 }
 
 impl Harness {
-    pub const ALL: [Harness; 7] = [
+    pub const ALL: [Harness; 8] = [
         Harness::Claude,
         Harness::Codex,
         Harness::Cursor,
@@ -107,6 +109,7 @@ impl Harness {
         Harness::Pi,
         Harness::Opencode,
         Harness::Antigravity,
+        Harness::Vibe,
     ];
 
     /// Executable name looked up on the host's `PATH` (via the login shell).
@@ -119,6 +122,7 @@ impl Harness {
             Harness::Pi => "pi",
             Harness::Opencode => "opencode",
             Harness::Antigravity => "agy",
+            Harness::Vibe => "vibe",
         }
     }
 
@@ -136,6 +140,7 @@ impl Harness {
             Harness::Pi => &["pi"],
             Harness::Opencode => &["opencode"],
             Harness::Antigravity => &["agy"],
+            Harness::Vibe => &["vibe", "vibe-acp"],
         }
     }
 
@@ -149,6 +154,7 @@ impl Harness {
             Harness::Pi => "pi",
             Harness::Opencode => "opencode",
             Harness::Antigravity => "antigravity",
+            Harness::Vibe => "vibe",
         }
     }
 
@@ -162,6 +168,7 @@ impl Harness {
             Harness::Pi => "pi",
             Harness::Opencode => "opencode",
             Harness::Antigravity => "Antigravity CLI",
+            Harness::Vibe => "Mistral Vibe",
         }
     }
 
@@ -169,7 +176,7 @@ impl Harness {
     pub fn native_acp(self) -> bool {
         matches!(
             self,
-            Harness::Cursor | Harness::Copilot | Harness::Opencode | Harness::Antigravity
+            Harness::Cursor | Harness::Copilot | Harness::Opencode | Harness::Antigravity | Harness::Vibe
         )
     }
 
@@ -178,7 +185,9 @@ impl Harness {
         match self {
             Harness::Claude => Protocol::ClaudeStreamJson,
             Harness::Codex => Protocol::CodexAppServer,
-            Harness::Cursor | Harness::Copilot | Harness::Opencode | Harness::Antigravity => Protocol::Acp,
+            Harness::Cursor | Harness::Copilot | Harness::Opencode | Harness::Antigravity | Harness::Vibe => {
+                Protocol::Acp
+            }
             Harness::Pi => Protocol::PiRpc,
         }
     }
@@ -236,7 +245,11 @@ impl Harness {
                 }
                 (a, vec![("PI_PROGRAM_STATUS".into(), "1".into())])
             }
-            h @ (Harness::Cursor | Harness::Copilot | Harness::Opencode | Harness::Antigravity) => {
+            h @ (Harness::Cursor
+            | Harness::Copilot
+            | Harness::Opencode
+            | Harness::Antigravity
+            | Harness::Vibe) => {
                 return acp_launch_spec(h, None, None, None);
             }
         };
@@ -260,6 +273,7 @@ impl Harness {
             Harness::Cursor => Some("CURSOR_CONFIG_DIR"),
             Harness::Copilot => Some("COPILOT_HOME"),
             Harness::Pi => Some("PI_CODING_AGENT_DIR"),
+            Harness::Vibe => Some("VIBE_HOME"),
             Harness::Opencode | Harness::Antigravity => None,
         }
     }
@@ -282,6 +296,7 @@ impl Harness {
             Harness::Opencode => ("1.18.30", "2.2.4"),
             // agy gained `agy acp` in 1.5.0; recorded against 1.5.25 and 1.5.31.
             Harness::Antigravity => ("1.5.0", "1.5.31"),
+            Harness::Vibe => ("3.2.7", "3.2.7"),
         }
     }
 
@@ -499,6 +514,17 @@ pub fn acp_launch_spec(
             if antigravity_skip_permissions(permission) {
                 args.push("--dangerously-skip-permissions".into());
             }
+        }
+        // vibe: separate `vibe-acp` binary; model, mode/approval policy,
+        // thinking level and agent are session-level config options.
+        Harness::Vibe => {
+            return LaunchSpec {
+                program: "vibe-acp".to_owned(),
+                args,
+                env,
+                protocol: Protocol::Acp,
+                sandbox: None,
+            };
         }
         _ => args.push("acp".into()),
     }
@@ -723,6 +749,11 @@ mod tests {
         assert_eq!(Harness::Opencode.launch(None).args, ["acp"]);
         let agy = Harness::Antigravity.launch(None);
         assert_eq!((agy.program.as_str(), agy.args), ("agy", vec!["acp".to_owned()]));
+        let vibe = Harness::Vibe.launch(None);
+        assert_eq!(
+            (vibe.program.as_str(), vibe.args),
+            ("vibe-acp", Vec::<String>::new())
+        );
     }
 
     #[test]
@@ -803,6 +834,10 @@ mod tests {
             profile_dir(Harness::Codex, "work").as_deref(),
             Some("~/.acc/a/codex/work")
         );
+        assert_eq!(
+            profile_dir(Harness::Vibe, "work").as_deref(),
+            Some("~/.acc/a/vibe/work")
+        );
         assert_eq!(profile_dir(Harness::Codex, "../x"), None);
         assert_eq!(profile_dir(Harness::Codex, ".hidden"), None);
         assert_eq!(profile_dir(Harness::Antigravity, "work"), None);
@@ -811,7 +846,7 @@ mod tests {
                 .iter()
                 .filter(|h| h.config_dir_env().is_some())
                 .count()
-                == 5
+                == 6
         );
     }
 }

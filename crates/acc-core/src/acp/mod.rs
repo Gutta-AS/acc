@@ -2666,6 +2666,16 @@ fn normalize_permission(harness: Harness, raw: &str) -> String {
             "accept-edits" | "accept_edits" | "acceptedits" | "edits" => "accept-edits".into(),
             _ => "default".into(),
         },
+        // Mistral Vibe's approval policies (`ask`, `accept-edits`,
+        // `smart-approve`, `auto-approve`), exposed as ACP mode config options.
+        Harness::Vibe => match p.as_str() {
+            "auto-approve" | "auto_approve" | "yolo" | "force" | "unrestricted" | "run-everything"
+            | "bypass" | "bypasspermissions" | "allow-all" | "allow_all" => "auto-approve".into(),
+            "smart-approve" | "smart_approve" | "smart" | "auto" => "smart-approve".into(),
+            "accept-edits" | "accept_edits" | "acceptedits" | "edits" => "accept-edits".into(),
+            "ask" | "default" => "ask".into(),
+            _ => raw.to_owned(),
+        },
         _ => raw.to_owned(),
     }
 }
@@ -2895,6 +2905,9 @@ impl AcpDriver {
         if self.harness == Harness::Antigravity {
             return self.apply_antigravity_mode();
         }
+        if self.harness == Harness::Vibe {
+            return self.apply_vibe_startup();
+        }
         if self.harness != Harness::Copilot {
             return Vec::new();
         }
@@ -2937,6 +2950,49 @@ impl AcpDriver {
             return Vec::new();
         }
         self.set_option(OptionId::Mode, want).unwrap_or_default()
+    }
+
+    /// Mistral Vibe exposes approval policy as ACP `mode` (`ask`,
+    /// `accept-edits`, `smart-approve`, `auto-approve`) and custom agents as
+    /// the `agent` config option. Honour any launch `permission` / `agent`
+    /// once the session opens.
+    fn apply_vibe_startup(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(raw) = self.cfg.permission.clone() {
+            let want = normalize_permission(self.harness, &raw);
+            let apply = self
+                .opts
+                .defs
+                .iter()
+                .find(|d| d.id == OptionId::Mode)
+                .is_some_and(|def| {
+                    def.current.as_deref() != Some(want.as_str()) && def.values.contains(&want)
+                });
+            if apply && let Ok(bytes) = self.set_option(OptionId::Mode, want) {
+                out.extend(bytes);
+            }
+        }
+        if let Some(agent) = self
+            .cfg
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_owned)
+        {
+            let apply = self.opts.config.iter().any(|opt| {
+                opt.id == "agent"
+                    && matches!(
+                        &opt.value,
+                        ConfigValue::Select { current, choices }
+                            if current != &agent && choices.iter().any(|(v, _)| v == &agent)
+                    )
+            });
+            if apply && let Ok(bytes) = self.set_config("agent", &agent) {
+                out.extend(bytes);
+            }
+        }
+        out
     }
 
     fn set_option(&mut self, id: OptionId, value: String) -> Result<Vec<u8>, DriverError> {
@@ -2997,9 +3053,14 @@ impl AcpDriver {
             } => {
                 validate_attachments(&attachments)?;
                 // No session yet (still handshaking, opening, or waiting on
-                // auth): hold the prompt instead of dropping it, and send it
-                // the moment a session opens.
-                if self.session_id.is_none() && self.phase != Phase::Failed {
+                // auth), or a new/forked session is opening: hold the prompt
+                // instead of dropping it or sending it to the old session,
+                // and flush it the moment the new session opens.
+                let opening = self
+                    .pending
+                    .values()
+                    .any(|p| matches!(p, Pending::NewSession | Pending::Fork));
+                if (self.session_id.is_none() || opening) && self.phase != Phase::Failed {
                     self.queued_prompts.push((text, attachments));
                     return Ok(Vec::new());
                 }

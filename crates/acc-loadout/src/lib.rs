@@ -99,10 +99,14 @@ fn codex_home() -> &'static str {
     "\"${CODEX_HOME:-$HOME/.codex}\""
 }
 
+fn vibe_home() -> &'static str {
+    "\"${VIBE_HOME:-$HOME/.vibe}\""
+}
+
 /// Where `harness` reads skills at `scope`, or `None` when it has no such
-/// directory there. Codex, Cursor, Copilot, opencode and Antigravity read a
-/// project's `.agents/skills` directly, and pi and Antigravity (1.5.16+)
-/// read `~/.agents/skills` too.
+/// directory there. Codex, Cursor, Copilot, opencode, Antigravity and Vibe
+/// read a project's `.agents/skills` directly, and pi, Antigravity (1.5.16+)
+/// and Vibe read `~/.agents/skills` too.
 pub fn skill_place(harness: Harness, scope: &Scope) -> Option<SkillPlace> {
     let own = |dir: String| SkillPlace { dir, native: false };
     let place = match scope {
@@ -118,6 +122,10 @@ pub fn skill_place(harness: Harness, scope: &Scope) -> Option<SkillPlace> {
             },
             Harness::Pi => SkillPlace {
                 dir: "\"$HOME\"/.pi/agent/skills".into(),
+                native: true,
+            },
+            Harness::Vibe => SkillPlace {
+                dir: format!("{}/skills", vibe_home()),
                 native: true,
             },
         },
@@ -136,6 +144,10 @@ pub fn skill_place(harness: Harness, scope: &Scope) -> Option<SkillPlace> {
                 },
                 Harness::Pi => SkillPlace {
                     dir: format!("{}/.pi/skills", scope.base()),
+                    native: true,
+                },
+                Harness::Vibe => SkillPlace {
+                    dir: format!("{}/.vibe/skills", scope.base()),
                     native: true,
                 },
             }
@@ -157,12 +169,14 @@ pub(crate) fn mcp_config_script(harness: Harness, scope: &Scope) -> Option<Strin
         (Scope::User, Harness::Pi) => "f=\"$HOME\"/.pi/agent/mcp.json".to_owned(),
         (Scope::User, Harness::Antigravity) => "f=\"$HOME\"/.gemini/config/mcp_config.json".to_owned(),
         (Scope::User, Harness::Opencode) => opencode_file(&format!("{}/opencode", config_home())),
+        (Scope::User, Harness::Vibe) => format!("f={}/config.toml", vibe_home()),
         (Scope::Project { .. }, Harness::Claude) => format!("f={base}/.mcp.json"),
         (Scope::Project { .. }, Harness::Codex) => format!("f={base}/.codex/config.toml"),
         (Scope::Project { .. }, Harness::Cursor) => format!("f={base}/.cursor/mcp.json"),
         (Scope::Project { .. }, Harness::Copilot | Harness::Antigravity) => return None,
         (Scope::Project { .. }, Harness::Pi) => format!("f={base}/.pi/mcp.json"),
         (Scope::Project { .. }, Harness::Opencode) => opencode_file(&base),
+        (Scope::Project { .. }, Harness::Vibe) => format!("f={base}/.vibe/config.toml"),
     };
     Some(format!("{file}\n"))
 }
