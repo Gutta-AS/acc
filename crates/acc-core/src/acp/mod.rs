@@ -118,8 +118,8 @@ pub struct AcpConfig {
     /// Model passed on the command line (`--model`), for agents that only
     /// take it at spawn (Cursor) or to pick the first turn's model.
     pub model: Option<String>,
-    /// Permission / yolo mode at spawn: Cursor `--yolo`/`--auto-review`,
-    /// opencode `--auto`, or Copilot `allow_all` after the session opens.
+    /// Permission / yolo mode: Cursor `--yolo`/`--auto-review` at spawn,
+    /// opencode `auto` live in-driver, or Copilot `allow_all` after the session opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<String>,
     /// Client system prompt (`systemPrompt`, `append` mode) sent when the
@@ -1413,6 +1413,29 @@ impl AcpDriver {
                 Some(PermissionOption { id, label, kind })
             })
             .collect();
+        if self.harness == Harness::Opencode
+            && crate::harness::opencode_auto(self.cfg.permission.as_deref())
+            && let Some(opt) = options
+                .iter()
+                .find(|o| o.kind == Some(PermissionOptionKind::AllowOnce))
+                .or_else(|| options.iter().find(|o| o.kind == Some(PermissionOptionKind::AllowAlways)))
+        {
+            self.answer_permission(
+                id,
+                json!({ "outcome": "selected", "optionId": opt.id }),
+            );
+            if let Some(tid) = tool_call_id {
+                out.push(Event::ItemApproval {
+                    id: tid,
+                    approval: Approval {
+                        approved_by: ApprovedBy::Policy,
+                        trigger: None,
+                        mode: Some("auto".into()),
+                    },
+                });
+            }
+            return;
+        }
         let title = tool
             .get("title")
             .and_then(Value::as_str)

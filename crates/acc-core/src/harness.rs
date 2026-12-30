@@ -497,11 +497,10 @@ pub fn acp_launch_spec(
                 args.extend(["--agent".to_owned(), a.to_owned()]);
             }
         }
-        // opencode: model is a config option; `--auto` is a global flag.
+        // opencode: model is a config option; `opencode acp` does not accept
+        // the root TUI's `--auto` flag (rejected as unrecognized in 2.4.5+),
+        // so `permission: auto` is answered live by `AcpDriver`.
         Harness::Opencode => {
-            if opencode_auto(permission) {
-                args.push("--auto".into());
-            }
             args.push("acp".into());
         }
         // agy: `agy acp [--agent A] [--dangerously-skip-permissions]`;
@@ -800,7 +799,7 @@ mod tests {
         );
         assert!(acp_launch_spec(Harness::Copilot, None, None, None).env.is_empty());
         let opencode = acp_launch_spec(Harness::Opencode, None, Some("auto"), None);
-        assert_eq!(opencode.args, ["--auto", "acp"]);
+        assert_eq!(opencode.args, ["acp"]);
         let opencode = acp_launch_spec(Harness::Opencode, None, Some("default"), None);
         assert_eq!(opencode.args, ["acp"]);
         // Copilot takes no spawn flag for permission.

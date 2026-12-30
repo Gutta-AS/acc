@@ -1563,7 +1563,7 @@ fn launch_specs() {
     let oc = launch_spec(Harness::Opencode, Some("ignored"), Some("auto"), None);
     assert_eq!(
         (oc.program.as_str(), oc.args.as_slice()),
-        ("opencode", ["--auto".to_owned(), "acp".to_owned()].as_slice())
+        ("opencode", ["acp".to_owned()].as_slice())
     );
     assert_eq!(oc.protocol, crate::harness::Protocol::Acp);
 }
@@ -2323,19 +2323,85 @@ fn cursor_lists_tui_builtins_and_yolo_permission() {
 }
 
 #[test]
-fn opencode_auto_permission_is_a_spawn_flag() {
+fn opencode_auto_permission_is_enforced_live_without_spawn_flag() {
     let mut cfg = AcpConfig::new("/tmp", Start::New);
     cfg.permission = Some("auto".into());
-    let d = AcpDriver::new(Harness::Opencode, cfg);
+    let mut d = AcpDriver::new(Harness::Opencode, cfg);
     let perm = d
         .options()
         .iter()
         .find(|o| o.id == OptionId::Permission)
         .expect("permission");
     assert_eq!(perm.current.as_deref(), Some("auto"));
-    assert_eq!(d.launch(None).args, ["--auto", "acp"]);
+    assert_eq!(perm.apply, Apply::Live);
+    // `opencode acp` rejects `--auto` in 2.4.5+; launch args stay `["acp"]`.
+    assert_eq!(d.launch(None).args, ["acp"]);
     let names: Vec<_> = d.commands().iter().map(|c| c.name.as_str()).collect();
     assert!(names.contains(&"compact") && names.contains(&"undo"), "{names:?}");
+
+    // Open session, then send a permission request: driver auto-approves live.
+    let init = one(&d.handshake());
+    let _ = feed(
+        &mut d,
+        &[result(init["id"].as_str().unwrap(), json!({ "protocolVersion": 1 }))],
+    );
+    let new_req = one(&d.poll_transmit());
+    let _ = feed(
+        &mut d,
+        &[result(new_req["id"].as_str().unwrap(), json!({ "sessionId": "s1" }))],
+    );
+    let _ = d.poll_transmit();
+
+    let perm_req = json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "s1",
+            "toolCall": { "toolCallId": "tc1", "title": "run tests", "kind": "execute" },
+            "options": [
+                { "optionId": "once", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "deny", "name": "Reject", "kind": "reject_once" }
+            ]
+        }
+    });
+    let events = feed(&mut d, &[perm_req]);
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::PermissionRequested { .. })),
+        "auto mode must not block: {events:?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ItemApproval { id, approval }
+            if id == "tc1" && approval.approved_by == ApprovedBy::Policy && approval.mode.as_deref() == Some("auto")
+    )));
+    let reply = one(&d.poll_transmit());
+    assert_eq!(reply["id"], 42);
+    assert_eq!(reply["result"]["outcome"]["outcome"], "selected");
+    assert_eq!(reply["result"]["outcome"]["optionId"], "once");
+
+    // Switching back to `default` live restores interactive prompting.
+    d.command(Command::SetOption {
+        id: OptionId::Permission,
+        value: "default".into(),
+    })
+    .expect("set default");
+    let perm_req_2 = json!({
+        "jsonrpc": "2.0",
+        "id": 43,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "s1",
+            "toolCall": { "toolCallId": "tc2", "title": "rm file", "kind": "execute" },
+            "options": [
+                { "optionId": "once", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "deny", "name": "Reject", "kind": "reject_once" }
+            ]
+        }
+    });
+    let events2 = feed(&mut d, &[perm_req_2]);
+    assert!(events2.iter().any(|e| matches!(e, Event::PermissionRequested { .. })));
+    assert!(d.poll_transmit().is_empty());
 }
 
 #[test]

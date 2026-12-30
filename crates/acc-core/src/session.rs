@@ -3005,20 +3005,37 @@ mod tests {
 
     #[test]
     fn spawn_flag_permissions_relaunch_with_the_new_value() {
-        for (h, value) in [(Harness::Cursor, "yolo"), (Harness::Opencode, "auto")] {
-            let mut r = req(h);
-            r.model = Some("m1".into());
-            let (mut s, _) = Session::launch(r, "s1", "a", 1).unwrap();
-            let Ok(Outbound::Relaunch(again)) = s.command(Command::SetOption {
-                id: OptionId::Permission,
-                value: value.into(),
-            }) else {
-                panic!("{h:?}: a spawn-flag permission relaunches")
-            };
-            assert_eq!(again.permission.as_deref(), Some(value), "{h:?}");
-            assert_eq!(again.model.as_deref(), Some("m1"), "{h:?}: the model stays");
-            assert!(again.replaces_parent && !again.fork, "{h:?}");
-        }
+        let mut r = req(Harness::Cursor);
+        r.model = Some("m1".into());
+        let (mut s, _) = Session::launch(r, "s1", "a", 1).unwrap();
+        let Ok(Outbound::Relaunch(again)) = s.command(Command::SetOption {
+            id: OptionId::Permission,
+            value: "yolo".into(),
+        }) else {
+            panic!("Cursor: a spawn-flag permission relaunches")
+        };
+        assert_eq!(again.permission.as_deref(), Some("yolo"));
+        assert_eq!(again.model.as_deref(), Some("m1"), "the model stays");
+        assert!(again.replaces_parent && !again.fork);
+
+        // Opencode's `auto` permission is handled live in AcpDriver (`Apply::Live`),
+        // so toggling it does not require a relaunch.
+        let (mut s, _) = Session::launch(req(Harness::Opencode), "s1", "a", 1).unwrap();
+        let Ok(Outbound::Send(bytes)) = s.command(Command::SetOption {
+            id: OptionId::Permission,
+            value: "auto".into(),
+        }) else {
+            panic!("Opencode permission applies live without relaunch")
+        };
+        assert!(bytes.is_empty());
+        assert_eq!(
+            s.options()
+                .iter()
+                .find(|o| o.id == OptionId::Permission)
+                .and_then(|o| o.current.as_deref()),
+            Some("auto")
+        );
+
         let (mut s, _) = Session::launch(req(Harness::Cursor), "s1", "a", 1).unwrap();
         let Ok(Outbound::Relaunch(again)) = s.command(Command::SetOption {
             id: OptionId::Model,
