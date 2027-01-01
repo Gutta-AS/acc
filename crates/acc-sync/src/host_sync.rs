@@ -138,6 +138,11 @@ impl SyncEngine {
         .await
     }
 
+    /// Returns the registered [`Host`] handle for `host_id`, if present.
+    pub async fn host(&self, host_id: &str) -> Option<Arc<Host>> {
+        self.hosts.read().await.get(host_id).map(|h| h.host.clone())
+    }
+
     /// Unregisters a host and removes its sessions/flows from [`SyncState`].
     pub async fn unregister_host(&self, host_id: &str) -> Option<Delta> {
         self.hosts.write().await.remove(host_id);
