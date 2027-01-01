@@ -65,11 +65,11 @@ jobs:
             secret: OPENAI_API_KEY
             model: ""
           - harness: pi
-            install: npm install -g @mariozechner/pi-coding-agent@latest
+            install: npm install -g @earendil-works/pi-coding-agent@latest
             secret: ANTHROPIC_API_KEY
             model: ""
           - harness: opencode
-            install: npm install -g opencode-ai@latest
+            install: npm install -g @opencode/cli@latest
             secret: OPENAI_API_KEY
             model: ""
           - harness: copilot
@@ -127,6 +127,29 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           echo "$HOME/.cursor/bin" >> "$GITHUB_PATH"
 
+      # An install below the tested range usually means the package was renamed
+      # and the old name stopped getting releases. No version at all fails too:
+      # pi 0.73.1, the last release under its old name, prints it to stderr,
+      # which acc doesn't read.
+      - name: Check ${{ matrix.harness }} version
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: |
+          H="${{ matrix.harness }}"
+          REPORT=$(./bin/acc harnesses --json | jq -c --arg h "$H" '.[] | select(.harness == $h)')
+          BIN=$(jq -r '.path // empty' <<<"$REPORT")
+          if [ -z "$BIN" ]; then
+            echo "::error::$H was not found after installing it."
+            exit 1
+          fi
+          echo "$BIN --version"
+          "$BIN" --version </dev/null 2>&1 || true
+          jq -r '"compat: \(.compat) (tested \(.tested_min) to \(.tested_max))"' <<<"$REPORT"
+          if jq -e '.compat == "older" or .version == null' <<<"$REPORT" >/dev/null; then
+            echo "::error::$H is older than acc's tested range, or acc could not read its version. Check that the install command still names the current package."
+            exit 1
+          fi
+
       - name: Run acc test (${{ matrix.harness }})
         id: conformance
         if: steps.gate.outputs.run == 'true'
@@ -135,7 +158,7 @@ jobs:
         run: |
           TIER="${{ inputs.tier || 'quick' }}"
           STRICT_FLAG=""
-          if [ "${{ inputs.strict || 'true' }}" = "true" ]; then
+          if [ "${{ github.event_name != 'workflow_dispatch' || inputs.strict }}" = "true" ]; then
             STRICT_FLAG="--strict"
           fi
           SUITE_FLAG=""
@@ -182,7 +205,7 @@ jobs:
           Automated conformance test failed for **$H**.
 
           - Workflow run & wire recordings artifact: $RUN_URL
-          - Tier: \`${{ inputs.tier || 'quick' }}\` (strict=${{ inputs.strict || 'true' }})
+          - Tier: \`${{ inputs.tier || 'quick' }}\` (strict=${{ github.event_name != 'workflow_dispatch' || inputs.strict }})
 
           Download \`conformance-$H-${{ github.run_id }}\` from the workflow artifacts to inspect \`in.ndjson\`, \`out.ndjson\`, \`err.txt\`, \`events.ndjson\`, and \`unrecognized.ndjson\`.
           EOF
@@ -291,7 +314,7 @@ jobs:
             TARGET_ARGS="--all"
           fi
           STRICT_FLAG=""
-          if [ "${{ inputs.strict || 'true' }}" = "true" ]; then
+          if [ "${{ github.event_name != 'workflow_dispatch' || inputs.strict }}" = "true" ]; then
             STRICT_FLAG="--strict"
           fi
           SUITE_FLAG=""
@@ -355,7 +378,7 @@ jobs:
           Automated conformance tests failed on the remote test box.
 
           - Workflow run & wire recordings artifact: $RUN_URL
-          - Tier: \`${{ inputs.tier || 'quick' }}\` (strict=${{ inputs.strict || 'true' }})
+          - Tier: \`${{ inputs.tier || 'quick' }}\` (strict=${{ github.event_name != 'workflow_dispatch' || inputs.strict }})
           - Signed-out harnesses (if any): \`${SIGNED_OUT:-none}\`
 
           ### Failed scenarios

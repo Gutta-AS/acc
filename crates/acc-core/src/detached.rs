@@ -22,8 +22,17 @@
 //! is up to the transport.
 
 use crate::exec::Exec;
-use crate::harness::LaunchSpec;
+use crate::harness::{LaunchSpec, Protocol};
 use crate::shell::{LOGIN_PATH, SESSION_FILES, join_args, quote};
+
+/// Whether the harness refuses to start when stdout is a regular file
+/// (`vibe-acp` checks `S_ISFIFO`/`S_ISSOCK`/`S_ISCHR` on stdin and stdout).
+fn needs_stdout_pipe(spec: &LaunchSpec) -> bool {
+    spec.protocol == Protocol::Acp
+        && std::iter::once(spec.program.as_str())
+            .chain(spec.args.iter().map(String::as_str))
+            .any(|a| a.rsplit('/').next() == Some("vibe-acp"))
+}
 
 /// Root directory for detached sessions, relative to `$HOME`.
 pub const ROOT: &str = ".acc/s";
@@ -146,19 +155,22 @@ impl SessionDir {
         spec_json: Option<&str>,
         mcp_config: Option<&str>,
     ) -> Exec {
-        let Some(mcp) = mcp_config else {
-            return Exec::new(self.launch_script_with_spec(spec, cwd, spec_json));
-        };
+        if spec_json.is_none() && mcp_config.is_none() {
+            return Exec::new(self.launch_script(spec, cwd));
+        }
         // First line the spec (or an empty one), then the config to the end.
         let mut write = String::from("IFS= read -r acc_spec || acc_spec=\n");
         if spec_json.is_some() {
             write.push_str("printf '%s\\n' \"$acc_spec\" >\"$d/spec.json\"\n");
         }
-        write
-            .push_str("(umask 077 && cat >\"$d/mcp.json.$$\") && mv -f \"$d/mcp.json.$$\" \"$d/mcp.json\"\n");
-        let mut stdin = spec_json.map(|j| j.replace('\n', " ")).unwrap_or_default();
+        let mut stdin = spec_json.map(|j| j.trim().replace('\n', " ")).unwrap_or_default();
         stdin.push('\n');
-        stdin.push_str(mcp);
+        if let Some(mcp) = mcp_config {
+            write.push_str(
+                "(umask 077 && cat >\"$d/mcp.json.$$\") && mv -f \"$d/mcp.json.$$\" \"$d/mcp.json\"\n",
+            );
+            stdin.push_str(mcp);
+        }
         Exec::with_stdin(self.launch_script_writing(spec, cwd, &write), stdin)
     }
 
@@ -215,12 +227,41 @@ impl SessionDir {
         } else {
             ("", "2>>\"$0/err\"")
         };
-        let wrapper = format!(
-            "cd {cwd} 2>>\"$0/err\" || {{ echo {EXIT_NO_CWD} >\"$0/exit\"; exit 1; }}; \
-             {tee}{setup}{run} <>\"$0/in\" >>\"$0/out.ndjson\" {stderr} & \
-             echo $! >\"$0/pid\"; wait $!; echo $? >\"$0/exit\"",
-            cwd = quote_path(cwd),
-        );
+        // `vibe-acp` refuses to start when stdout is a regular file
+        // (`fstat` requires a FIFO, socket or tty), and on macOS CPython's
+        // `asyncio._UnixWritePipeTransport` registers `EVFILT_READ` on a
+        // named FIFO which fires as EOF once 16 KiB sit buffered. An
+        // anonymous `pipe(2)` avoids both; `exit.tmp` is moved into place
+        // only after `cat` has flushed every trailing byte to `out.ndjson`.
+        // Also auto-select Vibe's file token store (`VIBE_TOKEN_STORE=file`)
+        // when `oidc_tokens.json` exists in `VIBE_HOME` and the caller didn't
+        // pin a store, so sandboxed/SSH sessions don't need macOS Keychain
+        // write access to refresh rotating OIDC tokens.
+        let wrapper = if needs_stdout_pipe(spec) {
+            let vibe_home = spec
+                .env
+                .iter()
+                .find(|(k, _)| k == "VIBE_HOME")
+                .map(|(_, v)| quote_path(v))
+                .unwrap_or_else(|| "\"${VIBE_HOME:-$HOME/.vibe}\"".to_owned());
+            let vibe_store = format!(
+                "[ -z \"${{VIBE_TOKEN_STORE:-}}\" ] && [ -f {vibe_home}/oidc_tokens.json ] && export VIBE_TOKEN_STORE=file; "
+            );
+            format!(
+                "cd {cwd} 2>>\"$0/err\" || {{ echo {EXIT_NO_CWD} >\"$0/exit\"; exit 1; }}; \
+                 {vibe_store}{tee}{setup}( {run} <>\"$0/in\" {stderr} & \
+                 echo $! >\"$0/pid\"; wait $!; echo $? >\"$0/exit.tmp\" ) \
+                 | cat >>\"$0/out.ndjson\"; mv -f \"$0/exit.tmp\" \"$0/exit\"",
+                cwd = quote_path(cwd),
+            )
+        } else {
+            format!(
+                "cd {cwd} 2>>\"$0/err\" || {{ echo {EXIT_NO_CWD} >\"$0/exit\"; exit 1; }}; \
+                 {tee}{setup}{run} <>\"$0/in\" >>\"$0/out.ndjson\" {stderr} & \
+                 echo $! >\"$0/pid\"; wait $!; echo $? >\"$0/exit\"",
+                cwd = quote_path(cwd),
+            )
+        };
         let d = self.dir();
         // Shared by every session, so written whole and moved into place.
         let write_extension = if spec.args.iter().any(|a| a == PI_MCP_EXTENSION) {
@@ -278,12 +319,13 @@ impl SessionDir {
         )
     }
 
-    /// Script that replaces `spec.json` (after the native id or title is known).
-    pub fn write_spec_script(&self, spec_json: &str) -> String {
-        format!(
-            "d={}\n[ -d \"$d\" ] && printf '%s\\n' {} >\"$d/spec.json\"\n",
-            self.dir(),
-            quote(spec_json.trim())
+    /// Replaces `spec.json` (after the native id or title is known). The
+    /// spec travels on stdin, so the secrets it may hold (MCP headers and
+    /// env values) never appear on a command line on the host.
+    pub fn write_spec_exec(&self, spec_json: &str) -> Exec {
+        Exec::with_stdin(
+            format!("d={}\n[ -d \"$d\" ] && cat >\"$d/spec.json\"\n", self.dir()),
+            format!("{}\n", spec_json.trim()),
         )
     }
 
@@ -938,6 +980,13 @@ mod sh_tests {
             .take()
             .expect("stdin")
             .write_all(stdin)
+            .or_else(|e| {
+                if e.kind() == std::io::ErrorKind::BrokenPipe {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            })
             .expect("write");
         let out = child.wait_with_output().expect("wait");
         (
@@ -1190,8 +1239,50 @@ mod sh_tests {
             format!("--mcp-config={}", file.display())
         );
         assert_eq!(std::fs::read_to_string(home.join("seen")).unwrap(), config);
-        // Without a config nothing travels on stdin.
-        assert!(dir.launch_exec(&spec, "~", Some("{}"), None).stdin.is_empty());
+        // Without a spec or a config nothing travels on stdin.
+        assert!(dir.launch_exec(&spec, "~", None, None).stdin.is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_spec_travels_on_stdin_without_an_mcp_config_and_on_rewrite() {
+        let home = std::env::temp_dir().join(format!("acc-test-specin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).expect("mkdir");
+        let dir = SessionDir::new("specin").expect("valid id");
+        let spec = LaunchSpec {
+            program: "true".into(),
+            args: vec![],
+            env: vec![],
+            protocol: Protocol::Acp,
+            sandbox: None,
+        };
+        let json = r#"{"id":"specin","q":"it's","h":{"A":"secret"}}"#;
+        let exec = dir.launch_exec(&spec, "~", Some(json), None);
+        assert!(!exec.script.contains("secret"), "{}", exec.script);
+        let (_, code) = sh_code(&home, &exec.script, &exec.stdin);
+        assert_eq!(code, Some(0));
+        let d = home.join(ROOT).join("specin");
+        wait_for(&d.join("exit"), 1);
+        assert_eq!(
+            std::fs::read_to_string(d.join("spec.json")).unwrap(),
+            format!("{json}\n")
+        );
+        assert!(!d.join("mcp.json").exists());
+        let json = r#"{"id":"specin","native_id":"n","h":{"A":"secret2"}}"#;
+        let write = dir.write_spec_exec(json);
+        assert!(!write.script.contains("secret2"), "{}", write.script);
+        let (_, code) = sh_code(&home, &write.script, &write.stdin);
+        assert_eq!(code, Some(0));
+        assert_eq!(
+            std::fs::read_to_string(d.join("spec.json")).unwrap(),
+            format!("{json}\n")
+        );
+        // Once the session's files are gone it writes nothing.
+        let gone = SessionDir::new("specgone").expect("valid id");
+        let write = gone.write_spec_exec(json);
+        let _ = sh_code(&home, &write.script, &write.stdin);
+        assert!(!home.join(ROOT).join("specgone").exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1816,5 +1907,30 @@ mod sh_tests {
         assert!(got_b == short.as_bytes(), "the short lines came apart");
         assert_eq!(ka, Some(long.len() as u64));
         assert_eq!(kb, Some(short.len() as u64));
+    }
+
+    #[test]
+    fn vibe_launch_auto_selects_file_token_store_when_present() {
+        let dir = SessionDir::new("s1").unwrap();
+        let spec = crate::harness::Harness::Vibe.launch(None);
+        let script = dir.launch_script(&spec, "/tmp");
+        assert!(
+            script.contains(r#"[ -z "${VIBE_TOKEN_STORE:-}" ] && [ -f "${VIBE_HOME:-$HOME/.vibe}"/oidc_tokens.json ] && export VIBE_TOKEN_STORE=file"#),
+            "{script}"
+        );
+
+        let mut profile_spec = crate::harness::Harness::Vibe.launch(None);
+        profile_spec
+            .env
+            .push(("VIBE_HOME".into(), "~/.acc/accounts/vibe/work".into()));
+        let profile_script = dir.launch_script(&profile_spec, "/tmp");
+        assert!(
+            profile_script.contains("oidc_tokens.json ] && export VIBE_TOKEN_STORE=file"),
+            "{profile_script}"
+        );
+        assert!(
+            profile_script.contains(r#""$HOME"/.acc/accounts/vibe/work/oidc_tokens.json"#),
+            "{profile_script}"
+        );
     }
 }

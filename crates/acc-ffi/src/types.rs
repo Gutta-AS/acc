@@ -22,6 +22,7 @@ pub enum Harness {
     Pi,
     Opencode,
     Antigravity,
+    Vibe,
 }
 
 impl From<core_h::Harness> for Harness {
@@ -34,6 +35,7 @@ impl From<core_h::Harness> for Harness {
             core_h::Harness::Pi => Self::Pi,
             core_h::Harness::Opencode => Self::Opencode,
             core_h::Harness::Antigravity => Self::Antigravity,
+            core_h::Harness::Vibe => Self::Vibe,
         }
     }
 }
@@ -48,6 +50,7 @@ impl From<Harness> for core_h::Harness {
             Harness::Pi => Self::Pi,
             Harness::Opencode => Self::Opencode,
             Harness::Antigravity => Self::Antigravity,
+            Harness::Vibe => Self::Vibe,
         }
     }
 }
@@ -441,6 +444,9 @@ pub enum Event {
         /// Who the harness says decides it (`User` when its auto review
         /// escalated the call), when it says.
         approval: Option<AccApproval>,
+        /// The harness says the call only reads (Copilot's read-only shell
+        /// commands).
+        read_only: bool,
     },
     /// Who decided whether a tool item runs without asking.
     ItemApproval {
@@ -570,8 +576,10 @@ impl From<core_ev::Event> for Event {
                 detail,
                 native,
                 approval,
+                read_only,
             } => Self::PermissionRequested {
                 approval: approval.map(Into::into),
+                read_only,
                 request_id,
                 title,
                 kind: kind.into(),

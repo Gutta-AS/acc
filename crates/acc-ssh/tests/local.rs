@@ -231,14 +231,10 @@ async fn revives_an_interrupted_session_under_the_same_id() {
     ));
 
     spec.native_id = Some("abc".into());
-    host.exec(
-        &acc_core::detached::SessionDir::new(&id)
-            .expect("id")
-            .write_spec_script(&spec.to_json()),
-        b"",
-    )
-    .await
-    .expect("spec");
+    let write = acc_core::detached::SessionDir::new(&id)
+        .expect("id")
+        .write_spec_exec(&spec.to_json());
+    host.exec(&write.script, &write.stdin).await.expect("spec");
     let revived = Session::revive(host.clone(), &id, "t").await.expect("revive");
     assert_eq!(revived.pipe().offset(), 18, "reads only the new run");
     assert!(matches!(

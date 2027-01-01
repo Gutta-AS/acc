@@ -6,6 +6,7 @@ mod doctor;
 mod host;
 mod loadout;
 mod ops;
+mod race;
 mod run;
 mod session_rt;
 mod sessions;
@@ -36,8 +37,10 @@ enum TopCmd {
     Accounts(accounts::AccountsArgs),
     /// Drive any harness through `acc_core::session::Session` (local detached or --ssh).
     Run(Box<run::RunArgs>),
-    /// Alias for `acc run` restricted to native ACP harnesses (cursor, copilot, opencode, agy).
+    /// Alias for `acc run` restricted to native ACP harnesses (cursor, copilot, opencode, agy, vibe).
     Acp(Box<run::RunArgs>),
+    /// Run multiple (harness, model) entries concurrently on the same task in isolated git worktrees.
+    Race(race::RaceArgs),
     /// Manage detached sessions (list, status, stop, kill, remove, prune, revive, logs, send, snapshot, transcript, tui).
     Sessions(sessions::SessionsArgs),
     /// Legacy alias for managing detached sessions on an SSH host.
@@ -78,6 +81,7 @@ fn main() -> ExitCode {
         TopCmd::Accounts(a) => accounts::run(a),
         TopCmd::Run(a) => run::run(*a, false),
         TopCmd::Acp(a) => run::run(*a, true),
+        TopCmd::Race(a) => race::run(a),
         TopCmd::Sessions(a) => sessions::run(a),
         TopCmd::SshSessions(a) => sessions::run_legacy_ssh_sessions(a),
         TopCmd::Worktree(a) => ops::run_worktree(a),

@@ -147,13 +147,10 @@ impl Session {
     /// id (or the session has no `spec.json`), [`Error::Remote`] while it is
     /// still running.
     pub async fn revive(host: Arc<Host>, id: &str, client_tag: &str) -> Result<Self> {
-        let listing = crate::detached::list(&host)
-            .await?
-            .into_iter()
-            .find(|l| l.id == id)
-            .ok_or_else(|| Error::NotResumable(id.to_owned()))?;
-        let spec = listing
-            .spec_json
+        let dir = acc_core::detached::SessionDir::new(id)
+            .ok_or_else(|| Error::InvalidId(id.to_owned()))?;
+        let (_, spec_json) = crate::detached::inspect_one(&host, &dir).await?;
+        let spec = spec_json
             .as_deref()
             .and_then(SessionSpec::from_json)
             .ok_or_else(|| Error::NotResumable(id.to_owned()))?;
@@ -349,18 +346,10 @@ impl Session {
         if self.lock_record().replay != Replay::Measure {
             return Ok(());
         }
-        let id = self.pipe.id();
-        let listing = crate::detached::list(self.pipe.host())
-            .await?
-            .into_iter()
-            .find(|l| l.id == id);
+        let (status, spec_json) = self.pipe.inspect().await?;
         let mut record = self.lock_record();
-        let (size, spec) = listing.map_or((0, None), |l| {
-            (
-                l.status.size(),
-                l.spec_json.as_deref().and_then(SessionSpec::from_json),
-            )
-        });
+        let size = status.size();
+        let spec = spec_json.as_deref().and_then(SessionSpec::from_json);
         record.replay = if self.pipe.offset() < size {
             Replay::Until(size)
         } else {
