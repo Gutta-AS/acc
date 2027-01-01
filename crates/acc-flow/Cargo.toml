@@ -1,0 +1,31 @@
+[package]
+name = "acc-flow"
+description = "Composable multi-agent workflow orchestration on top of acc-core and acc-ssh"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+publish.workspace = true
+license.workspace = true
+
+[features]
+default = ["yaml"]
+# Parse and serialize workflow specs as YAML in addition to JSON.
+yaml = ["dep:serde_yaml_ng"]
+# Async execution engine built on `acc-ssh` + `tokio` (drives local or SSH hosts).
+runner = ["dep:acc-ssh", "dep:tokio", "acc-core/drivers", "acc-ssh/drivers"]
+
+[dependencies]
+acc-core = { workspace = true, features = ["drivers"] }
+acc-ssh = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng = { version = "0.10", optional = true }
+thiserror.workspace = true
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"], optional = true }
+
+[dev-dependencies]
+acc-ssh = { workspace = true, features = ["drivers", "local"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true
