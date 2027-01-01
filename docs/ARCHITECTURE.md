@@ -102,7 +102,7 @@ either result:
 | pi | `abort` | not confirmed by a recording |
 | Cursor | ACP `session/cancel` | not confirmed by a recording |
 | Copilot | ACP `session/cancel` | keeps running: cancel stops only the active turn, and background tasks and shell commands go on (Copilot CLI 1.0.106+, ACP v2's foreground-only cancel) |
-| opencode | ACP `session/cancel` | not confirmed by a recording (opencode 2.3 runs subagents and timed-out shells in the background) |
+| opencode | ACP `session/cancel` | keeps running: cancel stops only the active turn, and a background subagent goes on, its open permission request included (recorded on 2.6.7) |
 | Antigravity | ACP `session/cancel` | stopped: cancelling a prompt or closing the session stops its subagents and background tasks, such as dev servers (agy 1.5.10+; earlier versions left them running) |
 | Mistral Vibe | ACP `session/cancel` | not confirmed by a recording |
 
@@ -163,6 +163,20 @@ without moving the `RunState` back to `Working`. Antigravity 1.5.25 closes the c
 before it replies `cancelled`, then reports it once more with its output: a final report on a finished
 tool call after its turn ended completes the item again, and leaves the state alone too.
 
+**Requests from background work.** A permission or question belongs to the turn, or to work that
+outlives it: a background subagent's child session, or a job whose tool call returned already
+(opencode's `rawOutput.metadata.jobID`). opencode 2.6.7 keeps the second kind open across `end_turn`,
+later prompts and `session/cancel`, so the driver does too: the turn still completes, but the state
+stays `Blocked` (unless the turn failed) until the request is answered or withdrawn, then goes to
+`Waiting` or `Idle` when no turn runs. `Command::Interrupt` answers only the turn's own requests with
+`cancelled` (and reports them `PermissionResolved`); decline a background one to refuse it. An agent
+that stops the background work after all withdraws its requests with `$/cancel_request`, as opencode
+does for the cancelled turn's own. Antigravity's requests are always the turn's, since it keeps the
+prompt open for background work and a cancel stops it. Once the prompt that launched it is over,
+opencode reports nothing else of a child, so when another client answers its request, the log shows
+it only by opencode's next request (it asks one at a time); until then a client that replays
+the log still offers it, and answering it there clears it.
+
 **Steering.** A prompt sent while a turn runs joins that turn instead of opening another: it shows
 as a user message, and the turn ends once, with one `Done`. Agents that advertise
 `_meta.steering.supported` (opencode 2.2.7+, Copilot 1.0.125+) get it as `_session/steering`; one
@@ -202,7 +216,7 @@ both ends are known. The detail is the same shape on every harness:
 | Detail | Carries |
 |---|---|
 | `Text` | messages and reasoning; the content arrives only as `ItemDelta`s |
-| `Tool` | `tool` (the harness's own name), `kind` (ACC's `ToolKind`: shell, edit, read, fetch, mcp, other), a one-line `title`, the tool's arguments as `input`, `output`, and the `paths` it acts on |
+| `Tool` | `tool` (the harness's own name), `kind` (ACC's `ToolKind`: shell, edit, read, fetch, mcp, other), a one-line `title`, the tool's arguments as `input`, `output`, the `paths` it acts on, and a running call's latest status message as `progress` (Codex's `item/mcpToolCall/progress`; cleared when the call or its turn ends) |
 | `Command` | `tool`, the command line, `cwd`, output and exit code |
 | `FileChange` | `tool` and structured diffs (`FileDiff` with hunks) |
 | `Subagent` | `tool`, agent type, task, child conversation id, status, report, model, and `background` |
@@ -233,7 +247,7 @@ yet passes through as `Event::Native`.
 keeps the main plan (latest wins; an empty list clears it), each running subagent's plan (dropped
 when the subagent finishes), the goal, and `Activity`: turns begun, actions (tool calls, commands,
 file changes, subagent runs) finished and failed, the newest running item of the main
-conversation as a one-line label, when the running turn began, and when the session last did
+conversation as a one-line label (a tool's `progress` message when it has one), when the running turn began, and when the session last did
 anything, from which an embedder tells a stalled turn from a busy one. `counts()`, `percent()` and
 `current_step()` (the first entry in progress, else the first pending) read the main plan. Both
 `session::Session` and `live::Session` fold it after the transcript and hand it out as
@@ -405,8 +419,9 @@ detached like the harness and with nothing installed: `tail -f` on the log throu
 that knows each protocol's markers. Claude's `can_use_tool` control requests and `result`, Codex's
 approval and user-input requests, the main thread's `turn/completed` (a subagent's turn, whose
 `rootTurnId` differs, isn't the session's) and final `error`, ACP's `session/request_permission`,
-form `elicitation/create` (a URL one is declined at once) and `stopReason` (`error` or another
-end), and pi's dialogs and the assistant's `message_end` with `stop` or `error`. Each
+form `elicitation/create` (a URL one is declined at once), `stopReason` (`error` or another
+end) and an error reply to `session/prompt` (a reply names only the id it answers, so the driver ends
+the ids of its prompts, and of no other request, in `-prompt`), and pi's dialogs and the assistant's `message_end` with `stop` or `error`. Each
 becomes one line of `events.ndjson` (`watch::HostEvent`: host time, `blocked` with
 permission/question, `done`, `error`, `exited` with the code, a short detail such as the tool or
 command, and the log offset at that moment). A reconnecting client reads them with `events_exec` or
@@ -483,6 +498,15 @@ is `AllowOnce` (or `RejectOnce` / `RejectAlways`), followed by an `Event::Notice
 `kind` from each harness's decisions (ACP's option kinds, Claude's allow/deny, Codex's
 accept/decline). Questions are always left to the user. One client per session should hold the
 policy, or several answer the same request.
+
+A rule with `read_only: true` matches only requests the harness itself marks read-only
+(`PermissionRequested::read_only`). Copilot 1.0.127+ in manual mode asks before read-only shell
+commands too (`ls`, `cat`, `git status`) and marks them with `_meta["github.com/copilot"].readOnly:
+true` on `session/request_permission` (recorded); `{decision: allow, tool: shell, read_only: true}`
+answers those and nothing else. Copilot would stop asking with
+`clientCapabilities._meta["github.com/copilot"].approveReadOnlyShellCommands: true` on `initialize`
+(recorded too), but ACC doesn't send it: whether they run is the policy's or the client's call. No
+settings file can say read-only, so `merge_settings` skips such a rule.
 
 **Who approved a tool call.** `event::Approval` says who decides whether a tool call runs without
 asking: `ApprovedBy::Agent` (the harness's own reviewer let it through), `User` (it escalated: a
@@ -796,6 +820,11 @@ label) when the agent gives one (Copilot names `copilot login`). A client runs t
 terminal on the host if there is one, then sends `Command::Authenticate { method_id }`; once the
 agent accepts, the session opens. A failed `authenticate` leaves the session blocked with another
 `AuthRequired`. The other drivers return `Unsupported`.
+
+**Quota.** When an ACP agent answers with "quota exceeded" (-32003, still unstable in ACP; opencode
+from 2.6.7), the message says "Quota reached" and when to try again: the time in `data.resetsAt`
+(absolute, since drivers have no clock), or else the delay in opencode's `data.retryAfterMs`. On
+`session/prompt` the turn ends in `Error` and the session stays usable.
 
 **Labels.** `LaunchRequest::labels` are the embedder's notes on a session (where it came from,
 say). ACC stores them in `spec.json`, carries them over to relaunches, and never reads them.

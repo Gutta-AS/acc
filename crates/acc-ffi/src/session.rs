@@ -1071,6 +1071,7 @@ mod tests {
             tool: None,
             path: None,
             command: None,
+            read_only: false,
         }]);
         assert!(ups.iter().any(|u| matches!(&u.event, AccEvent::Notice { .. })));
         assert!(a.permissions().is_empty());
@@ -1080,6 +1081,7 @@ mod tests {
             tool: Some("shell".into()),
             path: None,
             command: Some("npm test".into()),
+            read_only: false,
         }];
         assert!(permission_settings_read_exec(AccHarness::Pi, "/w".into()).is_none());
         let w =

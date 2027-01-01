@@ -82,6 +82,15 @@ const AUTH_REQUIRED: i64 = -32000;
 /// `session/set_mode` and `session/set_config_option` from 1.5.23
 /// (earlier: -32602).
 const RESOURCE_NOT_FOUND: i64 = -32002;
+/// Ends the request id of every `session/prompt` (`acc-2-prompt`), and of no
+/// other request. An error reply names only the id it answers, so this is
+/// how [`crate::watch`] tells a failed turn from another failed request in
+/// the log.
+const PROMPT_ID_SUFFIX: &str = "-prompt";
+/// ACP "quota exceeded" (unstable, the quotas-and-limits RFD): a plan or
+/// usage limit is reached, not a passing rate limit. opencode sends it for
+/// `session/prompt` from 2.6.7 (earlier: -32603).
+const QUOTA_EXCEEDED: i64 = -32003;
 /// How opencode titles a session it hasn't named yet (`New session - <ISO time>`).
 const PLACEHOLDER_TITLE: &str = "New session - ";
 /// How long the agent has to stay silent before a turn it started on its
@@ -256,6 +265,23 @@ struct PermissionWait {
     /// with an action and content rather than a permission outcome.
     #[serde(default)]
     form: Option<Value>,
+    /// What the state says while it waits.
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    owner: Owner,
+}
+
+/// Whose work a permission request or question holds up.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+enum Owner {
+    /// The turn: it is over once the turn is.
+    #[default]
+    Turn,
+    /// A child session, by id, or `None` when the agent didn't name it.
+    Child(Option<String>),
+    /// A job whose tool call returned already.
+    Job,
 }
 
 /// A child session the agent announced with `subagent_update`.
@@ -331,10 +357,16 @@ pub struct AcpDriver {
     #[serde(default, deserialize_with = "Steering::from_snapshot")]
     steering: Steering,
     /// `sessionCapabilities.systemPrompt` (or Antigravity's
-    /// `_meta.antigravity.systemPrompt.append`): `systemPrompt` (append
+    /// `_meta.antigravity.systemPrompt.append`): a system prompt (append
     /// mode) is accepted by the session requests.
     #[serde(default)]
     system_prompt: bool,
+    /// Antigravity advertises `_meta.antigravity.systemPrompt.append`
+    /// without `sessionCapabilities.systemPrompt` and expects the text
+    /// under `params._meta.antigravity.systemPrompt.append` rather than
+    /// top-level `params.systemPrompt`.
+    #[serde(default)]
+    system_prompt_in_meta: bool,
     /// `_meta.antigravity.autoReview` (agy 1.5.25): tool calls and
     /// permission requests say whether its auto review approved or
     /// escalated them.
@@ -358,6 +390,10 @@ pub struct AcpDriver {
     /// The session to resume that the agent said it doesn't have.
     #[serde(default)]
     missing_session: Option<String>,
+    /// The session `/new` closed while its replacement opens: requests that
+    /// still went to it may come back -32002 without anything being lost.
+    #[serde(default)]
+    closed_session: Option<String>,
     opts: OptionState,
     harness_commands: Vec<CommandEntry>,
     commands: Vec<CommandEntry>,
@@ -367,11 +403,23 @@ pub struct AcpDriver {
     early: Vec<(String, Value)>,
     /// Prompts sent before any session has opened, flushed in order once it
     /// does. Unlike `early`, this holds client commands, not agent traffic.
+    /// Prompts sent before a session opens, or while `Command::New` /
+    /// `Command::Fork` is awaiting its new session.
     queued_prompts: Vec<(String, Vec<Attachment>)>,
+    /// True while a `Command::New` or `Command::Fork` RPC is awaiting its
+    /// new session so prompts queue instead of hitting the old session.
+    #[serde(default)]
+    switching: bool,
 
     /// The message or thought currently streaming in chunks.
     open_item: Option<(ItemId, ItemKind)>,
     open_tools: BTreeSet<String>,
+    /// Open tool calls that background work asked about. opencode reports a
+    /// child's tool calls only during the prompt that launched it, so these
+    /// may never finish and, outside a prompt, don't hold up
+    /// [`Driver::on_quiet`].
+    #[serde(default)]
+    background_tools: BTreeSet<String>,
     /// Tool calls a cancelled turn left unfinished. `session/cancel` stops
     /// only the foreground turn (Copilot 1.0.106, ACP v2), so a background
     /// shell goes on and reports through `tool_call_update`s after the
@@ -525,6 +573,7 @@ impl AcpDriver {
             close_session: false,
             steering: Steering::None,
             system_prompt: false,
+            system_prompt_in_meta: false,
             auto_review: false,
             http_mcp: false,
             injected_prompt: Injection::No,
@@ -533,14 +582,17 @@ impl AcpDriver {
             titled: false,
             replaying: false,
             missing_session: None,
+            closed_session: None,
             opts,
             harness_commands: Vec::new(),
             commands: Vec::new(),
             permissions: BTreeMap::new(),
             early: Vec::new(),
             queued_prompts: Vec::new(),
+            switching: false,
             open_item: None,
             open_tools: BTreeSet::new(),
+            background_tools: BTreeSet::new(),
             detached_tools: BTreeSet::new(),
             unclaimed_subagents: Vec::new(),
             returned_subagents: Vec::new(),
@@ -618,8 +670,14 @@ impl AcpDriver {
 
     // ---- Outgoing -------------------------------------------------------
 
+    /// The id of a `session/prompt` ends in [`PROMPT_ID_SUFFIX`].
     fn request(&mut self, method: &str, params: Value, kind: Pending) -> Vec<u8> {
-        let id = format!("{}-{}", self.cfg.client_tag, self.next_id);
+        let suffix = if kind == Pending::Prompt {
+            PROMPT_ID_SUFFIX
+        } else {
+            ""
+        };
+        let id = format!("{}-{}{suffix}", self.cfg.client_tag, self.next_id);
         self.next_id += 1;
         self.pending.insert(id.clone(), kind);
         line(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
@@ -648,10 +706,18 @@ impl AcpDriver {
         )
         .filter(|_| self.injected_prompt == Injection::No);
         if let Some(text) = &text {
-            p["systemPrompt"] = json!({
-                "mode": "append",
-                "content": [{ "type": "text", "text": text }],
-            });
+            if self.system_prompt_in_meta {
+                p["_meta"] = json!({
+                    "antigravity": {
+                        "systemPrompt": { "append": text },
+                    },
+                });
+            } else {
+                p["systemPrompt"] = json!({
+                    "mode": "append",
+                    "content": [{ "type": "text", "text": text }],
+                });
+            }
         }
         p
     }
@@ -697,7 +763,9 @@ impl AcpDriver {
     fn prompt(&mut self, text: &str, attachments: &[Attachment]) -> Result<Vec<u8>, DriverError> {
         let sid = self.require_session()?;
         let prompt = match self.cfg.system_prompt.as_deref() {
-            Some(system) if self.injected_prompt == Injection::Due => {
+            // A slash command must stay first to be one; the system prompt
+            // waits for the next prompt.
+            Some(system) if self.injected_prompt == Injection::Due && !text.trim_start().starts_with('/') => {
                 self.injected_prompt = Injection::Yes;
                 prompt_blocks(&inject_system_prompt(system, text), attachments)
             }
@@ -750,6 +818,18 @@ impl AcpDriver {
         let bytes = self.prompt(&text, &attachments)?;
         self.echo_prompt(&shown, &attachments);
         Ok(bytes)
+    }
+
+    /// Flushes prompts queued while a session was opening or switching.
+    fn flush_queued_prompts(&mut self) {
+        if self.switching || self.session_id.is_none() {
+            return;
+        }
+        for (text, attachments) in std::mem::take(&mut self.queued_prompts) {
+            if let Ok(bytes) = self.try_prompt(text, attachments) {
+                self.outgoing.extend(bytes);
+            }
+        }
     }
 
     /// Whether a `session/prompt` is awaiting its response.
@@ -967,6 +1047,13 @@ impl AcpDriver {
             .and_then(Value::as_str)
             .unwrap_or("error")
             .to_owned();
+        let message = if code == Some(QUOTA_EXCEEDED) {
+            with_provider_detail(quota_reached(message), err.get("data"))
+        } else if matches!(kind, Pending::Prompt) {
+            with_provider_detail(message, err.get("data"))
+        } else {
+            message
+        };
         match kind {
             Pending::NewSession | Pending::Load { .. } | Pending::Resume { .. }
                 if code == Some(AUTH_REQUIRED) =>
@@ -1006,7 +1093,9 @@ impl AcpDriver {
             // checks the session first and answers -32002; before, it said
             // -32602 as if the prompt or the option were wrong).
             Pending::Prompt | Pending::SetConfig | Pending::SetMode { .. } | Pending::SetModel { .. }
-                if code == Some(RESOURCE_NOT_FOUND) && self.session_id.is_some() =>
+                if code == Some(RESOURCE_NOT_FOUND)
+                    && self.session_id.is_some()
+                    && self.closed_session != self.session_id =>
             {
                 if matches!(kind, Pending::Prompt) {
                     self.echoed_turns = self.echoed_turns.saturating_sub(1);
@@ -1040,13 +1129,13 @@ impl AcpDriver {
             }),
             Pending::Initialize | Pending::NewSession | Pending::Load { .. } | Pending::Resume { .. } => {
                 self.replaying = false;
+                self.switching = false;
                 self.fail(&message, out);
             }
             Pending::Prompt => {
                 self.echoed_turns = self.echoed_turns.saturating_sub(1);
                 self.turn_open = false;
                 self.close_turn_items(out);
-                let message = with_provider_detail(message, err.get("data"));
                 self.set_state(RunState::Error, Some(message), out);
                 out.push(Event::TurnCompleted);
             }
@@ -1068,6 +1157,10 @@ impl AcpDriver {
                 out.push(Event::Notice {
                     message: format!("Couldn't {what}: {message}"),
                 });
+                if matches!(kind, Pending::Fork) {
+                    self.switching = false;
+                    self.flush_queued_prompts();
+                }
             }
             // The session keeps the name it has; a session that wouldn't
             // close is the agent's to keep. A steered prompt's turn ends with
@@ -1080,6 +1173,7 @@ impl AcpDriver {
     /// [`DriverError::SessionNotFound`] (through [`Driver::failure`] too),
     /// since nothing more can happen on it.
     fn session_gone(&mut self, session_id: String, out: &mut Vec<Event>) {
+        self.drop_requests(out);
         let err = DriverError::SessionNotFound(session_id.clone());
         self.missing_session = Some(session_id);
         self.fail(&err.to_string(), out);
@@ -1161,11 +1255,13 @@ impl AcpDriver {
         } else {
             Steering::None
         };
-        self.system_prompt = has("systemPrompt")
-            || caps
-                .pointer("/_meta/antigravity/systemPrompt/append")
-                .and_then(Value::as_bool)
-                == Some(true);
+        let standard_system_prompt = has("systemPrompt");
+        let agy_system_prompt = caps
+            .pointer("/_meta/antigravity/systemPrompt/append")
+            .and_then(Value::as_bool)
+            == Some(true);
+        self.system_prompt = standard_system_prompt || agy_system_prompt;
+        self.system_prompt_in_meta = !standard_system_prompt && agy_system_prompt;
         self.http_mcp = caps
             .pointer("/mcpCapabilities/http")
             .and_then(Value::as_bool)
@@ -1186,10 +1282,13 @@ impl AcpDriver {
 
     fn on_session_open(&mut self, session_id: String, r: &Value, out: &mut Vec<Event>) {
         if self.session_id.as_ref().is_some_and(|old| *old != session_id) {
+            self.drop_requests(out);
             self.reset_session();
         }
         self.replaying = false;
+        self.switching = false;
         self.turn_open = false;
+        self.closed_session = None;
         self.phase = Phase::Ready;
         self.close_open_item(out);
         self.opts.absorb_response(r);
@@ -1208,21 +1307,14 @@ impl AcpDriver {
         self.refresh_palette(out);
         // A prompt the agent asked while `session/load` replayed (Antigravity
         // 1.5.15 asks a running session's open prompts again) still waits.
-        let blocked = matches!(self.state, Some((RunState::Blocked { .. }, _)));
-        if !blocked || self.permissions.is_empty() {
-            self.set_state(RunState::Idle, None, out);
-        }
+        self.rest(RunState::Idle, None, out);
         // In order, so a child's announcement precedes its own updates.
         for (sid, msg) in std::mem::take(&mut self.early) {
             if self.session_id.as_deref() == Some(sid.as_str()) || self.subagents.contains_key(&sid) {
                 self.on_notification("session/update", &msg, out);
             }
         }
-        for (text, attachments) in std::mem::take(&mut self.queued_prompts) {
-            if let Ok(bytes) = self.try_prompt(text, attachments) {
-                self.outgoing.extend(bytes);
-            }
-        }
+        self.flush_queued_prompts();
     }
 
     fn reset_session(&mut self) {
@@ -1230,6 +1322,7 @@ impl AcpDriver {
         self.permissions.clear();
         self.open_item = None;
         self.open_tools.clear();
+        self.background_tools.clear();
         self.detached_tools.clear();
         self.unclaimed_subagents.clear();
         self.returned_subagents.clear();
@@ -1247,7 +1340,8 @@ impl AcpDriver {
     }
 
     /// Completes whatever the turn left open. A cancelled or failed turn can
-    /// leave tool calls without a final status.
+    /// leave tool calls without a final status. Requests from background
+    /// work stay open, and so do the tool calls they are about.
     fn close_turn_items(&mut self, out: &mut Vec<Event>) {
         self.close_open_item(out);
         // agy keeps the prompt open while a subagent works (1.5.15).
@@ -1255,11 +1349,129 @@ impl AcpDriver {
         for (_, (id, _)) in std::mem::take(&mut self.child_open) {
             self.items.complete(id, Value::Null, out);
         }
-        for id in std::mem::take(&mut self.open_tools) {
-            self.items.complete(id, Value::Null, out);
+        let over = self.take_turn_requests();
+        self.background_tools = self
+            .permissions
+            .values()
+            .filter_map(|w| w.tool_call_id.clone())
+            .filter(|id| self.open_tools.contains(id))
+            .collect();
+        let kept = self.background_tools.clone();
+        for id in std::mem::replace(&mut self.open_tools, kept) {
+            if !self.open_tools.contains(&id) {
+                self.items.complete(id, Value::Null, out);
+            }
         }
+        for request_id in over.into_keys() {
+            out.push(Event::PermissionResolved { request_id });
+        }
+    }
+
+    /// Takes the open requests that end with the turn, leaving those from
+    /// work that goes on without it.
+    fn take_turn_requests(&mut self) -> BTreeMap<String, PermissionWait> {
+        let (kept, over) = std::mem::take(&mut self.permissions)
+            .into_iter()
+            .partition(|(_, w)| self.in_background(w));
+        self.permissions = kept;
+        over
+    }
+
+    /// The session is gone or replaced: nobody waits for an answer anymore.
+    fn drop_requests(&mut self, out: &mut Vec<Event>) {
         for request_id in std::mem::take(&mut self.permissions).into_keys() {
             out.push(Event::PermissionResolved { request_id });
+        }
+    }
+
+    /// Whether a request comes from work that outlives the turn: a
+    /// background subagent, or a job whose tool call returned. Antigravity
+    /// keeps the prompt open while such work runs, and cancelling the
+    /// prompt stops it, so its requests are always the turn's.
+    fn in_background(&self, wait: &PermissionWait) -> bool {
+        if self.harness == Harness::Antigravity {
+            return false;
+        }
+        match &wait.owner {
+            Owner::Turn => false,
+            Owner::Job | Owner::Child(None) => true,
+            Owner::Child(Some(child)) => self.child_outlives_turn(child),
+        }
+    }
+
+    /// Whether child session `child` runs on when the turn ends: it, or a
+    /// child session it runs under, isn't held by a subagent call the main
+    /// conversation still waits on.
+    fn child_outlives_turn(&self, child: &str) -> bool {
+        let mut child = child;
+        let mut seen = BTreeSet::new();
+        while seen.insert(child) {
+            let announced = self.subagents.get(child);
+            let Some(item) = announced
+                .map(|c| &c.item)
+                .or_else(|| self.child_sessions.get(child))
+            else {
+                return true;
+            };
+            if self.background_runs.contains_key(item) {
+                return true;
+            }
+            let above = match announced {
+                Some(c) => Some(c.parent.as_str()).filter(|p| self.subagents.contains_key(*p)),
+                None => self.opencode_child(item),
+            };
+            match above {
+                Some(parent) => child = parent,
+                None => return !self.open_tools.contains(item),
+            }
+        }
+        true
+    }
+
+    /// The child session in the id opencode gives a child's tool call,
+    /// `<child session>:<call id>`.
+    fn opencode_child<'a>(&self, tool_call_id: &'a str) -> Option<&'a str> {
+        let (child, _) = tool_call_id.split_once(':')?;
+        (self.harness == Harness::Opencode && child.starts_with("ses_")).then_some(child)
+    }
+
+    /// Sets `state`, unless a request is open: then the session stays
+    /// blocked on it.
+    fn rest(&mut self, state: RunState, message: Option<String>, out: &mut Vec<Event>) {
+        let blocked = |w: &PermissionWait| {
+            let kind = if w.form.is_some() {
+                BlockKind::Question
+            } else {
+                BlockKind::Permission
+            };
+            (RunState::Blocked { kind }, Some(w.title.clone()))
+        };
+        // The one the state already names, if it is still open.
+        let open = self
+            .permissions
+            .values()
+            .map(blocked)
+            .find(|b| self.state.as_ref() == Some(b))
+            .or_else(|| self.permissions.values().next().map(blocked));
+        let (state, message) = open.unwrap_or((state, message));
+        self.set_state(state, message, out);
+    }
+
+    /// A background request was answered or withdrawn. Outside a turn
+    /// nothing else may be reported until the work is done, so the state
+    /// moves on now.
+    fn unblock(&mut self, out: &mut Vec<Event>) {
+        if !self.turn_open && matches!(self.state, Some((RunState::Blocked { .. }, _))) {
+            self.rest(self.between_turns(), None, out);
+        }
+    }
+
+    /// The state outside a turn, with nothing to answer.
+    fn between_turns(&self) -> RunState {
+        if self.background_runs.is_empty() {
+            RunState::Idle
+        } else {
+            RunState::Waiting
         }
     }
 
@@ -1288,7 +1500,11 @@ impl AcpDriver {
             ),
             other => (RunState::Done, Some(other.to_owned())),
         };
-        self.set_state(state, message, out);
+        if state == RunState::Error {
+            self.set_state(state, message, out);
+        } else {
+            self.rest(state, message, out);
+        }
         out.push(Event::TurnCompleted);
     }
 
@@ -1384,13 +1600,20 @@ impl AcpDriver {
             .and_then(Value::as_str)
             .map(|t| self.scoped_tool(sid, t));
         let tool_call_id = scoped.as_ref().map(|(id, _)| id.clone());
+        let tagged = tool.pointer("/_meta/opencode~1child-session");
+        let owner = self.request_owner(sid, tagged, tool_call_id.as_deref());
         // agy puts its review on the request; the tool call may carry it too.
         let approval = self.approval_of(params).or_else(|| self.approval_of(tool));
         if let Some((tid, child)) = scoped {
+            let child = child.or_else(|| {
+                let id = str_at(tagged?, "id")?;
+                let item = self.subagent_for(id, str_at(tagged?, "parentID"))?;
+                Some((id.to_owned(), item))
+            });
             let before = self.reviewed(&tid);
             if self.open_tools.contains(&tid) {
                 self.upgrade_to_subagent(&tid, tool, child.map(|(c, _)| c), out);
-            } else {
+            } else if !matches!(owner, Owner::Job) {
                 self.start_tool(tid.clone(), tool, child, out);
             }
             self.note_approval(&tid, before, approval.clone(), out);
@@ -1418,12 +1641,13 @@ impl AcpDriver {
             && let Some(opt) = options
                 .iter()
                 .find(|o| o.kind == Some(PermissionOptionKind::AllowOnce))
-                .or_else(|| options.iter().find(|o| o.kind == Some(PermissionOptionKind::AllowAlways)))
+                .or_else(|| {
+                    options
+                        .iter()
+                        .find(|o| o.kind == Some(PermissionOptionKind::AllowAlways))
+                })
         {
-            self.answer_permission(
-                id,
-                json!({ "outcome": "selected", "optionId": opt.id }),
-            );
+            self.answer_permission(id, json!({ "outcome": "selected", "optionId": opt.id }));
             if let Some(tid) = tool_call_id {
                 out.push(Event::ItemApproval {
                     id: tid,
@@ -1442,15 +1666,19 @@ impl AcpDriver {
             .unwrap_or("Permission requested")
             .to_owned();
         let request_id = id_key(&id);
-        self.permissions.insert(
-            request_id.clone(),
-            PermissionWait {
-                rpc_id: id,
-                tool_call_id,
-                option_ids: options.iter().map(|o| o.id.clone()).collect(),
-                form: None,
-            },
-        );
+        let wait = PermissionWait {
+            rpc_id: id,
+            tool_call_id,
+            option_ids: options.iter().map(|o| o.id.clone()).collect(),
+            form: None,
+            title: title.clone(),
+            owner,
+        };
+        if let Some(tid) = wait.tool_call_id.clone().filter(|_| self.in_background(&wait)) {
+            self.background_tools.insert(tid);
+        }
+        self.settle_queued(out);
+        self.permissions.insert(request_id.clone(), wait);
         let native = tool
             .get("rawInput")
             .or_else(|| {
@@ -1465,6 +1693,12 @@ impl AcpDriver {
             .and_then(|w| w.tool_call_id.clone());
         // The tool call was started above when it wasn't open, so its kind is known.
         let detail = Some(self.items.preview(item_id.as_deref(), ItemKind::ToolCall, tool));
+        // Copilot 1.0.127+ asks about read-only shell commands in manual mode
+        // and marks them so.
+        let read_only = params
+            .pointer("/_meta/github.com~1copilot/readOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         out.push(Event::PermissionRequested {
             request_id,
             title: title.clone(),
@@ -1474,6 +1708,7 @@ impl AcpDriver {
             detail,
             native,
             approval,
+            read_only,
         });
         self.set_state(
             RunState::Blocked {
@@ -1482,6 +1717,38 @@ impl AcpDriver {
             Some(title),
             out,
         );
+    }
+
+    /// opencode asks one request at a time, so a new one means the last was
+    /// answered. For background work nothing else says so when another
+    /// client answered it: the child's own updates aren't reported.
+    fn settle_queued(&mut self, out: &mut Vec<Event>) {
+        if self.harness != Harness::Opencode {
+            return;
+        }
+        let (answered, open) = std::mem::take(&mut self.permissions)
+            .into_iter()
+            .partition(|(_, w)| self.in_background(w));
+        self.permissions = open;
+        for request_id in BTreeMap::into_keys(answered) {
+            out.push(Event::PermissionResolved { request_id });
+        }
+    }
+
+    /// Whose work a request from session `sid` about `tool_call_id` holds
+    /// up. `tagged` is opencode's `_meta` for a child session's request.
+    fn request_owner(&self, sid: Option<&str>, tagged: Option<&Value>, tool_call_id: Option<&str>) -> Owner {
+        let child = sid
+            .filter(|s| self.subagents.contains_key(*s))
+            .or_else(|| str_at(tagged?, "id"))
+            .or_else(|| self.opencode_child(tool_call_id?));
+        if let Some(child) = child {
+            return Owner::Child(Some(child.to_owned()));
+        }
+        let returned = tool_call_id.is_some_and(|t| {
+            !self.open_tools.contains(t) && self.items.native(t).is_some_and(|n| !n.is_null())
+        });
+        if returned { Owner::Job } else { Owner::Turn }
     }
 
     /// A form elicitation (opencode's question tool), asked as an ACC
@@ -1513,8 +1780,15 @@ impl AcpDriver {
             message
         };
         let request_id = id_key(&id);
-        let item_id =
-            str_at(params, "toolCallId").map(|t| self.scoped_tool(str_at(params, "sessionId"), t).0);
+        let sid = str_at(params, "sessionId");
+        let item_id = str_at(params, "toolCallId").map(|t| self.scoped_tool(sid, t).0);
+        let owner = match self.request_owner(sid, None, item_id.as_deref()) {
+            // opencode names no tool call when a child asks after the prompt
+            // that launched it. It withdraws a turn's own form itself.
+            Owner::Turn if self.harness == Harness::Opencode && item_id.is_none() => Owner::Child(None),
+            owner => owner,
+        };
+        self.settle_queued(out);
         self.permissions.insert(
             request_id.clone(),
             PermissionWait {
@@ -1522,6 +1796,8 @@ impl AcpDriver {
                 tool_call_id: item_id.clone(),
                 option_ids: Vec::new(),
                 form: Some(schema),
+                title: title.clone(),
+                owner,
             },
         );
         out.push(Event::PermissionRequested {
@@ -1533,6 +1809,7 @@ impl AcpDriver {
             detail: None,
             native,
             approval: None,
+            read_only: false,
         });
         self.set_state(
             RunState::Blocked {
@@ -1552,6 +1829,7 @@ impl AcpDriver {
             && self.permissions.remove(&request_id).is_some()
         {
             out.push(Event::PermissionResolved { request_id });
+            self.unblock(out);
             return;
         }
         if method != "session/update" {
@@ -1711,10 +1989,7 @@ impl AcpDriver {
             return;
         }
         self.open_turn(out);
-        let blocked = matches!(self.state, Some((RunState::Blocked { .. }, _)));
-        if !blocked || self.permissions.is_empty() {
-            self.set_state(RunState::Working { progress: None }, None, out);
-        }
+        self.rest(RunState::Working { progress: None }, None, out);
     }
 
     /// A compaction's progress, from `compaction_update` or opencode's
@@ -1726,7 +2001,7 @@ impl AcpDriver {
             return;
         }
         match status {
-            "in_progress" | "started" => self.set_state(
+            "in_progress" | "started" => self.rest(
                 RunState::Working { progress: None },
                 Some("Compacting".into()),
                 out,
@@ -2006,7 +2281,7 @@ impl AcpDriver {
                     return;
                 };
                 let id = id.as_str();
-                self.resolve_permissions_for(id, out);
+                self.resolve_permissions_for(id, update, out);
                 let before = self.reviewed(id);
                 if self.open_tools.contains(id) {
                     self.upgrade_to_subagent(id, update, Some(child.clone()), out);
@@ -2058,13 +2333,8 @@ impl AcpDriver {
         }
         if self.turn_open {
             self.working(out);
-        } else if matches!(self.state, Some((RunState::Blocked { .. }, _))) && self.permissions.is_empty() {
-            let rest = if self.background_runs.is_empty() {
-                RunState::Idle
-            } else {
-                RunState::Waiting
-            };
-            self.set_state(rest, None, out);
+        } else {
+            self.unblock(out);
         }
     }
 
@@ -2291,7 +2561,7 @@ impl AcpDriver {
             out.push(native("tool_call_update", update));
             return;
         };
-        self.resolve_permissions_for(id, out);
+        self.resolve_permissions_for(id, update, out);
         if self.on_detached_tool(id, update, out) || self.on_finished_tool(id, update, out) {
             return;
         }
@@ -2345,8 +2615,21 @@ impl AcpDriver {
 
     /// Progress on a tool call means its permission was answered, possibly
     /// by another client sharing this agent. Not a question: its tool call
-    /// runs on while it waits.
-    fn resolve_permissions_for(&mut self, id: &str, out: &mut Vec<Event>) {
+    /// runs on while it waits. Nor when the call moved to the background
+    /// (opencode: `rawOutput.metadata.jobID`): the job still waits for it.
+    fn resolve_permissions_for(&mut self, id: &str, update: &Value, out: &mut Vec<Event>) {
+        if is_final(update)
+            && update
+                .pointer("/rawOutput/metadata/jobID")
+                .is_some_and(Value::is_string)
+        {
+            for w in self.permissions.values_mut() {
+                if w.tool_call_id.as_deref() == Some(id) && matches!(w.owner, Owner::Turn) {
+                    w.owner = Owner::Job;
+                }
+            }
+            return;
+        }
         let answered: Vec<String> = self
             .permissions
             .iter()
@@ -2788,8 +3071,12 @@ impl Driver for AcpDriver {
     /// once nothing is waiting on the user and no tool call is running.
     fn quiet_after_ms(&self) -> Option<u64> {
         let woken = self.turn_open && !self.turn_running();
-        let held =
-            self.replaying || !self.heard || !self.permissions.is_empty() || !self.open_tools.is_empty();
+        let tools_run = if self.turn_running() {
+            !self.open_tools.is_empty()
+        } else {
+            !self.open_tools.is_subset(&self.background_tools)
+        };
+        let held = self.replaying || !self.heard || !self.permissions.is_empty() || tools_run;
         ((woken || !self.background_runs.is_empty()) && !held).then_some(WOKEN_TURN_QUIET_MS)
     }
 
@@ -2797,6 +3084,11 @@ impl Driver for AcpDriver {
         let mut out = Vec::new();
         if self.quiet_after_ms().is_none() {
             return out;
+        }
+        for id in std::mem::take(&mut self.background_tools) {
+            if self.open_tools.remove(&id) {
+                self.items.complete(id, Value::Null, &mut out);
+            }
         }
         self.finish_background_runs(&mut out);
         if self.turn_open && !self.turn_running() {
@@ -3079,14 +3371,14 @@ impl AcpDriver {
             } => {
                 validate_attachments(&attachments)?;
                 // No session yet (still handshaking, opening, or waiting on
-                // auth), or a new/forked session is opening: hold the prompt
+                // auth), or switching to a new/forked session: hold the prompt
                 // instead of dropping it or sending it to the old session,
                 // and flush it the moment the new session opens.
                 let opening = self
                     .pending
                     .values()
                     .any(|p| matches!(p, Pending::NewSession | Pending::Fork));
-                if (self.session_id.is_none() || opening) && self.phase != Phase::Failed {
+                if (self.session_id.is_none() || self.switching || opening) && self.phase != Phase::Failed {
                     self.queued_prompts.push((text, attachments));
                     return Ok(Vec::new());
                 }
@@ -3095,8 +3387,11 @@ impl AcpDriver {
             Command::Interrupt => {
                 let sid = self.require_session()?;
                 // The spec requires answering open permission requests with
-                // `cancelled` once the client cancels.
-                for (_, wait) in std::mem::take(&mut self.permissions) {
+                // `cancelled` once the client cancels. Cancelling only stops
+                // the turn, so background work keeps its requests; if the
+                // agent stopped it too, it withdraws them.
+                for (request_id, wait) in self.take_turn_requests() {
+                    self.echoes.push(Event::PermissionResolved { request_id });
                     if wait.form.is_some() {
                         self.answer_form(wait.rpc_id, "cancel", None);
                     } else {
@@ -3115,12 +3410,14 @@ impl AcpDriver {
                 // Free the session left behind; the agent keeps it on disk.
                 let mut bytes = match self.session_id.clone() {
                     Some(sid) if self.close_session => {
+                        self.closed_session = Some(sid.clone());
                         self.request("session/close", json!({ "sessionId": sid }), Pending::Close)
                     }
                     _ => Vec::new(),
                 };
                 // The new session keeps the launch system prompt.
                 let params = self.session_params(None);
+                self.switching = true;
                 bytes.extend(self.request("session/new", params, Pending::NewSession));
                 Ok(bytes)
             }
@@ -3131,6 +3428,7 @@ impl AcpDriver {
                 let sid = self.require_session()?;
                 self.check_http_mcp()?;
                 let params = self.session_params(Some(&sid));
+                self.switching = true;
                 Ok(self.request("session/fork", params, Pending::Fork))
             }
             Command::Compact { hint } => self.slash(
@@ -3173,6 +3471,18 @@ impl AcpDriver {
                     .permissions
                     .remove(&request_id)
                     .ok_or_else(|| DriverError::UnknownRequest(request_id.clone()))?;
+                if wait.form.is_none() && !wait.option_ids.is_empty() && !wait.option_ids.contains(&option_id)
+                {
+                    self.permissions.insert(request_id.clone(), wait);
+                    return Err(DriverError::InvalidOption(option_id));
+                }
+                // The state leaves `blocked` on the agent's next update,
+                // which may be long in coming from background work.
+                if self.in_background(&wait) {
+                    let mut out = std::mem::take(&mut self.echoes);
+                    self.unblock(&mut out);
+                    self.echoes = out;
+                }
                 if let Some(schema) = &wait.form {
                     match option_id.as_str() {
                         "decline" | "cancel" => self.answer_form(wait.rpc_id, &option_id, None),
@@ -3184,11 +3494,6 @@ impl AcpDriver {
                     }
                     return Ok(std::mem::take(&mut self.outgoing));
                 }
-                if !wait.option_ids.is_empty() && !wait.option_ids.contains(&option_id) {
-                    self.permissions.insert(request_id.clone(), wait);
-                    return Err(DriverError::InvalidOption(option_id));
-                }
-                // The state leaves `blocked` on the agent's next update.
                 self.answer_permission(
                     wait.rpc_id,
                     json!({ "outcome": "selected", "optionId": option_id }),
@@ -3416,24 +3721,80 @@ fn parse_commands(list: Option<&Value>) -> Vec<CommandEntry> {
         .collect()
 }
 
-/// Appends the provider's HTTP status and retry delay, when a failed prompt's
-/// error `data` carries them (opencode: `status`, `retryAfterMs`), so a
-/// rate-limited turn reads "Rate limit reached (429), retry in 60 s".
+/// Says that a quota is reached, unless the agent's own text already names
+/// the quota: "Quota reached: Weekly limit reached".
+fn quota_reached(message: String) -> String {
+    if message.to_lowercase().contains("quota") {
+        message
+    } else {
+        format!("Quota reached: {message}")
+    }
+}
+
+/// Appends the provider's HTTP status and when to try again, when an error's
+/// `data` carries them, so a rate-limited turn reads "Rate limit reached
+/// (429), retry in 60 s". opencode sends `status` and `retryAfterMs`, the
+/// quotas-and-limits RFD `resetsAt`; the reset time wins if both are there.
 fn with_provider_detail(mut message: String, data: Option<&Value>) -> String {
     let Some(data) = data else { return message };
     if let Some(status) = data.get("status").and_then(Value::as_u64) {
         message.push_str(&format!(" ({status})"));
     }
-    if let Some(ms) = data
+    if let Some(at) = str_at(data, "resetsAt").and_then(reset_time) {
+        message.push_str(&format!(", resets {at}"));
+    } else if let Some(ms) = data
         .get("retryAfterMs")
         .and_then(Value::as_f64)
         .filter(|ms| *ms > 0.0)
     {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let secs = (ms / 1000.0).ceil() as u64;
-        message.push_str(&format!(", retry in {secs} s"));
+        message.push_str(&format!(", retry in {}", delay(secs)));
     }
     message
+}
+
+/// A delay to read: seconds below two minutes, then hours and minutes,
+/// rounded up so a retry is never early.
+fn delay(secs: u64) -> String {
+    if secs < 120 {
+        return format!("{secs} s");
+    }
+    let mins = secs.div_ceil(60);
+    match (mins / 60, mins % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// An RFC 3339 time to the minute, in the offset it was sent with
+/// (`2026-10-06 18:00 UTC`); `None` for anything else. Absolute, since
+/// drivers have no clock to count down from.
+fn reset_time(s: &str) -> Option<String> {
+    let shaped = |part: &str, shape: &str| {
+        part.len() == shape.len()
+            && part.bytes().zip(shape.bytes()).all(|(b, want)| match want {
+                b'0' => b.is_ascii_digit(),
+                _ => b == want,
+            })
+    };
+    let (date, time, rest) = (s.get(..10)?, s.get(11..19)?, s.get(19..)?);
+    if !shaped(date, "0000-00-00")
+        || !matches!(s.as_bytes()[10], b'T' | b't' | b' ')
+        || !shaped(time, "00:00:00")
+    {
+        return None;
+    }
+    let offset = rest
+        .strip_prefix('.')
+        .map_or(rest, |r| r.trim_start_matches(|c: char| c.is_ascii_digit()));
+    let zone = match offset {
+        "Z" | "z" | "+00:00" | "-00:00" => "UTC".to_owned(),
+        o if shaped(o, "+00:00") || shaped(o, "-00:00") => format!("UTC{o}"),
+        _ => return None,
+    };
+    Some(format!("{date} {} {zone}", &time[..5]))
 }
 
 #[cfg(test)]

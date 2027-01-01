@@ -37,6 +37,11 @@ pub enum ItemDetail {
         /// Files the tool acts on, as the harness gave them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         paths: Vec<String>,
+        /// The latest status message of a call that is still running
+        /// ("Waiting for input"), where the harness sends one. `None` once
+        /// the call or its turn ended.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<String>,
     },
     Command {
         tool: String,
@@ -528,6 +533,7 @@ fn tool_of(name: &str, kind: ToolKind, input: &Value, output: Option<String>) ->
         input: input.clone(),
         output,
         paths: input_paths(input),
+        progress: None,
     }
 }
 
@@ -578,11 +584,31 @@ fn without_bookkeeping(ext: &Value) -> Value {
 /// which every line of the report is indented by two spaces.
 const HAND_BACK_MARK: &str = "The report follows:\n";
 
+/// How Claude 2.1.353 points at a report sent with `SubagentHandback`, in
+/// the Agent call's result and in the task's `summary`: the report itself
+/// is in the task's `handback_report`.
+const HANDED_BACK_ELSEWHERE: &str = "This agent's report was delivered to you as a message";
+
+/// The report a subagent sent with `SubagentHandback` (Claude 2.1.353, in
+/// auto mode), under auto mode's warning when the review flagged it.
+fn claude_handback(task: &Value) -> Option<String> {
+    let report = task.get("handback_report")?;
+    let text = str_at(report, "text").map(str::trim).filter(|t| !t.is_empty())?;
+    Some(
+        match str_at(report, "note").map(str::trim).filter(|n| !n.is_empty()) {
+            Some(note) => format!("{note}\n\n{text}"),
+            None => text.to_owned(),
+        },
+    )
+}
+
 /// The report inside a Claude subagent's tool result. Claude 2.1 wraps it
 /// in a "[Subagent hand-back]" preamble and indents it; older versions
 /// return it bare. A background launch's acknowledgement is no report.
 fn claude_report(text: &str) -> Option<String> {
-    if text.starts_with("Async agent launched successfully") {
+    if text.starts_with("Async agent launched successfully")
+        || text.trim_start().starts_with(HANDED_BACK_ELSEWHERE)
+    {
         return None;
     }
     let report = match text.split_once(HAND_BACK_MARK) {
@@ -628,7 +654,9 @@ fn claude_subagent(name: &str, ext: &Value, text: &str) -> ItemDetail {
             .or_else(|| owned(result, "prompt")),
         child: owned(result, "agentId").or_else(|| owned(task, "task_id")),
         status,
-        output: report.or_else(|| owned(task, "summary")),
+        output: claude_handback(task).or(report).or_else(|| {
+            owned(task, "summary").filter(|s| !s.trim_start().starts_with(HANDED_BACK_ELSEWHERE))
+        }),
         model: owned(result, "resolvedModel"),
         background: result.get("isAsync").and_then(Value::as_bool) == Some(true)
             || task.get("is_backgrounded").and_then(Value::as_bool) == Some(true),
@@ -1140,6 +1168,7 @@ fn acp_mcp_call(ext: &Value, title: String, output: Option<String>) -> ItemDetai
         input,
         output,
         paths: Vec::new(),
+        progress: None,
     }
 }
 
@@ -1253,6 +1282,7 @@ fn acp(kind: ItemKind, ext: &Value, text: &str) -> ItemDetail {
         input,
         output,
         paths,
+        progress: None,
     }
 }
 
@@ -1303,6 +1333,9 @@ struct Tracked {
     text: String,
     /// Whether any text was streamed in.
     streamed: bool,
+    /// The running call's latest status message ([`ItemFeed::progress`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    progress: Option<String>,
 }
 
 impl ItemFeed {
@@ -1330,6 +1363,7 @@ impl ItemFeed {
             ext: Value::Null,
             text: String::new(),
             streamed: false,
+            progress: None,
         });
         tracked.kind = kind;
         if !is_message(kind) {
@@ -1367,11 +1401,33 @@ impl ItemFeed {
         out.push(Event::ItemUpdated { id, detail, native });
     }
 
+    /// The latest status message of a running tool call, or `None` when it
+    /// no longer has one. Items that never started, and clearing where
+    /// there is nothing to clear, emit nothing. The message is kept out of
+    /// the merged native JSON, which can't drop a key again.
+    pub fn progress(&mut self, id: impl Into<ItemId>, message: Option<String>, out: &mut Vec<Event>) {
+        let id = id.into();
+        let Some(t) = self.items.get_mut(&id) else { return };
+        if message.is_none() && t.progress.is_none() {
+            return;
+        }
+        t.progress = message;
+        let detail = self.view(&id);
+        out.push(Event::ItemUpdated {
+            id,
+            detail,
+            native: Value::Null,
+        });
+    }
+
     /// The item finished. Failed when the harness's JSON says so (an error
     /// flag, or a failed, declined or rejected status).
     pub fn complete(&mut self, id: impl Into<ItemId>, native: Value, out: &mut Vec<Event>) {
         let id = id.into();
         self.absorb(&id, &native);
+        if let Some(t) = self.items.get_mut(&id) {
+            t.progress = None;
+        }
         // Some harnesses only put a message's text in its completion.
         if let Some(t) = self.items.get_mut(&id)
             && is_message(t.kind)
@@ -1432,16 +1488,21 @@ impl ItemFeed {
                     ext: native.clone(),
                     text: String::new(),
                     streamed: false,
+                    progress: None,
                 },
             );
         }
     }
 
     fn view(&self, id: &str) -> ItemDetail {
-        match self.items.get(id) {
-            Some(t) => detail(self.harness, t.kind, &t.ext, &t.text),
-            None => ItemDetail::Text,
+        let Some(t) = self.items.get(id) else {
+            return ItemDetail::Text;
+        };
+        let mut detail = detail(self.harness, t.kind, &t.ext, &t.text);
+        if let ItemDetail::Tool { progress, .. } = &mut detail {
+            progress.clone_from(&t.progress);
         }
+        detail
     }
 }
 
@@ -1659,6 +1720,7 @@ mod tests {
                 input: json!({"path": "a"}),
                 output: Some("body".into()),
                 paths: vec!["a".into()],
+                progress: None,
             }
         );
     }
@@ -1675,6 +1737,7 @@ mod tests {
                 input: json!({"query": "rust 2024"}),
                 output: None,
                 paths: vec![],
+                progress: None,
             }
         );
         let ext = json!({"type": "imageView", "id": "iv1", "path": "/w/a.png",
@@ -1841,6 +1904,34 @@ mod tests {
         assert_eq!(output.as_deref(), Some("Reading files"));
         assert_eq!(status.as_deref(), Some("running"));
         assert_eq!(child.as_deref(), Some("a2"));
+    }
+
+    #[test]
+    fn claude_subagent_report_from_its_handback() {
+        let pointer = "This agent's report was delivered to you as a message from \"a3\" (its SubagentHandback call). Read it there; it is not repeated here.\n";
+        let output = |task: Value| {
+            let ext = json!({"name": "Agent", "input": {"description": "Bg"},
+                "content": [{"type": "text", "text": format!("  {pointer}  \nagentId: a3")}],
+                "task": task});
+            let ItemDetail::Subagent { output, .. } = detail(Harness::Claude, ItemKind::Subagent, &ext, "")
+            else {
+                panic!()
+            };
+            output
+        };
+        let report = json!({"text": "Found x", "toolUseId": "toolu_h"});
+        assert_eq!(
+            output(json!({"summary": pointer, "handback": "send", "handback_report": report})).as_deref(),
+            Some("Found x")
+        );
+        // Flagged by auto mode's review: the warning above the report.
+        let flagged = json!({"text": "Found x", "note": "SECURITY WARNING: check it"});
+        assert_eq!(
+            output(json!({"handback": "flagged", "handback_report": flagged})).as_deref(),
+            Some("SECURITY WARNING: check it\n\nFound x")
+        );
+        // Withheld: no report, and the pointer is none either.
+        assert_eq!(output(json!({"summary": pointer, "handback": "withheld"})), None);
     }
 
     #[test]

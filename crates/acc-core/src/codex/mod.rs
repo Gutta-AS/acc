@@ -5,7 +5,7 @@
 //! server also sends requests back (approvals, user input), which must always
 //! be answered. Checked against `codex-cli` 0.166.0 with
 //! `codex app-server generate-ts --experimental`; the fixtures under
-//! `tests/fixtures/codex` are recorded from 0.162.1.
+//! `tests/fixtures/codex` are recorded from 0.162.1 (the goal one from 0.172.0).
 //!
 //! What maps where:
 //! - Session: `thread/start` (new) or `thread/resume` (resume and
@@ -14,7 +14,8 @@
 //! - State: `thread/status/changed` (idle / active with waiting flags /
 //!   systemError) plus `turn/started` and `turn/completed`.
 //! - Items: `item/started`, the `item/*/delta` notifications and
-//!   `item/completed`.
+//!   `item/completed`; `item/mcpToolCall/progress` (0.180) is the running
+//!   call's status message.
 //! - Permissions: `approvalsReviewer: "user"` on every thread, so approvals
 //!   reach ACC rather than Codex's automatic reviewer;
 //!   `item/commandExecution/requestApproval`,
@@ -30,7 +31,7 @@
 //!   `permissionProfile/list`. Changes ride on the next `turn/start`, where
 //!   Codex makes them sticky.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value, json};
 
@@ -167,9 +168,17 @@ pub struct CodexDriver {
     /// Each subagent thread's last agent message, its report to the parent.
     #[serde(default)]
     child_reports: HashMap<String, String>,
-    /// Prompts sent before `thread/start` or `thread/resume` answered,
-    /// flushed in order once the thread opens.
+    /// Running `mcpToolCall` items → the turn each belongs to, to clear
+    /// their status message when the turn ends without completing them.
+    #[serde(default)]
+    mcp_calls: BTreeMap<String, Option<String>>,
+    /// Prompts sent before `thread/start`, `thread/resume`, or `thread/fork`
+    /// answered, flushed in order once the thread opens.
     queued_prompts: Vec<(String, Vec<Attachment>)>,
+    /// True while a `Command::New` or `Command::Fork` RPC is awaiting its
+    /// new thread so prompts queue instead of hitting the old thread.
+    #[serde(default)]
+    switching: bool,
     commands: Vec<CommandEntry>,
     options: Vec<OptionDef>,
     transmit: Vec<u8>,
@@ -211,7 +220,9 @@ impl CodexDriver {
             child_threads: HashMap::new(),
             unclaimed_spawns: Vec::new(),
             child_reports: HashMap::new(),
+            mcp_calls: BTreeMap::new(),
             queued_prompts: Vec::new(),
+            switching: false,
             commands: Vec::new(),
             options: Vec::new(),
             account: None,
@@ -221,6 +232,17 @@ impl CodexDriver {
         d.rebuild_commands();
         d.rebuild_options();
         d
+    }
+
+    fn flush_queued_prompts(&mut self) {
+        if self.switching || self.thread_id.is_none() {
+            return;
+        }
+        for (text, attachments) in std::mem::take(&mut self.queued_prompts) {
+            if let Ok(bytes) = self.try_prompt(text, attachments) {
+                self.transmit.extend(bytes);
+            }
+        }
     }
 
     /// The Codex thread id, once a thread is started or resumed.
@@ -333,6 +355,10 @@ impl CodexDriver {
                     message: format!("Codex: {msg}"),
                 });
             }
+            if kind == Req::Thread {
+                self.switching = false;
+                self.flush_queued_prompts();
+            }
             return;
         }
         let result = v.get("result").cloned().unwrap_or(Value::Null);
@@ -427,6 +453,8 @@ impl CodexDriver {
             return;
         };
         let Some(id) = owned(thread, "id") else { return };
+        self.end_mcp_calls(None, out);
+        self.switching = false;
         self.thread_id = Some(id.clone());
         self.turn_id = None;
         self.model = owned(result, "model").or_else(|| owned(thread, "model"));
@@ -464,11 +492,7 @@ impl CodexDriver {
             RunState::Idle
         };
         self.set_state(state, None, out);
-        for (text, attachments) in std::mem::take(&mut self.queued_prompts) {
-            if let Ok(bytes) = self.try_prompt(text, attachments) {
-                self.transmit.extend(bytes);
-            }
-        }
+        self.flush_queued_prompts();
     }
 
     // ---- notifications ---------------------------------------------------
@@ -476,6 +500,13 @@ impl CodexDriver {
     fn on_notification(&mut self, method: &str, v: &Value, raw: &str, out: &mut Vec<Event>) {
         let p = v.get("params").cloned().unwrap_or(Value::Null);
         let ours = str_at(&p, "threadId").is_none_or(|t| Some(t) == self.thread_id.as_deref());
+        if method == "turn/completed" {
+            // Any turn: a subagent's, or a stale one's late completion.
+            // Before the state changes, which settles the turn's items.
+            if let Some(turn) = p.pointer("/turn/id").and_then(Value::as_str) {
+                self.end_mcp_calls(Some(turn), out);
+            }
+        }
         match method {
             "thread/status/changed" if ours => {
                 let status = p.get("status").cloned().unwrap_or(Value::Null);
@@ -545,6 +576,9 @@ impl CodexDriver {
                     self.adopt_children(item);
                     let parent = self.parent_for(&p);
                     if let (Some(id), Some(kind)) = (owned(item, "id"), item_kind(item)) {
+                        if str_at(item, "type") == Some("mcpToolCall") {
+                            self.mcp_calls.insert(id.clone(), owned(&p, "turnId"));
+                        }
                         self.items.start(id.clone(), kind, parent, ext, out);
                         // User messages and some others have no delta stream.
                         if let Some(text) = initial_text(item) {
@@ -569,8 +603,18 @@ impl CodexDriver {
                     } else {
                         let mut native = item.clone();
                         drop_image_data(&mut native);
+                        self.mcp_calls.remove(&id);
                         self.items.complete(id, native, out);
                     }
+                }
+            }
+            // A late message must not mark a finished call as running.
+            "item/mcpToolCall/progress" => {
+                if let Some(id) = owned(&p, "itemId")
+                    && self.mcp_calls.contains_key(&id)
+                {
+                    let message = owned(&p, "message").filter(|m| !m.trim().is_empty());
+                    self.items.progress(id, message, out);
                 }
             }
             "item/agentMessage/delta"
@@ -723,7 +767,6 @@ impl CodexDriver {
             | "item/reasoning/summaryPartAdded"
             | "item/commandExecution/terminalInteraction"
             | "item/fileChange/patchUpdated"
-            | "item/mcpToolCall/progress"
             | "hook/started"
             | "hook/completed"
             | "mcpServer/startupStatus/updated"
@@ -741,9 +784,24 @@ impl CodexDriver {
             | "thread/closed"
             | "thread/deleted"
             | "thread/environment/connected"
-            | "thread/environment/disconnected" => {}
+            | "thread/environment/disconnected"
+            // The thread's first unread turn, for a client's unread marker (0.172).
+            | "thread/readState/changed" => {}
             _ => out.push(Event::Unrecognized { raw: raw.to_owned() }),
         }
+    }
+
+    /// The MCP calls of `turn` (`None`: of every turn) no longer run,
+    /// completed or not: clears their status messages.
+    fn end_mcp_calls(&mut self, turn: Option<&str>, out: &mut Vec<Event>) {
+        let items = &mut self.items;
+        self.mcp_calls.retain(|id, of| {
+            let ended = turn.is_none() || of.as_deref() == turn;
+            if ended {
+                items.progress(id.as_str(), None, out);
+            }
+            !ended
+        });
     }
 
     /// Remembers which item spawned which thread, so the child thread's
@@ -904,17 +962,33 @@ impl CodexDriver {
                 let text = str_at(&params, "message")
                     .or_else(|| str_at(&params, "title"))
                     .unwrap_or("");
-                // Forms need structured content ACC can't fill in yet; only URL flows can be accepted.
-                let mut options = Vec::new();
-                if matches!(str_at(&params, "mode"), Some("url" | "openai/userVerification")) {
-                    options.push(opt("accept", "Accept"));
+                let title = format!("{server}: {}", wire::one_line(text, 200));
+                if is_mcp_tool_approval(&params) {
+                    let mut options = vec![opt("accept", "Allow").with_kind(PermissionOptionKind::AllowOnce)];
+                    if elicitation_persists(&params, "session") {
+                        options.push(
+                            opt("accept_session", "Allow for session")
+                                .with_kind(PermissionOptionKind::AllowAlways),
+                        );
+                    }
+                    if elicitation_persists(&params, "always") {
+                        options.push(
+                            opt("accept_always", "Always allow").with_kind(PermissionOptionKind::AllowAlways),
+                        );
+                    }
+                    options.push(opt("decline", "Deny").with_kind(PermissionOptionKind::RejectOnce));
+                    options.push(opt("cancel", "Cancel"));
+                    (title, options, BlockKind::Permission)
+                } else {
+                    // Forms with fields need structured content ACC can't fill in yet;
+                    // URL flows, user verification, and empty confirmation forms can be accepted.
+                    let mut options = Vec::new();
+                    if elicitation_can_accept(&params) {
+                        options.push(opt("accept", "Accept"));
+                    }
+                    options.extend([opt("decline", "Decline"), opt("cancel", "Cancel")]);
+                    (title, options, BlockKind::Question)
                 }
-                options.extend([opt("decline", "Decline"), opt("cancel", "Cancel")]);
-                (
-                    format!("{server}: {}", wire::one_line(text, 200)),
-                    options,
-                    BlockKind::Question,
-                )
             }
             // Dynamic tools, auth refresh, attestation and the v1 approval
             // methods aren't used by ACC; refuse them so Codex never hangs.
@@ -928,16 +1002,40 @@ impl CodexDriver {
         };
         let key = request_key(&id);
         let item_id = owned(&params, "itemId");
-        let item = match method.as_str() {
-            "item/commandExecution/requestApproval" => Some(("commandExecution", ItemKind::CommandExecution)),
-            "item/fileChange/requestApproval" => Some(("fileChange", ItemKind::FileChange)),
+        let detail = match method.as_str() {
+            "item/commandExecution/requestApproval" => {
+                let mut native = json!({ "type": "commandExecution" });
+                crate::item::merge(&mut native, &params);
+                Some(
+                    self.items
+                        .preview(item_id.as_deref(), ItemKind::CommandExecution, &native),
+                )
+            }
+            "item/fileChange/requestApproval" => {
+                let mut native = json!({ "type": "fileChange" });
+                crate::item::merge(&mut native, &params);
+                Some(
+                    self.items
+                        .preview(item_id.as_deref(), ItemKind::FileChange, &native),
+                )
+            }
+            "mcpServer/elicitation/request" if is_mcp_tool_approval(&params) => {
+                let native = json!({
+                    "type": "mcpToolCall",
+                    "server": str_at(&params, "serverName").unwrap_or("mcp"),
+                    "tool": params
+                        .pointer("/_meta/tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool"),
+                    "arguments": params
+                        .pointer("/_meta/tool_params")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                });
+                Some(self.items.preview(None, ItemKind::ToolCall, &native))
+            }
             _ => None,
         };
-        let detail = item.map(|(ty, kind)| {
-            let mut native = json!({ "type": ty });
-            crate::item::merge(&mut native, &params);
-            self.items.preview(item_id.as_deref(), kind, &native)
-        });
         let native = params.clone();
         self.requests
             .insert(key.clone(), ServerRequest { id, method, params });
@@ -950,6 +1048,7 @@ impl CodexDriver {
             detail,
             native,
             approval: None,
+            read_only: false,
         });
         self.set_state(RunState::Blocked { kind }, None, out);
     }
@@ -988,10 +1087,32 @@ impl CodexDriver {
                 json!({"answers": answers})
             }
             "mcpServer/elicitation/request" => {
-                if !matches!(option_id, "accept" | "decline" | "cancel") {
-                    return Err(invalid());
+                let form_content = if str_at(&req.params, "mode") == Some("form") {
+                    json!({})
+                } else {
+                    Value::Null
+                };
+                match option_id {
+                    "accept" if is_mcp_tool_approval(&req.params) || elicitation_can_accept(&req.params) => {
+                        json!({"action": "accept", "content": form_content, "_meta": null})
+                    }
+                    "accept_session"
+                        if is_mcp_tool_approval(&req.params)
+                            && elicitation_persists(&req.params, "session") =>
+                    {
+                        json!({"action": "accept", "content": form_content, "_meta": {"persist": "session"}})
+                    }
+                    "accept_always"
+                        if is_mcp_tool_approval(&req.params)
+                            && elicitation_persists(&req.params, "always") =>
+                    {
+                        json!({"action": "accept", "content": form_content, "_meta": {"persist": "always"}})
+                    }
+                    "decline" | "cancel" => {
+                        json!({"action": option_id, "content": null, "_meta": null})
+                    }
+                    _ => return Err(invalid()),
                 }
-                json!({"action": option_id, "content": null, "_meta": null})
             }
             _ => return Err(DriverError::UnknownRequest(request_id.to_owned())),
         };
@@ -1436,10 +1557,11 @@ impl Driver for CodexDriver {
                 text, attachments, ..
             } => {
                 validate_attachments(&attachments)?;
-                // `thread/start` or `thread/resume` hasn't answered yet: hold
-                // the prompt instead of `turn()` dropping it with
-                // `DriverError::NotStarted`, and send it once the thread opens.
-                if self.thread_id.is_none() {
+                // `thread/start`, `thread/resume`, or `thread/fork` hasn't
+                // answered yet: hold the prompt instead of dropping it or
+                // sending it to the old thread, and send it once the new
+                // thread opens.
+                if self.thread_id.is_none() || self.switching {
                     self.queued_prompts.push((text, attachments));
                     return Ok(Vec::new());
                 }
@@ -1459,7 +1581,10 @@ impl Driver for CodexDriver {
                 let thread = self.thread()?;
                 Ok(self.request("thread/compact/start", json!({"threadId": thread}), Req::Other))
             }
-            Command::New => Ok(self.request("thread/start", self.thread_params(), Req::Thread)),
+            Command::New => {
+                self.switching = true;
+                Ok(self.request("thread/start", self.thread_params(), Req::Thread))
+            }
             Command::Fork => {
                 let thread = self.thread()?;
                 let mut p = Map::new();
@@ -1471,6 +1596,7 @@ impl Driver for CodexDriver {
                 if let Some(config) = self.mcp_config() {
                     p.insert("config".into(), config);
                 }
+                self.switching = true;
                 Ok(self.request("thread/fork", Value::Object(p), Req::Thread))
             }
             Command::Rename { name } => {
@@ -1628,6 +1754,31 @@ fn request_key(id: &Value) -> String {
     }
 }
 
+/// Codex 0.177+ asks for MCP tool-call approval via `mcpServer/elicitation/request`
+/// with `mode: "form"` and `_meta.codex_approval_kind == "mcp_tool_call"`.
+fn is_mcp_tool_approval(params: &Value) -> bool {
+    params
+        .pointer("/_meta/codex_approval_kind")
+        .and_then(Value::as_str)
+        == Some("mcp_tool_call")
+}
+
+fn elicitation_persists(params: &Value, scope: &str) -> bool {
+    params
+        .pointer("/_meta/persist")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(scope)))
+}
+
+fn elicitation_can_accept(params: &Value) -> bool {
+    matches!(str_at(params, "mode"), Some("url" | "openai/userVerification"))
+        || (str_at(params, "mode") == Some("form")
+            && params
+                .pointer("/requestedSchema/properties")
+                .and_then(Value::as_object)
+                .is_some_and(Map::is_empty))
+}
+
 fn decision_options(offered: &[&str]) -> Vec<PermissionOption> {
     let all = [
         ("accept", "Allow", Some(PermissionOptionKind::AllowOnce)),
@@ -1719,8 +1870,6 @@ fn initial_text(item: &Value) -> Option<String> {
     }
 }
 
-/// A `TurnError`'s message on one line, named by its `codexErrorInfo` where
-/// the kind says more than the message (0.166).
 /// A `ThreadGoal`: `objective`, `status`, `tokensUsed`, `tokenBudget`,
 /// `timeUsedSeconds`. `None` without an objective.
 fn goal_of(g: &Value) -> Option<Goal> {
@@ -1734,6 +1883,8 @@ fn goal_of(g: &Value) -> Option<Goal> {
     })
 }
 
+/// A `TurnError`'s message on one line, named by its `codexErrorInfo` where
+/// the kind says more than the message (0.166).
 fn turn_error(err: &Value) -> Option<String> {
     let msg = str_at(err, "message").filter(|m| !m.is_empty());
     // Unit kinds are strings; kinds with fields are one-key objects.
@@ -1754,12 +1905,37 @@ fn turn_error(err: &Value) -> Option<String> {
         Some("apiKeySpendLimitExceeded") => "API spend limit reached (API key)",
         Some("projectSpendLimitExceeded") => "API spend limit reached (project)",
         Some("organizationSpendLimitExceeded") => "API spend limit reached (organization)",
+        // A managed gateway's spend cap (0.178); the message says how to
+        // restore access.
+        Some("gatewaySpendLimitExceeded") => "Gateway spend limit reached",
+        Some("rateLimitExceeded") => "Rate limited",
+        // Retries ran out on HTTP 429 (0.178): the message ends with
+        // ". Try again at <UTC time>." when the server sent a delay.
+        Some("responseTooManyFailedAttempts")
+            if err
+                .pointer("/codexErrorInfo/responseTooManyFailedAttempts/httpStatusCode")
+                .and_then(Value::as_u64)
+                == Some(429) =>
+        {
+            if let Some(at) = msg.and_then(retry_at) {
+                return Some(format!("Rate limited: try again at {at}"));
+            }
+            "Rate limited"
+        }
         _ => return msg.map(|m| wire::one_line(m, 200)),
     };
     Some(wire::one_line(
         &msg.map_or_else(|| label.to_owned(), |m| format!("{label}: {m}")),
         200,
     ))
+}
+
+/// The deadline in a terminal rate-limit message: "… Try again at
+/// 2026-12-21 22:30:00 UTC.".
+fn retry_at(msg: &str) -> Option<&str> {
+    let (_, at) = msg.rsplit_once("Try again at ")?;
+    let at = at.trim_end().trim_end_matches('.');
+    (!at.is_empty()).then_some(at)
 }
 
 /// Text of a finished item, used when replaying thread history.
