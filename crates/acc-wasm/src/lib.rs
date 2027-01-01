@@ -41,7 +41,7 @@ pub use session::*;
 
 #[wasm_bindgen(typescript_custom_section)]
 const TS_TYPES: &str = r#"
-export type HarnessId = "claude" | "codex" | "cursor" | "copilot" | "pi" | "opencode" | "antigravity";
+export type HarnessId = "claude" | "codex" | "cursor" | "copilot" | "pi" | "opencode" | "antigravity" | "vibe";
 
 export interface HarnessInfo {
   harness: HarnessId;

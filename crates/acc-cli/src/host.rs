@@ -23,6 +23,8 @@ const LOCAL_KEEP_ENV: &[&str] = &[
     "CODEX_HOME",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "MISTRAL_API_KEY",
+    "VIBE_HOME",
     "OPENROUTER_API_KEY",
     "CURSOR_API_KEY",
     "GITHUB_TOKEN",
@@ -258,7 +260,7 @@ pub fn parse_harness(s: &str) -> Result<Harness, String> {
         })
 }
 
-/// Short canonical CLI name for a harness (`claude`, `codex`, `cursor`, `copilot`, `pi`, `opencode`, `antigravity`).
+/// Short canonical CLI name for a harness (`claude`, `codex`, `cursor`, `copilot`, `pi`, `opencode`, `antigravity`, `vibe`).
 pub fn short_name(h: Harness) -> String {
     format!("{h:?}").to_lowercase()
 }
