@@ -5,7 +5,7 @@
 //! server also sends requests back (approvals, user input), which must always
 //! be answered. Checked against `codex-cli` 0.166.0 with
 //! `codex app-server generate-ts --experimental`; the fixtures under
-//! `tests/fixtures/codex` are recorded from 0.162.1.
+//! `tests/fixtures/codex` are recorded from 0.162.1 (the goal one from 0.172.0).
 //!
 //! What maps where:
 //! - Session: `thread/start` (new) or `thread/resume` (resume and
@@ -741,7 +741,9 @@ impl CodexDriver {
             | "thread/closed"
             | "thread/deleted"
             | "thread/environment/connected"
-            | "thread/environment/disconnected" => {}
+            | "thread/environment/disconnected"
+            // The thread's first unread turn, for a client's unread marker (0.172).
+            | "thread/readState/changed" => {}
             _ => out.push(Event::Unrecognized { raw: raw.to_owned() }),
         }
     }
