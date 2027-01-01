@@ -1386,7 +1386,14 @@ async fn sc_checkpoints(ctx: &Ctx<'_>, h: Harness, recorder: WireRecorder) -> (C
          printf 'base\\n' > file.txt; git add file.txt; git commit -q -m init",
         r = acc_core::shell::quote(&cp_repo)
     );
-    if let Err(e) = ctx.target.exec_ok(&init, b"") {
+    if let Err(e) = ctx
+        .target
+        .host()
+        .exec(&init, b"")
+        .await
+        .and_then(acc_ssh::Output::ok)
+        .map_err(|e| e.to_string())
+    {
         return (CaseResult::Fail(e), 0);
     }
 
@@ -2334,14 +2341,44 @@ async fn sc_http_mcp(ctx: &Ctx<'_>, h: Harness, recorder: WireRecorder) -> (Case
         while let Ok((mut sock, _)) = listener.accept().await {
             let auth_flag = saw_auth_srv.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 16384];
-                let Ok(n) = sock.read(&mut buf).await else { return };
-                let req = String::from_utf8_lossy(&buf[..n]);
-                if req.contains("Bearer acc-http-secret") {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                            if buf.len() > 65536 {
+                                return;
+                            }
+                        }
+                    }
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                if headers.contains("Bearer acc-http-secret") {
                     auth_flag.store(true, Ordering::Relaxed);
                 }
-                let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b).trim();
-                let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+                let content_len: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let body = String::from_utf8_lossy(&buf[header_end..]).trim().to_owned();
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
                 let id = parsed.get("id").cloned().unwrap_or(serde_json::json!(1));
                 let method = parsed.get("method").and_then(|m| m.as_str()).unwrap_or("");
                 let resp_json = match method {
