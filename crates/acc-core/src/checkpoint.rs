@@ -345,7 +345,9 @@ pub fn follower_script(dir: &SessionDir, cwd: &str, harness: Harness) -> String 
             Harness::Claude => "claude",
             Harness::Codex => "codex",
             Harness::Pi => "pi",
-            Harness::Cursor | Harness::Copilot | Harness::Opencode | Harness::Antigravity => "acp",
+            Harness::Cursor | Harness::Copilot | Harness::Opencode | Harness::Antigravity | Harness::Vibe => {
+                "acp"
+            }
         },
         program = quote(PROGRAM),
     );

@@ -142,7 +142,7 @@ impl Session {
                 start_model = model;
                 (AnyDriver::Pi(d), spec)
             }
-            Harness::Cursor | Harness::Copilot | Harness::Opencode | Harness::Antigravity => {
+            Harness::Cursor | Harness::Copilot | Harness::Opencode | Harness::Antigravity | Harness::Vibe => {
                 let start = match &opening {
                     Opening::New => Start::New,
                     Opening::Resume { native_id } => Start::Resume {
@@ -445,7 +445,7 @@ mod tests {
         for h in Harness::ALL {
             let s = Session::new(SessionConfig::new(h, "/tmp"));
             assert_eq!(s.harness(), h);
-            assert_eq!(s.launch_spec().program, h.program());
+            assert_eq!(s.launch_spec().program, h.launch(None).program);
         }
     }
 

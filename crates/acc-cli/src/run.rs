@@ -57,7 +57,7 @@ end input (Ctrl-D) to finish after the current turn (or detach with --detach / -
 
 #[derive(Debug, Clone, Args)]
 pub struct RunArgs {
-    /// Harness to drive (claude, codex, cursor, copilot, pi, opencode, agy).
+    /// Harness to drive (claude, codex, cursor, copilot, pi, opencode, agy, vibe).
     /// Optional when --attach or --revive is specified.
     pub harness: Option<String>,
     /// Working directory on the target host.
@@ -260,7 +260,7 @@ pub fn run(args: RunArgs, acp_only: bool) -> Result<ExitCode, String> {
         None if args.attach.is_some() || args.revive.is_some() => None,
         None => {
             return Err(
-                "missing <harness> (claude, codex, cursor, copilot, pi, opencode, agy); \
+                "missing <harness> (claude, codex, cursor, copilot, pi, opencode, agy, vibe); \
                  or pass --attach <id> / --revive <id>"
                     .into(),
             );

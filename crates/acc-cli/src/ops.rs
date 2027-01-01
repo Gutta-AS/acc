@@ -835,7 +835,7 @@ pub fn run_ssh(args: SshArgs) -> Result<ExitCode, String> {
 
 #[derive(Debug, Clone, Args)]
 pub struct DecodeArgs {
-    /// Harness or protocol to decode (`claude`, `codex`, `pi`, `cursor`, `copilot`, `opencode`, `agy`, `acp`).
+    /// Harness or protocol to decode (`claude`, `codex`, `pi`, `cursor`, `copilot`, `opencode`, `agy`, `vibe`, `acp`).
     pub harness: String,
     /// Working directory context for ACP decoding.
     #[arg(long, default_value = "/")]
@@ -858,9 +858,11 @@ pub fn run_decode(args: DecodeArgs) -> Result<ExitCode, String> {
             Harness::Claude => Box::new(ClaudeDriver::new(ClaudeConfig::default())),
             Harness::Codex => Box::new(CodexDriver::new(CodexConfig::default())),
             Harness::Pi => Box::new(PiDriver::new()),
-            h @ (Harness::Cursor | Harness::Copilot | Harness::Opencode | Harness::Antigravity) => {
-                Box::new(AcpDriver::new(h, AcpConfig::new(&args.cwd, Start::Attach)))
-            }
+            h @ (Harness::Cursor
+            | Harness::Copilot
+            | Harness::Opencode
+            | Harness::Antigravity
+            | Harness::Vibe) => Box::new(AcpDriver::new(h, AcpConfig::new(&args.cwd, Start::Attach))),
         },
     };
     let mut stdin = std::io::stdin().lock();
