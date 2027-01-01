@@ -138,8 +138,9 @@ sends `initialize`, then opens the session itself (`session/new`, or `session/lo
 to resume), so transports write `Driver::poll_transmit()` after every `on_output`. Options come from
 the agent's `configOptions` (categories `model`, `mode`, `thought_level`, Copilot's `allow_all`), with the
 legacy `modes`/`models` fields and `session/set_mode`/`session/set_model` as fallback. Cursor's model and
-permission (`--yolo` / `--auto-review`) and opencode's `--auto` are spawn flags, reported as
-`Apply::Restart`. Slash commands come from `available_commands_update`, plus ACC's static TUI catalogs
+permission (`--yolo` / `--auto-review`) are spawn flags, reported as `Apply::Restart`; opencode's
+`auto` permission is enforced live in `AcpDriver` (`Apply::Live`), since `opencode acp` no longer
+accepts `--auto`. Slash commands come from `available_commands_update`, plus ACC's static TUI catalogs
 for Cursor and opencode (Rpc/Text where headless, else `Exec::Terminal`); rename uses `session/set_title`
 and `/new` closes the old session (`session/close`) when the agent offers them. Form elicitations (`elicitation/create`, opencode's
 question tool) are `BlockKind::Question` requests whose `native` carries the form's fields as
@@ -271,7 +272,7 @@ describe what a client has to draw:
 | Codex | model, effort, mode, permissions (profiles + `untrusted`/`on-request`/`never`) | mcp (reload, OAuth login), status, experimental (toggle) | profiles on next turn; approval policy at thread start / next turn |
 | Cursor | `configOptions` plus spawn model/permission | none: ACP has no such requests; TUI builtins listed as Rpc/Text/Terminal | spawn `--yolo` / `--auto-review` (`Apply::Restart`) |
 | Copilot | `configOptions` including `allow_all` | none | live `allow_all`; launch permission applied after `session/new` |
-| opencode | `configOptions` plus spawn permission | none; injects `/compact` and other TUI stubs | spawn `--auto` (`Apply::Restart`) |
+| opencode | `configOptions` plus live `auto` permission | none; injects `/compact` and other TUI stubs | live auto-approve in `AcpDriver` (`Apply::Live`) |
 | pi | model, thinking | session, settings, fork, tree, copy; export | no harness gate (tools run freely; ACC `Policy` auto-answers extension dialogs) |
 
 Slash palettes follow Claude's model: discover what the harness lists, upgrade interactive
