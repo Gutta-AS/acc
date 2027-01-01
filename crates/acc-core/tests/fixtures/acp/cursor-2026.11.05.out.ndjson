@@ -115,7 +115,7 @@
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"0060d593-07fb-40f8-a1b3-617721ce1e8e","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"-"}}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"0060d593-07fb-40f8-a1b3-617721ce1e8e","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"test"}}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"0060d593-07fb-40f8-a1b3-617721ce1e8e","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"`"}}}}
-{"jsonrpc":"2.0","id":"cli2605234-2","result":{"stopReason":"end_turn"}}
+{"jsonrpc":"2.0","id":"cli2605234-2-prompt","result":{"stopReason":"end_turn"}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"0060d593-07fb-40f8-a1b3-617721ce1e8e","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"The"}}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"0060d593-07fb-40f8-a1b3-617721ce1e8e","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":" user wants me"}}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"0060d593-07fb-40f8-a1b3-617721ce1e8e","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":" to"}}}}
@@ -267,4 +267,4 @@
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"0060d593-07fb-40f8-a1b3-617721ce1e8e","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"refs"}}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"0060d593-07fb-40f8-a1b3-617721ce1e8e","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"/"}}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"0060d593-07fb-40f8-a1b3-617721ce1e8e","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"`."}}}}
-{"jsonrpc":"2.0","id":"cli2605234-3","result":{"stopReason":"end_turn"}}
+{"jsonrpc":"2.0","id":"cli2605234-3-prompt","result":{"stopReason":"end_turn"}}
