@@ -303,18 +303,22 @@ impl OptionState {
             });
             self.routes.push((OptionId::Model, Route::SpawnFlag));
         }
-        // Cursor and opencode take yolo / auto at spawn; Copilot lists allow_all live.
+        // Cursor takes yolo / auto-review at spawn; opencode's `auto` mode is
+        // enforced live by `AcpDriver` (since `opencode acp` rejects `--auto`);
+        // Copilot lists `allow_all` live.
         if matches!(harness, Harness::Cursor | Harness::Opencode)
             && !self.routes.iter().any(|(r, _)| *r == OptionId::Permission)
         {
-            let (values, labels) = match harness {
+            let (values, labels, apply) = match harness {
                 Harness::Cursor => (
                     vec!["default".into(), "auto-review".into(), "yolo".into()],
                     vec!["Allowlist".into(), "Auto-review".into(), "Run everything".into()],
+                    Apply::Restart,
                 ),
                 _ => (
                     vec!["default".into(), "auto".into()],
                     vec!["Ask".into(), "Auto-approve".into()],
+                    Apply::Live,
                 ),
             };
             self.defs.push(OptionDef {
@@ -322,7 +326,7 @@ impl OptionState {
                 values,
                 labels,
                 current: self.spawn_permission.clone().or_else(|| Some("default".into())),
-                apply: Apply::Restart,
+                apply,
             });
             self.routes.push((OptionId::Permission, Route::SpawnFlag));
         }

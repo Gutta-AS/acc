@@ -21,6 +21,7 @@ fn help_lists_core_subcommands() {
         "harnesses",
         "accounts",
         "run",
+        "race",
         "sessions",
         "worktree",
         "checkpoint",
@@ -518,4 +519,92 @@ done
         assert_eq!(env.running(), Vec::<String>::new());
         assert_eq!(env.sessions(), 0);
     }
+}
+
+#[test]
+fn race_status_reveal_and_pick_work_offline() {
+    let dir = std::env::temp_dir().join(format!("acc-cli-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir_str = dir.to_str().unwrap();
+
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "race_id": "race-offline-1",
+        "created_at_ms": 1700000000000u64,
+        "cwd": "/tmp",
+        "host_dest": "localhost",
+        "blind": true,
+        "revealed": false,
+        "prompt": "Fix bug",
+        "verify_timeout_sec": 60,
+        "timeout_sec": 120,
+        "concurrency": 2,
+        "use_worktree": true,
+        "candidates": [
+            {
+                "id": "claude-opus",
+                "label": "Claude Opus",
+                "blind_slot": 1,
+                "blind_label": "Candidate B",
+                "harness": "claude",
+                "requested_model": "opus",
+                "resolved_model": "claude-opus-5-6",
+                "status": "done",
+                "wall_clock_ms": 4200,
+                "turns": 1,
+                "diff_files": 1,
+                "diff_added": 12,
+                "diff_removed": 3,
+                "record_dir": "/tmp/r1"
+            },
+            {
+                "id": "codex-astra",
+                "label": "Codex Astra",
+                "blind_slot": 0,
+                "blind_label": "Candidate A",
+                "harness": "codex",
+                "requested_model": "gpt-6.3-astra",
+                "resolved_model": "gpt-6.3-astra",
+                "status": "done",
+                "wall_clock_ms": 3100,
+                "turns": 1,
+                "diff_files": 1,
+                "diff_added": 8,
+                "diff_removed": 1,
+                "record_dir": "/tmp/r2"
+            }
+        ]
+    });
+    std::fs::write(
+        dir.join("race.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Blind status --json must hide model/harness identities.
+    let status = acc().args(["race", "status", dir_str, "--json"]).output().unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let status_txt = String::from_utf8_lossy(&status.stdout);
+    assert!(!status_txt.contains("claude-opus"), "leaked id: {status_txt}");
+    assert!(!status_txt.contains("gpt-6.3-astra"), "leaked model: {status_txt}");
+    assert!(status_txt.contains("Candidate A"));
+
+    // 2. Pick by blind slot letter `A` -> resolves to `codex-astra` and reveals.
+    let pick = acc()
+        .args(["race", "pick", dir_str, "A", "--json"])
+        .output()
+        .unwrap();
+    assert!(pick.status.success(), "{pick:?}");
+    let picked: serde_json::Value = serde_json::from_slice(&pick.stdout).unwrap();
+    assert_eq!(picked["revealed"], true);
+    assert_eq!(picked["picked"]["candidate_id"], "codex-astra");
+
+    // 3. Reveal is idempotent.
+    let rev = acc().args(["race", "reveal", dir_str, "--json"]).output().unwrap();
+    assert!(rev.status.success(), "{rev:?}");
+    let rev_json: serde_json::Value = serde_json::from_slice(&rev.stdout).unwrap();
+    assert_eq!(rev_json["candidates"].as_array().unwrap().len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
