@@ -706,6 +706,7 @@ impl PiDriver {
             detail: None,
             native: v.clone(),
             approval: None,
+            read_only: false,
         });
     }
 

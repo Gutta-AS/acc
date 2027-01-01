@@ -286,6 +286,8 @@ export interface PolicyRule {
   path?: string | null;
   /** A shell command's start, in whole words. */
   command?: string | null;
+  /** Matches only calls the harness marks read-only (Copilot's read-only shell commands). No settings file can say it. */
+  read_only?: boolean;
 }
 
 export interface Spend {
@@ -364,6 +366,8 @@ export type Event =
       native?: unknown;
       /** Who the harness says decides it (`user` when its auto review escalated the call). */
       approval?: Approval;
+      /** The harness says the call only reads (Copilot's read-only shell commands); absent when not. */
+      read_only?: boolean;
     }
   /** Who decided whether a tool item runs without asking; becomes its `approval`. */
   | { type: "item_approval"; id: string; approval: Approval }

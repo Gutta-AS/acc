@@ -1606,6 +1606,7 @@ fn mcp_tool_call_elicitation_is_a_permission_with_accept_and_policy_detail() {
             tool: Some("mcp".into()),
             path: None,
             command: None,
+            read_only: false,
         }],
     };
     let pr = crate::policy::Request::new(None, detail.as_ref());

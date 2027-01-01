@@ -1008,6 +1008,7 @@ impl ClaudeDriver {
             detail,
             native: preview,
             approval: None,
+            read_only: false,
         });
         if !self.native_state_events {
             let kind = if is_question {
@@ -1060,6 +1061,7 @@ impl ClaudeDriver {
             detail: None,
             native,
             approval: None,
+            read_only: false,
         });
         if !self.native_state_events {
             self.set_state(
