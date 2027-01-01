@@ -49,6 +49,10 @@ fn home_and_secrets(harness: Harness) -> Option<(&'static str, &'static str)> {
         // plain-text token.
         Harness::Copilot => ("\"$HOME\"/.copilot", "config.json"),
         Harness::Pi => ("\"$HOME\"/.pi/agent", "auth.json|auth.json.*"),
+        Harness::Vibe => (
+            "\"$HOME\"/.vibe",
+            ".env|auth_mechanism.json|oidc_tokens.json|oidc_tokens.sealed.json|whoami_cache.json|api_key_scope.json",
+        ),
         Harness::Opencode | Harness::Antigravity => return None,
     })
 }

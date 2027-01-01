@@ -4,7 +4,8 @@
 //! and Antigravity CLI 1.5.25 (see [`AGY_OUT`]; and its auto review escalating a call, [`AGY_REVIEW_OUT`]), Grok Build 2.0.21, which replaced the Cursor
 //! CLI, signed out (see [`GROK_OUT`]), and a steered turn on Copilot CLI 1.0.127 and
 //! Antigravity CLI 1.5.31 (see [`COPILOT_STEER_OUT`]). `*.out.ndjson` is what the agent wrote, `*.in.ndjson` what
-//! ACC wrote back. Paths and request-id tags were normalized after recording.
+//! ACC wrote back. Paths and request ids (their tags, and the `-prompt`
+//! that ends a prompt's) were normalized after recording.
 #![cfg(feature = "drivers")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -431,7 +432,7 @@ fn attach_replays_another_clients_log() {
             .is_err()
         );
         let next: Value = serde_json::from_slice(&d.command(Command::prompt("next")).unwrap()).unwrap();
-        assert_eq!(next["id"], "phone-1-0");
+        assert_eq!(next["id"], "phone-1-0-prompt");
         // Both recorded agents advertise `promptCapabilities.image`, which the
         // attaching client learned from the replayed `initialize` reply.
         let with_image = d
@@ -1258,4 +1259,88 @@ fn opencode_background_permission_outlives_later_prompts_and_a_cancel() {
     let quiet = d.on_quiet();
     assert_eq!(states(&quiet), [RunState::Done]);
     assert_eq!(quiet.last(), Some(&Event::TurnCompleted));
+}
+
+/// Mistral Vibe 3.2.7 (`vibe-acp`, recorded 2026-12-30): `initialize`,
+/// `session/new` (mode/model/thinking `configOptions`), `availableCommands`,
+/// reasoning, `bash` tool call (`_meta.tool_name: "bash"`), agent message,
+/// and per-turn usage.
+const VIBE_OUT: &str = include_str!("fixtures/acp/vibe-3.2.7.out.ndjson");
+const VIBE_IN: &str = include_str!("fixtures/acp/vibe-3.2.7.in.ndjson");
+
+#[test]
+fn vibe_recorded_turn_options_and_bash_tool() {
+    use acc_core::item::ItemDetail;
+
+    let mut d = AcpDriver::new(Harness::Vibe, AcpConfig::new("/home/v/proj", Start::New));
+    let mut written = d.handshake();
+    let mut events = Vec::new();
+    for line in VIBE_OUT.split_inclusive('\n') {
+        for piece in line.as_bytes().chunks(97) {
+            for ev in d.on_output(piece) {
+                if let Event::SessionStarted { .. } = &ev {
+                    written.extend(d.poll_transmit());
+                    written.extend(
+                        d.command(Command::prompt(
+                            "Use your shell/bash tool to run `echo ACC_TOOL_OK` and report its output.",
+                        ))
+                        .unwrap(),
+                    );
+                }
+                events.push(ev);
+            }
+            written.extend(d.poll_transmit());
+        }
+    }
+    assert_eq!(
+        json_lines(std::str::from_utf8(&written).unwrap()),
+        json_lines(VIBE_IN),
+        "ACC must write exactly what vibe-acp accepted"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Unrecognized { .. })),
+        "{events:#?}"
+    );
+    let model = d
+        .options()
+        .iter()
+        .find(|o| o.id == OptionId::Model)
+        .expect("model option");
+    assert_eq!(model.current.as_deref(), Some("mistral-5-0-flash"));
+    let mode = d
+        .options()
+        .iter()
+        .find(|o| o.id == OptionId::Mode)
+        .expect("mode option");
+    assert_eq!(mode.current.as_deref(), Some("accept-edits"));
+    assert!(mode.values.contains(&"auto-approve".to_owned()));
+    let effort = d
+        .options()
+        .iter()
+        .find(|o| o.id == OptionId::Effort)
+        .expect("thinking/effort option");
+    assert_eq!(effort.current.as_deref(), Some("high"));
+
+    let cmd_item = events.iter().rev().find_map(|e| match e {
+        Event::ItemCompleted {
+            detail:
+                ItemDetail::Command {
+                    tool,
+                    command,
+                    output,
+                    ..
+                },
+            ..
+        } => Some((tool.as_str(), command.as_str(), output.as_str())),
+        _ => None,
+    });
+    assert_eq!(cmd_item, Some(("bash", "echo ACC_TOOL_OK", "ACC_TOOL_OK\n")));
+    assert_eq!(
+        states(&events),
+        [
+            RunState::Idle,
+            RunState::Working { progress: None },
+            RunState::Done,
+        ]
+    );
 }

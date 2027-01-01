@@ -42,7 +42,7 @@ for cmd in git ssh-keygen; do
 done
 
 if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
-  echo "warning: node/npm not found on PATH; install via Homebrew (`brew install node`) or fnm before installing npm-distributed harnesses." >&2
+  echo "warning: node/npm not found on PATH; install via Homebrew (brew install node) or fnm before installing npm-distributed harnesses." >&2
 fi
 
 mkdir -p "$HOME/.ssh" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs" "$HOME/.local/bin"
@@ -62,11 +62,19 @@ export PATH="$HOME/.local/bin:$HOME/.cursor/bin:/opt/homebrew/bin:/usr/local/bin
 echo "=== $(date -u '+%Y-%m-%dT%H:%M:%SZ') updating harnesses ==="
 
 if command -v npm >/dev/null 2>&1; then
+  # pi and opencode were renamed on npm. The old packages own the same `pi` and
+  # `opencode` commands, so npm refuses to install the new ones beside them.
+  for old in @mariozechner/pi-coding-agent opencode-ai; do
+    if npm ls -g --depth=0 "$old" >/dev/null 2>&1; then
+      echo "-> npm uninstall -g $old"
+      npm uninstall -g "$old" || echo "warn: failed to remove $old"
+    fi
+  done
   for pkg in \
     @anthropic-ai/claude-code \
     @openai/codex \
-    @mariozechner/pi-coding-agent \
-    opencode-ai \
+    @earendil-works/pi-coding-agent \
+    @opencode/cli \
     @github/copilot
   do
     echo "-> npm install -g ${pkg}@latest"
@@ -83,7 +91,7 @@ if command -v brew >/dev/null 2>&1; then
   done
 fi
 
-if command -v agent >/dev/null 2>&1 || command -v build >/dev/null 2>&1; then
+if command -v agent >/dev/null 2>&1 || command -v grok >/dev/null 2>&1; then
   echo "-> updating Cursor / Grok Build CLI"
   curl -fsSL https://cursor.com/install | bash || echo "warn: cursor update failed"
 fi

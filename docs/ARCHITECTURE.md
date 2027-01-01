@@ -3,7 +3,7 @@
 ## Goals and constraints
 
 - Control, observe and configure **CLI/TUI** agent harnesses: Claude Code, Codex, Cursor Agent,
-  Copilot CLI, pi, opencode, Antigravity CLI. IDE integrations are out of scope for now.
+  Copilot CLI, pi, opencode, Antigravity CLI, Mistral Vibe. IDE integrations are out of scope for now.
 - Embed natively on iOS and Android, and run on web and desktop. **Performance and stability** are
   the top criteria.
 - **Install nothing on hosts.** A phone (for example an iOS SSH app embedding ACC) must be able to
@@ -60,6 +60,7 @@ the split ever needs to be stronger than a feature.
 | pi | `--mode rpc` |
 | opencode | ACP (`opencode acp`) |
 | Antigravity CLI | ACP (`agy acp`) |
+| Mistral Vibe | ACP (`vibe-acp`) |
 
 ACC drives whatever version is installed. `Harness::tested_versions` is the range each driver was
 run against (live, or the recordings under `tests/fixtures`), and `parse_probe` grades each
@@ -103,6 +104,7 @@ either result:
 | Copilot | ACP `session/cancel` | keeps running: cancel stops only the active turn, and background tasks and shell commands go on (Copilot CLI 1.0.106+, ACP v2's foreground-only cancel) |
 | opencode | ACP `session/cancel` | keeps running: cancel stops only the active turn, and a background subagent goes on, its open permission request included (recorded on 2.6.7) |
 | Antigravity | ACP `session/cancel` | stopped: cancelling a prompt or closing the session stops its subagents and background tasks, such as dev servers (agy 1.5.10+; earlier versions left them running) |
+| Mistral Vibe | ACP `session/cancel` | not confirmed by a recording |
 
 A background subagent that keeps running stays `Running` in the transcript (see **Items**).
 
@@ -129,23 +131,24 @@ as the user's own instruction, permission decisions included. The other harnesse
 mark and get a plain prompt. The CLI's own synthetic messages stay out of the transcript, but
 the echo of a relayed prompt shows as a user message (matched by text).
 
-### ACP driver (Cursor, Copilot, opencode, Antigravity)
+### ACP driver (Cursor, Copilot, opencode, Antigravity, Mistral Vibe)
 
 `acc_core::acp::AcpDriver` speaks ACP protocol version 1 (schema 1.29, `@agentclientprotocol/sdk` 2.2.0). It
 sends `initialize`, then opens the session itself (`session/new`, or `session/load` / `session/resume`
 to resume), so transports write `Driver::poll_transmit()` after every `on_output`. Options come from
 the agent's `configOptions` (categories `model`, `mode`, `thought_level`, Copilot's `allow_all`), with the
 legacy `modes`/`models` fields and `session/set_mode`/`session/set_model` as fallback. Cursor's model and
-permission (`--yolo` / `--auto-review`) and opencode's `--auto` are spawn flags, reported as
-`Apply::Restart`. Slash commands come from `available_commands_update`, plus ACC's static TUI catalogs
+permission (`--yolo` / `--auto-review`) are spawn flags, reported as `Apply::Restart`; opencode's
+`auto` permission is enforced live in `AcpDriver` (`Apply::Live`), since `opencode acp` no longer
+accepts `--auto`. Slash commands come from `available_commands_update`, plus ACC's static TUI catalogs
 for Cursor and opencode (Rpc/Text where headless, else `Exec::Terminal`); rename uses `session/set_title`
 and `/new` closes the old session (`session/close`) when the agent offers them. Form elicitations (`elicitation/create`, opencode's
 question tool) are `BlockKind::Question` requests whose `native` carries the form's fields as
 `questions`; `$/cancel_request` withdraws a waiting permission or question. A cost in a unit other
 than dollars (Copilot's AI Credits) is `Usage::other_cost`, never summed with `cost_usd`. Request ids carry a per-client tag, and `Start::Attach` lets a second
 client (or a reconnect) adopt a running agent from its log, reading other clients' responses by shape.
-Recorded Copilot 1.0.95 and 1.0.127, opencode 1.18.35, Cursor 2026.10.01 and Antigravity 1.5.25 and
-1.5.31 sessions (and a signed-out Grok Build 2.0.21 handshake) under
+Recorded Copilot 1.0.95 and 1.0.127, opencode 1.18.35, Cursor 2026.10.01, Antigravity 1.5.25 and
+1.5.31, and Mistral Vibe 3.2.7 sessions (and a signed-out Grok Build 2.0.21 handshake) under
 `crates/acc-core/tests/fixtures/acp` are replayed in CI. `acc run <harness> [cwd]` drives any harness
 through its driver for spikes, locally or detached on a host with `--ssh` (`acc acp` is the same for
 ACP harnesses). A prompt sent before the driver has a session (`AcpDriver` before
@@ -283,7 +286,7 @@ describe what a client has to draw:
 | Codex | model, effort, mode, permissions (profiles + `untrusted`/`on-request`/`never`) | mcp (reload, OAuth login), status, experimental (toggle) | profiles on next turn; approval policy at thread start / next turn |
 | Cursor | `configOptions` plus spawn model/permission | none: ACP has no such requests; TUI builtins listed as Rpc/Text/Terminal | spawn `--yolo` / `--auto-review` (`Apply::Restart`) |
 | Copilot | `configOptions` including `allow_all` | none | live `allow_all`; launch permission applied after `session/new` |
-| opencode | `configOptions` plus spawn permission | none; injects `/compact` and other TUI stubs | spawn `--auto` (`Apply::Restart`) |
+| opencode | `configOptions` plus live `auto` permission | none; injects `/compact` and other TUI stubs | live auto-approve in `AcpDriver` (`Apply::Live`) |
 | pi | model, thinking | session, settings, fork, tree, copy; export | no harness gate (tools run freely; ACC `Policy` auto-answers extension dialogs) |
 
 Slash palettes follow Claude's model: discover what the harness lists, upgrade interactive
@@ -416,8 +419,9 @@ detached like the harness and with nothing installed: `tail -f` on the log throu
 that knows each protocol's markers. Claude's `can_use_tool` control requests and `result`, Codex's
 approval and user-input requests, the main thread's `turn/completed` (a subagent's turn, whose
 `rootTurnId` differs, isn't the session's) and final `error`, ACP's `session/request_permission`,
-form `elicitation/create` (a URL one is declined at once) and `stopReason` (`error` or another
-end), and pi's dialogs and the assistant's `message_end` with `stop` or `error`. Each
+form `elicitation/create` (a URL one is declined at once), `stopReason` (`error` or another
+end) and an error reply to `session/prompt` (a reply names only the id it answers, so the driver ends
+the ids of its prompts, and of no other request, in `-prompt`), and pi's dialogs and the assistant's `message_end` with `stop` or `error`. Each
 becomes one line of `events.ndjson` (`watch::HostEvent`: host time, `blocked` with
 permission/question, `done`, `error`, `exited` with the code, a short detail such as the tool or
 command, and the log offset at that moment). A reconnecting client reads them with `events_exec` or
@@ -683,8 +687,8 @@ the Mac and on any SSH host alike. Skills live once in a store, `~/.agents/skill
 (or `<project>/.agents/skills`, the layout the `skills` CLI uses), and a harness has one when its
 skills directory holds a relative symlink to the store entry (`~/.claude/skills`, `~/.codex/skills`,
 `~/.cursor/skills`, `~/.copilot/skills`, `~/.config/opencode/skills`) or when it reads the store
-itself (pi and Antigravity, which also have `~/.pi/agent/skills` and `~/.gemini/skills`, and every
-harness but Claude in a project). `skills::list_script` prints the store (each
+itself (pi, Antigravity and Mistral Vibe, which also have `~/.pi/agent/skills`, `~/.gemini/skills` and
+`~/.vibe/skills`, and every harness but Claude in a project). `skills::list_script` prints the store (each
 skill's front matter and files, the lock file) and every harness's directory, and `parse_listing`
 turns that into skills with a `LinkState` per harness (linked, native, missing, or foreign when a
 real directory or another symlink is in the way) and the skills living only inside a harness's
@@ -699,8 +703,9 @@ order and the unrelated state those files carry survive. `mcp::write_script` wri
 after a copy to `~/.acc/backups/`. Claude (`~/.claude.json`, `.mcp.json`, `type: stdio/http/sse`),
 Codex (`[mcp_servers.<name>]`), Cursor (`mcp.json`, `url`, `disabled`), Copilot
 (`mcp-config.json`, `type: local`, `tools`), opencode (`opencode.json(c)`, `mcp`, `command` as an
-array, `enabled`), pi (`~/.pi/agent/mcp.json`, `.pi/mcp.json`, `enabled`, no SSE) and Antigravity
-(`~/.gemini/config/mcp_config.json` only, `serverUrl`, `disabled`, no SSE); Claude's and
+array, `enabled`), pi (`~/.pi/agent/mcp.json`, `.pi/mcp.json`, `enabled`, no SSE), Antigravity
+(`~/.gemini/config/mcp_config.json` only, `serverUrl`, `disabled`, no SSE) and Mistral Vibe
+(`~/.vibe/config.toml`, `.vibe/config.toml`, `[[mcp_servers]]`, `disabled`, no SSE); Claude's and
 Copilot's files can't keep a disabled server, so `set_enabled` is `Unsupported` there.
 
 **Accounts.** `acc-accounts` owns sign-in, beside the core and in the same script-plus-pure-function
@@ -733,8 +738,8 @@ status script to confirm.
 
 *Profiles.* A profile is a config directory per harness and name, `~/.acc/a/<harness>/<name>/`
 (`harness::profile_dir`), selected with the harness's own variable (`Harness::config_dir_env`:
-`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CURSOR_CONFIG_DIR`, `COPILOT_HOME`, `PI_CODING_AGENT_DIR`;
-opencode and Antigravity have none known, so they are `Unsupported`). `profile::create_script`
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CURSOR_CONFIG_DIR`, `COPILOT_HOME`, `PI_CODING_AGENT_DIR`,
+`VIBE_HOME`; opencode and Antigravity have none known, so they are `Unsupported`). `profile::create_script`
 symlinks every entry of the default home into it except the login files (Claude `.credentials.json`
 and `.claude.json`, Codex and pi `auth.json`, Cursor `auth.json` and `cli-config.json`, Copilot
 `config.json`), so instructions, settings, skills and native sessions stay shared, which also keeps
@@ -806,6 +811,11 @@ label) when the agent gives one (Copilot names `copilot login`). A client runs t
 terminal on the host if there is one, then sends `Command::Authenticate { method_id }`; once the
 agent accepts, the session opens. A failed `authenticate` leaves the session blocked with another
 `AuthRequired`. The other drivers return `Unsupported`.
+
+**Quota.** When an ACP agent answers with "quota exceeded" (-32003, still unstable in ACP; opencode
+from 2.6.7), the message says "Quota reached" and when to try again: the time in `data.resetsAt`
+(absolute, since drivers have no clock), or else the delay in opencode's `data.retryAfterMs`. On
+`session/prompt` the turn ends in `Error` and the session stays usable.
 
 **Labels.** `LaunchRequest::labels` are the embedder's notes on a session (where it came from,
 say). ACC stores them in `spec.json`, carries them over to relaunches, and never reads them.

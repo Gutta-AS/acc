@@ -106,6 +106,7 @@ fn env_vars(harness: Harness) -> &'static [&'static str] {
         Harness::Cursor => &["CURSOR_API_KEY"],
         Harness::Copilot => &["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
         Harness::Antigravity => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        Harness::Vibe => &["MISTRAL_API_KEY"],
         // Multi-provider: the provider decides, and `pi auth check` /
         // opencode's store already say.
         Harness::Pi | Harness::Opencode => &[],
@@ -253,6 +254,15 @@ fn block(harness: Harness, in_profile: bool) -> String {
              printf 'X\\t%s\\t%s\\n' \"$h\" \"$x\"\n\
              printf '%s\\n' \"$o\" | sed -n \"s/^.*Signed in as /K${acc_tab}$h${acc_tab}signed_in_as${acc_tab}/p\" | head -n 1\n"
             .to_owned(),
+        // Vibe keeps its auth mode in `auth_mechanism.json`, cached account
+        // metadata in `whoami_cache.json`, and tokens/keys in the OS keyring
+        // or `$VIBE_HOME/{oidc_tokens*.json,.env}` (never printed).
+        Harness::Vibe => "d=${VIBE_HOME:-$HOME/.vibe}\n\
+             [ -f \"$d/auth_mechanism.json\" ] && acc_kv \"$h\" 'mechanism' \"$d/auth_mechanism.json\"\n\
+             [ -f \"$d/whoami_cache.json\" ] && acc_kv \"$h\" 'plan_name|organization_name|workspace_name' \"$d/whoami_cache.json\"\n\
+             if [ -f \"$d/oidc_tokens.json\" ] || [ -f \"$d/oidc_tokens.sealed.json\" ]; then printf 'F\\t%s\\toidc\\n' \"$h\"; fi\n\
+             if [ -f \"$d/.env\" ] && grep -q '^[[:space:]]*MISTRAL_API_KEY=[^[:space:]]' \"$d/.env\" 2>/dev/null; then printf 'F\\t%s\\tapi_key\\n' \"$h\"; fi\n"
+            .to_owned(),
     }
 }
 
@@ -336,6 +346,7 @@ pub fn parse(stdout: &str) -> Vec<LoginStatus> {
                 Harness::Pi => pi(r),
                 Harness::Opencode => opencode(r),
                 Harness::Antigravity => antigravity(r),
+                Harness::Vibe => vibe(r, darwin),
             }
         })
         .collect()
@@ -562,6 +573,30 @@ fn antigravity(r: Raw) -> LoginStatus {
         if s.state != LoginState::SignedIn && r.exit != Some(124) {
             s.state = LoginState::SignedIn;
         }
+    }
+    s.env_fallback()
+}
+
+fn vibe(r: Raw, darwin: bool) -> LoginStatus {
+    let mechanism = r.key("mechanism");
+    let has_oidc = r.files.iter().any(|f| f == "oidc");
+    let has_api_key = r.files.iter().any(|f| f == "api_key");
+    let org = r.key("organization_name");
+    let plan = r.key("plan_name").map(|p| p.to_ascii_lowercase());
+    let (state, method) = if has_oidc || mechanism.as_deref() == Some("oidc") {
+        (LoginState::SignedIn, Some(Method::Subscription))
+    } else if has_api_key || (mechanism.as_deref() == Some("api_key") && (org.is_some() || plan.is_some())) {
+        (LoginState::SignedIn, Some(Method::ApiKey))
+    } else if darwin && mechanism.as_deref() == Some("api_key") {
+        (unknown("the key may be in the Keychain"), None)
+    } else {
+        (LoginState::SignedOut, None)
+    };
+    let mut s = LoginStatus::new(Harness::Vibe, state, Source::Files, r.env.clone());
+    if s.state == LoginState::SignedIn {
+        s.method = method;
+        s.organization = org;
+        s.plan = plan;
     }
     s.env_fallback()
 }
@@ -946,6 +981,18 @@ mod sh_tests {
             ),
         );
         // No `agy`: not installed.
+        stub(h, "vibe", "should not run", 0);
+        write(
+            &h.join(".vibe/auth_mechanism.json"),
+            "{\"version\": 1, \"mechanism\": \"oidc\", \"source\": \"explicit\"}",
+        );
+        write(
+            &h.join(".vibe/whoami_cache.json"),
+            &format!(
+                "{{\"oidc:v1:abc\":{{\"payload\":{{\"plan_name\":\"INDIVIDUAL\",\"organization_name\":\"Vibe Org\",\"api_key\":\"{CANARY}\"}}}}}}"
+            ),
+        );
+        write(&h.join(".vibe/.env"), &format!("MISTRAL_API_KEY={CANARY}\n"));
 
         let out = run(h, &status_script(None));
         assert!(!out.contains(CANARY), "a secret reached stdout:\n{out}");
@@ -979,6 +1026,13 @@ mod sh_tests {
         assert_eq!(x.state, LoginState::SignedIn);
         assert_eq!(x.provider.as_deref(), Some("anthropic"));
         assert_eq!(get(Harness::Antigravity).state, LoginState::NotInstalled);
+        let x = get(Harness::Vibe);
+        assert_eq!(
+            (x.state.clone(), x.method.clone()),
+            (LoginState::SignedIn, Some(Method::Subscription))
+        );
+        assert_eq!(x.organization.as_deref(), Some("Vibe Org"));
+        assert_eq!(x.plan.as_deref(), Some("individual"));
 
         // Codex signed in with ChatGPT: identity and plan from the claims.
         stub(h, "codex", "Logged in using ChatGPT", 0);
