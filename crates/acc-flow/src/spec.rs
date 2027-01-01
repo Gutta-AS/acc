@@ -9,6 +9,8 @@
 //!   [`Node`] inside it, and capture its unified diff.
 //! - [`Node::Retry`]: retry any `body` [`Node`] on failure, injecting
 //!   `{{retry.attempt}}` and `{{retry.error}}` into context.
+//! - [`Node::Merge`]: integrate isolated git worktrees produced by any `body`
+//!   [`Node`] back into the target branch.
 //! - [`Node::Sequence`]: run child nodes in order, threading outputs and
 //!   inherited worktrees downstream.
 //! - [`Node::Parallel`]: static fan-out over a fixed list of child nodes.
@@ -37,26 +39,14 @@ fn default_schema_version() -> u32 {
     SCHEMA_VERSION
 }
 
-/// Deserializes an [`acc_core::Harness`], also accepting `"agy"` as an alias
-/// for [`Harness::Antigravity`].
+/// Deserializes an [`acc_core::Harness`] via [`Harness::parse`] (accepting
+/// slugs, ids like `claude-code`, and executables like `agy`).
 fn deserialize_harness<'de, D>(deserializer: D) -> std::result::Result<Harness, D::Error>
 where
     D: Deserializer<'de>,
 {
     let raw = String::deserialize(deserializer)?;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "claude" => Ok(Harness::Claude),
-        "codex" => Ok(Harness::Codex),
-        "cursor" => Ok(Harness::Cursor),
-        "copilot" => Ok(Harness::Copilot),
-        "pi" => Ok(Harness::Pi),
-        "opencode" => Ok(Harness::Opencode),
-        "agy" | "antigravity" => Ok(Harness::Antigravity),
-        "vibe" => Ok(Harness::Vibe),
-        other => Err(serde::de::Error::custom(format!(
-            "unknown harness {other:?} (expected one of: claude, codex, cursor, copilot, pi, opencode, agy, antigravity, vibe)"
-        ))),
-    }
+    raw.parse::<Harness>().map_err(serde::de::Error::custom)
 }
 
 /// Top-level composable workflow specification.
@@ -186,6 +176,8 @@ pub enum Node {
     Worktree(WorktreeSpec),
     /// Retry any `body` node on failure, exposing `{{retry.attempt}}` and `{{retry.error}}`.
     Retry(RetrySpec),
+    /// Integrate isolated git worktrees produced by `body` back into the target branch.
+    Merge(MergeSpec),
     /// Run child nodes sequentially, passing outputs and worktree context downstream.
     Sequence(SequenceSpec),
     /// Static fan-out: run a fixed set of child nodes concurrently.
@@ -205,6 +197,7 @@ impl Node {
             Node::Shell(s) => &s.id,
             Node::Worktree(s) => &s.id,
             Node::Retry(s) => &s.id,
+            Node::Merge(s) => &s.id,
             Node::Sequence(s) => &s.id,
             Node::Parallel(s) => &s.id,
             Node::Map(s) => &s.id,
@@ -219,6 +212,7 @@ impl Node {
             Node::Shell(_) => "shell",
             Node::Worktree(_) => "worktree",
             Node::Retry(_) => "retry",
+            Node::Merge(_) => "merge",
             Node::Sequence(_) => "sequence",
             Node::Parallel(_) => "parallel",
             Node::Map(_) => "map",
@@ -238,15 +232,13 @@ pub enum OutputFormat {
     Json,
 }
 
-/// How a `Parallel` or `Map` node integrates isolated worktrees created by its
-/// children back into the target repository branch.
+/// How a [`Node::Merge`] brick integrates isolated worktrees created by its
+/// body back into the target repository branch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeStrategy {
-    /// Leave child worktrees/branches untouched for manual inspection or a later step.
-    #[default]
-    None,
     /// Merge each child worktree sequentially (preserving commits).
+    #[default]
     Merge,
     /// Squash-merge each child worktree sequentially into the target branch.
     Squash,
@@ -356,6 +348,22 @@ pub struct RetrySpec {
     pub body: Box<Node>,
 }
 
+/// Worktree integration wrapper around any child [`Node`].
+///
+/// Runs `body` to completion and merges every isolated git worktree produced
+/// inside `body` (`Worktree`, `Parallel`, `Map`, or `Sequence`) back into the
+/// target branch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MergeSpec {
+    pub id: String,
+    #[serde(default)]
+    pub strategy: MergeStrategy,
+    #[serde(default)]
+    pub on_conflict: ConflictPolicy,
+    /// Any composable node whose produced worktrees should be integrated.
+    pub body: Box<Node>,
+}
+
 /// Sequential composition (`A -> B -> C`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SequenceSpec {
@@ -372,10 +380,6 @@ pub struct ParallelSpec {
     pub max_concurrency: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fail_fast: bool,
-    #[serde(default)]
-    pub merge: MergeStrategy,
-    #[serde(default)]
-    pub on_conflict: ConflictPolicy,
 }
 
 fn default_item_var() -> String {
@@ -398,11 +402,6 @@ pub struct MapSpec {
     pub fail_fast: bool,
     /// Any composable node executed once per array element.
     pub body: Box<Node>,
-    /// Optional worktree integration strategy after all workers complete.
-    #[serde(default)]
-    pub merge: MergeStrategy,
-    #[serde(default)]
-    pub on_conflict: ConflictPolicy,
 }
 
 /// Human-in-the-loop or embedder approval checkpoint.
@@ -469,6 +468,9 @@ fn validate_node(node: &Node, seen: &mut HashSet<String>) -> Result<()> {
             validate_node(&spec.body, seen)?;
         }
         Node::Retry(spec) => {
+            validate_node(&spec.body, seen)?;
+        }
+        Node::Merge(spec) => {
             validate_node(&spec.body, seen)?;
         }
         Node::Sequence(spec) => {

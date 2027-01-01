@@ -78,17 +78,12 @@ impl Session {
         let cwd = config.cwd.clone();
         let model = config.model.clone();
         let sandbox = config.sandbox.clone();
-        let mut core = Core::new(config);
+        let core = Core::new(config);
         let mut spec = SessionSpec::new(id, core.harness(), &cwd, core.launch_spec().clone(), now_ms());
         spec.model = model;
         spec.sandbox = sandbox;
         let pipe = Detached::launch(host, id, core.launch_spec(), &cwd, Some(&spec.to_json())).await?;
-        pipe.write(&core.start()).await?;
-        let me = Self::from_parts(pipe, core).with_spec(spec);
-        if let Some(message) = me.pipe.sandbox().and_then(|a| a.notice()) {
-            me.lock_queued().push(Event::Notice { message });
-        }
-        Ok(me)
+        Self::finish_launch(pipe, core, spec).await
     }
 
     /// Starts session `id` detached on the host from a full
@@ -126,14 +121,9 @@ impl Session {
         });
         let (launched, exec) =
             acc_core::session::Session::launch(request, id, client_tag, now_ms()).map_err(request_err)?;
-        let mut core = Core::launched(launched.spec(), client_tag, prompt);
+        let core = Core::launched(launched.spec(), client_tag, prompt);
         let pipe = Detached::launch_exec(host, id, &exec).await?;
-        pipe.write(&core.start()).await?;
-        let me = Self::from_parts(pipe, core).with_spec(launched.spec().clone());
-        if let Some(message) = me.pipe.sandbox().and_then(|a| a.notice()) {
-            me.lock_queued().push(Event::Notice { message });
-        }
-        Ok(me)
+        Self::finish_launch(pipe, core, launched.spec().clone()).await
     }
 
     /// Starts the harness of session `id` again after it stopped running
@@ -147,12 +137,7 @@ impl Session {
     /// id (or the session has no `spec.json`), [`Error::Remote`] while it is
     /// still running.
     pub async fn revive(host: Arc<Host>, id: &str, client_tag: &str) -> Result<Self> {
-        let dir = acc_core::detached::SessionDir::new(id).ok_or_else(|| Error::InvalidId(id.to_owned()))?;
-        let (_, spec_json) = crate::detached::inspect_one(&host, &dir).await?;
-        let spec = spec_json
-            .as_deref()
-            .and_then(SessionSpec::from_json)
-            .ok_or_else(|| Error::NotResumable(id.to_owned()))?;
+        let spec = crate::detached::load_spec(&host, id).await?;
         let (launched, exec) =
             acc_core::session::Session::revive(&spec, client_tag).map_err(|e| match e {
                 acc_core::session::SessionError::NotResumable(id) => Error::NotResumable(id),
@@ -160,10 +145,14 @@ impl Session {
             })?;
         // The core session's launch and driver keep everything the session
         // started with (permission mode, launcher, system prompt, MCP servers...).
-        let mut core = Core::launched(launched.spec(), client_tag, None);
+        let core = Core::launched(launched.spec(), client_tag, None);
         let pipe = Detached::launch_exec(host, id, &exec).await?;
+        Self::finish_launch(pipe, core, launched.spec().clone()).await
+    }
+
+    async fn finish_launch(pipe: Detached, mut core: Core, spec: SessionSpec) -> Result<Self> {
         pipe.write(&core.start()).await?;
-        let me = Self::from_parts(pipe, core).with_spec(launched.spec().clone());
+        let me = Self::from_parts(pipe, core).with_spec(spec);
         if let Some(message) = me.pipe.sandbox().and_then(|a| a.notice()) {
             me.lock_queued().push(Event::Notice { message });
         }

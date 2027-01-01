@@ -243,26 +243,15 @@ fn ssh_auth(identity: Option<&str>, home: &std::path::Path) -> Result<Auth, Stri
     })
 }
 
-/// Parses a harness name by id (`claude-code`, `cursor-agent`), program
-/// (`claude`, `agent`, `build`, `agy`), or short variant name (`claude`, `cursor`, `antigravity`).
+/// Parses a harness name by slug, id (`claude-code`, `cursor-agent`), or
+/// executable name (`claude`, `agent`, `agy`, `grok`).
 pub fn parse_harness(s: &str) -> Result<Harness, String> {
-    let norm = s.trim();
-    Harness::ALL
-        .into_iter()
-        .find(|h| {
-            h.id().eq_ignore_ascii_case(norm)
-                || h.programs().iter().any(|p| p.eq_ignore_ascii_case(norm))
-                || format!("{h:?}").eq_ignore_ascii_case(norm)
-        })
-        .ok_or_else(|| {
-            let names: Vec<_> = Harness::ALL.iter().map(|h| short_name(*h)).collect();
-            format!("unknown harness {s:?} (expected one of: {})", names.join(", "))
-        })
+    s.parse::<Harness>().map_err(|e| e.to_string())
 }
 
 /// Short canonical CLI name for a harness (`claude`, `codex`, `cursor`, `copilot`, `pi`, `opencode`, `antigravity`, `vibe`).
 pub fn short_name(h: Harness) -> String {
-    format!("{h:?}").to_lowercase()
+    h.slug().to_owned()
 }
 
 /// Shell command line to open `harness`'s native TUI in `cwd`.

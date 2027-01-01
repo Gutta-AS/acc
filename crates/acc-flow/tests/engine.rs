@@ -390,11 +390,21 @@ fn map_respects_concurrency_and_composes_worktree_around_sequence() {
     let wf = Workflow::builder("nested-swarm")
         .required_input("tasks", "List of task strings")
         .root(
-            Node::map("swarm", "inputs.tasks", item_pipeline)
-                .max_concurrency(2)
-                .merge(MergeStrategy::Merge)
-                .on_conflict(ConflictPolicy::Skip)
-                .build(),
+            Node::merge(
+                "integrate",
+                Node::sequence(
+                    "swarm_then_gate",
+                    vec![
+                        Node::map("swarm", "inputs.tasks", item_pipeline)
+                            .max_concurrency(2)
+                            .build(),
+                        Node::gate("review_before_merge", "Ready to merge {{steps.swarm.text}}?"),
+                    ],
+                ),
+            )
+            .strategy(MergeStrategy::Merge)
+            .on_conflict(ConflictPolicy::Skip)
+            .build(),
         );
 
     let mut inputs = BTreeMap::new();
@@ -520,7 +530,8 @@ fn map_respects_concurrency_and_composes_worktree_around_sequence() {
         }
     }
 
-    // Drain remaining shell + diffs.
+    // Drain remaining shell + diffs, then approve gate before merge!
+    let mut saw_gate = false;
     loop {
         let acts = engine.poll();
         if acts.is_empty() {
@@ -541,7 +552,21 @@ fn map_respects_concurrency_and_composes_worktree_around_sequence() {
                         outcome: TaskOutcome::DiffCaptured { diff: None },
                     })
                     .expect("diff"),
+                Action::AwaitGate(g) => {
+                    saw_gate = true;
+                    assert_eq!(g.step_id, "review_before_merge");
+                    engine
+                        .complete(TaskResult {
+                            task_id: g.task_id,
+                            outcome: TaskOutcome::GateResolved {
+                                approved: true,
+                                feedback: None,
+                            },
+                        })
+                        .expect("gate");
+                }
                 Action::MergeWorktrees(m) => {
+                    assert!(saw_gate, "gate must approve before MergeWorktrees runs");
                     saw_merge = true;
                     assert_eq!(m.worktrees.len(), 3);
                     engine

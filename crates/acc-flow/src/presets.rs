@@ -42,11 +42,15 @@ pub fn plan_decompose_swarm() -> Workflow {
 
     let worker = Node::worktree("worker_wt", Node::retry("worker_retry", 1, worker_body)).build();
 
-    let swarm = Node::map("swarm", "steps.decompose.json.subtasks", worker)
-        .max_concurrency(4)
-        .merge(MergeStrategy::Squash)
-        .on_conflict(ConflictPolicy::Fail)
-        .build();
+    let swarm = Node::merge(
+        "merge_swarm",
+        Node::map("swarm", "steps.decompose.json.subtasks", worker)
+            .max_concurrency(4)
+            .build(),
+    )
+    .strategy(MergeStrategy::Squash)
+    .on_conflict(ConflictPolicy::Fail)
+    .build();
 
     let pipeline = Node::sequence(
         "pipeline",

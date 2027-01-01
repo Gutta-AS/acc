@@ -12,26 +12,19 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use acc_core::Event;
 use acc_core::command::Command;
-use acc_core::detached::{EXIT_NO_SANDBOX, EXIT_NOT_RUNNING, SessionDir, Status, parse_sandbox};
 use acc_core::exec::Exec;
-use acc_core::sandbox::Applied;
 use acc_core::session::{LaunchRequest, Outbound, Session, SessionSpec, Update};
 
-use crate::detached::{Detached, Read, inspect_one};
+use crate::Error;
+use crate::detached::{Detached, Read, load_spec, run_launch_exec};
 use crate::host::{Host, Output};
+use crate::session::now_ms;
 
 static RELAUNCH_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
 
 fn new_relaunch_id() -> String {
     let seq = RELAUNCH_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -169,45 +162,10 @@ impl ManagedSession {
         id: &str,
         req: LaunchRequest,
         client_tag: &str,
-        mut recorder: Option<WireRecorder>,
+        recorder: Option<WireRecorder>,
     ) -> Result<Self, String> {
-        let (mut session, exec) =
-            Session::launch(req, id, client_tag, now_ms()).map_err(|e| e.to_string())?;
-        let out = host
-            .exec(&exec.script, &exec.stdin)
-            .await
-            .map_err(|e| format!("launch on host: {e}"))?;
-        if out.code == Some(EXIT_NO_SANDBOX) {
-            let stdout = out.stdout_str();
-            let reason = match parse_sandbox(&stdout) {
-                Some(Applied::None { reason }) => reason,
-                _ => String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-            };
-            return Err(format!("sandbox required but unavailable: {reason}"));
-        }
-        let out = out.ok().map_err(|e| format!("launch on host: {e}"))?;
-        let mut pending_updates = session.on_launched(&out.stdout_str());
-        if let Some(rec) = recorder.as_mut() {
-            rec.write_spec(session.spec());
-            rec.record_updates(&pending_updates);
-        }
-        let pipe = Detached::attach(host.clone(), id, session.offset()).map_err(|e| e.to_string())?;
-        let mut me = Self {
-            host,
-            session,
-            pipe,
-            client_tag: client_tag.to_owned(),
-            recorder,
-            exited: false,
-            pending_updates: Vec::new(),
-            unrecognized: Vec::new(),
-            earlier: Vec::new(),
-        };
-        me.flush_transmit().await?;
-        pending_updates.extend(me.session.take_updates(now_ms()));
-        me.collect_unrecognized(&pending_updates);
-        me.pending_updates = pending_updates;
-        Ok(me)
+        let (session, exec) = Session::launch(req, id, client_tag, now_ms()).map_err(|e| e.to_string())?;
+        Self::finish_launch(host, id, session, &exec, client_tag, recorder, "launch").await
     }
 
     /// Attaches to an existing detached session, optionally restoring from a
@@ -219,17 +177,9 @@ impl ManagedSession {
         client_tag: &str,
         mut recorder: Option<WireRecorder>,
     ) -> Result<Self, String> {
-        let dir = SessionDir::new(id).ok_or_else(|| format!("invalid session id {id:?}"))?;
-        let (status, spec_json) = inspect_one(&host, &dir)
+        let spec = load_spec(&host, id)
             .await
             .map_err(|e| format!("inspect session {id:?}: {e}"))?;
-        if status == Status::Missing {
-            return Err(format!("no session {id:?} on the host"));
-        }
-        let spec = spec_json
-            .as_deref()
-            .and_then(SessionSpec::from_json)
-            .ok_or_else(|| format!("session {id:?} has no valid spec.json"))?;
         let mut session = match snapshot {
             Some(snap) => Session::restore(snap, spec).map_err(|e| e.to_string())?,
             None => Session::attach(spec, client_tag).map_err(|e| e.to_string())?,
@@ -268,34 +218,28 @@ impl ManagedSession {
         host: Arc<Host>,
         id: &str,
         client_tag: &str,
-        mut recorder: Option<WireRecorder>,
+        recorder: Option<WireRecorder>,
     ) -> Result<Self, String> {
-        let dir = SessionDir::new(id).ok_or_else(|| format!("invalid session id {id:?}"))?;
-        let (status, spec_json) = inspect_one(&host, &dir)
+        let spec = load_spec(&host, id)
             .await
             .map_err(|e| format!("inspect session {id:?}: {e}"))?;
-        if status == Status::Missing {
-            return Err(format!("no session {id:?} on the host"));
-        }
-        let spec = spec_json
-            .as_deref()
-            .and_then(SessionSpec::from_json)
-            .ok_or_else(|| format!("session {id:?} has no valid spec.json"))?;
-        let (mut session, exec) = Session::revive(&spec, client_tag).map_err(|e| e.to_string())?;
-        let out = host
-            .exec(&exec.script, &exec.stdin)
+        let (session, exec) = Session::revive(&spec, client_tag).map_err(|e| e.to_string())?;
+        Self::finish_launch(host, id, session, &exec, client_tag, recorder, "revive").await
+    }
+
+    async fn finish_launch(
+        host: Arc<Host>,
+        id: &str,
+        mut session: Session,
+        exec: &Exec,
+        client_tag: &str,
+        mut recorder: Option<WireRecorder>,
+        verb: &str,
+    ) -> Result<Self, String> {
+        let stdout = run_launch_exec(&host, exec)
             .await
-            .map_err(|e| format!("revive on host: {e}"))?;
-        if out.code == Some(EXIT_NO_SANDBOX) {
-            let stdout = out.stdout_str();
-            let reason = match parse_sandbox(&stdout) {
-                Some(Applied::None { reason }) => reason,
-                _ => String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-            };
-            return Err(format!("sandbox required but unavailable: {reason}"));
-        }
-        let out = out.ok().map_err(|e| format!("revive on host: {e}"))?;
-        let pending_updates = session.on_launched(&out.stdout_str());
+            .map_err(|e| format!("{verb} on host: {e}"))?;
+        let mut pending_updates = session.on_launched(&stdout);
         if let Some(rec) = recorder.as_mut() {
             rec.write_spec(session.spec());
             rec.record_updates(&pending_updates);
@@ -312,9 +256,10 @@ impl ManagedSession {
             unrecognized: Vec::new(),
             earlier: Vec::new(),
         };
+        me.flush_transmit().await?;
+        pending_updates.extend(me.session.take_updates(now_ms()));
         me.collect_unrecognized(&pending_updates);
         me.pending_updates = pending_updates;
-        me.flush_transmit().await?;
         Ok(me)
     }
 
@@ -357,16 +302,10 @@ impl ManagedSession {
         if let Some(rec) = self.recorder.as_mut() {
             rec.record_in(&bytes);
         }
-        let exec = self.session.input_exec(bytes);
-        let out = self
-            .host
-            .exec(&exec.script, &exec.stdin)
-            .await
-            .map_err(|e| format!("write to harness: {e}"))?;
-        if out.code == Some(EXIT_NOT_RUNNING) {
-            return Ok(());
+        match self.pipe.write(&bytes).await {
+            Ok(()) | Err(Error::NotRunning(_)) => Ok(()),
+            Err(e) => Err(format!("write to harness: {e}")),
         }
-        out.ok().map(drop).map_err(|e| format!("write to harness: {e}"))
     }
 
     pub async fn flush_transmit(&mut self) -> Result<(), String> {
@@ -408,13 +347,10 @@ impl ManagedSession {
                 if let Some(policy) = self.session.policy().cloned() {
                     let _ = next.set_policy(Some(policy));
                 }
-                let out = self
-                    .host
-                    .exec(&exec.script, &exec.stdin)
+                let stdout = run_launch_exec(&self.host, &exec)
                     .await
-                    .and_then(Output::ok)
                     .map_err(|e| format!("relaunch on host: {e}"))?;
-                let mut updates = next.on_launched(&out.stdout_str());
+                let mut updates = next.on_launched(&stdout);
                 let pipe =
                     Detached::attach(self.host.clone(), &new_id, next.offset()).map_err(|e| e.to_string())?;
                 self.earlier.push(Earlier {
@@ -516,17 +452,7 @@ impl ManagedSession {
     }
 
     pub async fn read_stderr(&mut self) -> String {
-        let Some(dir) = SessionDir::new(self.id()) else {
-            return String::new();
-        };
-        let err_path = format!("\"$HOME\"/{}/{}/err", acc_core::detached::ROOT, dir.id());
-        let script = format!("f={err_path}; [ -f \"$f\" ] && cat \"$f\"; true\n");
-        self.host
-            .exec(&script, b"")
-            .await
-            .ok()
-            .map(|o| o.stdout_str())
-            .unwrap_or_default()
+        self.pipe.read_stderr().await
     }
 
     pub async fn capture_stderr_to_recorder(&mut self) {
