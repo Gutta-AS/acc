@@ -1289,6 +1289,11 @@ impl Printer {
 
 fn summary(detail: &ItemDetail) -> String {
     let s = match detail {
+        ItemDetail::Tool {
+            tool,
+            progress: Some(progress),
+            ..
+        } => format!("{tool}: {progress}"),
         ItemDetail::Tool { tool, title, .. } if title.is_empty() => tool.clone(),
         ItemDetail::Tool { tool, title, .. } => format!("{tool}: {title}"),
         ItemDetail::Command { command, .. } => command.clone(),

@@ -765,6 +765,7 @@ mod tests {
             input: json!({"command": ["bash", "-lc", "ls -la"]}),
             output: None,
             paths: vec![],
+            progress: None,
         };
         let r = Request::new(None, Some(&tool));
         assert_eq!(
