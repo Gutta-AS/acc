@@ -1,0 +1,398 @@
+name: Harness Conformance
+
+on:
+  schedule:
+    # Daily at 06:00 UTC to catch upstream harness CLI regressions early.
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: Conformance tier to run
+        type: choice
+        default: quick
+        options:
+          - quick
+          - standard
+          - full
+      harnesses:
+        description: Comma-separated harness list, or "all"
+        type: string
+        default: all
+      strict:
+        description: Fail on any Event::Unrecognized frame
+        type: boolean
+        default: true
+      suite:
+        description: Optional scenario filter (comma-separated, see `acc test --list`)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: harness-conformance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p acc-cli --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: acc-cli-linux
+          path: target/release/acc
+          retention-days: 1
+
+  live:
+    needs: build-cli
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - harness: claude
+            install: npm install -g @anthropic-ai/claude-code@latest
+            secret: ANTHROPIC_API_KEY
+            model: ""
+          - harness: codex
+            install: npm install -g @openai/codex@latest
+            secret: OPENAI_API_KEY
+            model: ""
+          - harness: pi
+            install: npm install -g @earendil-works/pi-coding-agent@latest
+            secret: ANTHROPIC_API_KEY
+            model: ""
+          - harness: opencode
+            install: npm install -g @opencode/cli@latest
+            secret: OPENAI_API_KEY
+            model: ""
+          - harness: copilot
+            install: npm install -g @github/copilot@latest
+            secret: COPILOT_GITHUB_TOKEN
+            model: ""
+          - harness: cursor
+            install: curl -fsSL https://cursor.com/install | bash
+            secret: CURSOR_API_KEY
+            model: ""
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+      CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check if harness is selected and credentials are configured
+        id: gate
+        shell: bash
+        run: |
+          WANT="${{ inputs.harnesses || 'all' }}"
+          H="${{ matrix.harness }}"
+          if [ "$WANT" != "all" ] && ! printf ',%s,' "$WANT" | grep -q ",$H,"; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping $H (not in inputs.harnesses=$WANT)"
+            exit 0
+          fi
+          SECRET_VAR="${{ matrix.secret }}"
+          if [ -z "${!SECRET_VAR:-}" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping $H conformance — repository secret $SECRET_VAR is not set."
+            exit 0
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          name: acc-cli-linux
+          path: bin
+
+      - name: Install latest ${{ matrix.harness }} CLI
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: |
+          chmod +x bin/acc
+          ${{ matrix.install }}
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cursor/bin" >> "$GITHUB_PATH"
+
+      # An install below the tested range usually means the package was renamed
+      # and the old name stopped getting releases. No version at all fails too:
+      # pi 0.73.1, the last release under its old name, prints it to stderr,
+      # which acc doesn't read.
+      - name: Check ${{ matrix.harness }} version
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: |
+          H="${{ matrix.harness }}"
+          REPORT=$(./bin/acc harnesses --json | jq -c --arg h "$H" '.[] | select(.harness == $h)')
+          BIN=$(jq -r '.path // empty' <<<"$REPORT")
+          if [ -z "$BIN" ]; then
+            echo "::error::$H was not found after installing it."
+            exit 1
+          fi
+          echo "$BIN --version"
+          "$BIN" --version </dev/null 2>&1 || true
+          jq -r '"compat: \(.compat) (tested \(.tested_min) to \(.tested_max))"' <<<"$REPORT"
+          if jq -e '.compat == "older" or .version == null' <<<"$REPORT" >/dev/null; then
+            echo "::error::$H is older than acc's tested range, or acc could not read its version. Check that the install command still names the current package."
+            exit 1
+          fi
+
+      - name: Run acc test (${{ matrix.harness }})
+        id: conformance
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        continue-on-error: true
+        run: |
+          TIER="${{ inputs.tier || 'quick' }}"
+          STRICT_FLAG=""
+          if [ "${{ github.event_name != 'workflow_dispatch' || inputs.strict }}" = "true" ]; then
+            STRICT_FLAG="--strict"
+          fi
+          SUITE_FLAG=""
+          if [ -n "${{ inputs.suite }}" ]; then
+            SUITE_FLAG="--suite ${{ inputs.suite }}"
+          fi
+          MODEL_FLAG=""
+          if [ -n "${{ matrix.model }}" ]; then
+            MODEL_FLAG="--model ${{ matrix.harness }}=${{ matrix.model }}"
+          fi
+          mkdir -p recordings
+          ./bin/acc doctor --json > "recordings/doctor-${{ matrix.harness }}.json" || true
+          set +e
+          ./bin/acc test "${{ matrix.harness }}" \
+            --skip-host \
+            --tier "$TIER" \
+            $STRICT_FLAG \
+            $SUITE_FLAG \
+            $MODEL_FLAG \
+            --record-dir "recordings/${{ matrix.harness }}" \
+            --json > "recordings/report-${{ matrix.harness }}.json"
+          RC=$?
+          set -e
+          cat "recordings/report-${{ matrix.harness }}.json"
+          exit "$RC"
+
+      - name: Upload recordings and report
+        if: steps.gate.outputs.run == 'true' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-${{ matrix.harness }}-${{ github.run_id }}
+          path: recordings/
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: File or update regression issue on scheduled failure
+        if: steps.gate.outputs.run == 'true' && steps.conformance.outcome == 'failure' && github.event_name == 'schedule'
+        shell: bash
+        run: |
+          H="${{ matrix.harness }}"
+          TITLE="Harness conformance regression: $H"
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          BODY=$(cat <<EOF
+          Automated conformance test failed for **$H**.
+
+          - Workflow run & wire recordings artifact: $RUN_URL
+          - Tier: \`${{ inputs.tier || 'quick' }}\` (strict=${{ github.event_name != 'workflow_dispatch' || inputs.strict }})
+
+          Download \`conformance-$H-${{ github.run_id }}\` from the workflow artifacts to inspect \`in.ndjson\`, \`out.ndjson\`, \`err.txt\`, \`events.ndjson\`, and \`unrecognized.ndjson\`.
+          EOF
+          )
+          EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "\"$TITLE\" in:title" --json number -q '.[0].number')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "${{ github.repository }}" --body "$BODY"
+          else
+            gh issue create --repo "${{ github.repository }}" --title "$TITLE" --body "$BODY"
+          fi
+
+      - name: Fail job if conformance failed
+        if: steps.gate.outputs.run == 'true' && steps.conformance.outcome == 'failure'
+        run: exit 1
+
+  # Optional remote test box over SSH for subscription/OAuth-authenticated
+  # harnesses (e.g. a Mac mini at home over Tailscale, or a dedicated dev box).
+  # Enabled automatically when ACC_CONFORMANCE_SSH_DEST and ACC_CONFORMANCE_SSH_KEY
+  # repository secrets are configured. Add TS_OAUTH_CLIENT_ID and TS_OAUTH_SECRET
+  # to connect privately over Tailscale without exposing port 22 publicly.
+  # See docs/TEST_BOX.md for setup instructions.
+  remote-box:
+    needs: build-cli
+    runs-on: ubuntu-latest
+    env:
+      SSH_DEST: ${{ secrets.ACC_CONFORMANCE_SSH_DEST }}
+      SSH_KEY: ${{ secrets.ACC_CONFORMANCE_SSH_KEY }}
+      SSH_FINGERPRINT: ${{ secrets.ACC_CONFORMANCE_SSH_FINGERPRINT }}
+      REMOTE_HARNESSES: ${{ secrets.ACC_CONFORMANCE_REMOTE_HARNESSES }}
+      TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+      TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check if remote conformance host secrets are configured
+        id: gate
+        shell: bash
+        run: |
+          if [ -z "${SSH_DEST:-}" ] || [ -z "${SSH_KEY:-}" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "tailscale=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping remote-box conformance — set ACC_CONFORMANCE_SSH_DEST and ACC_CONFORMANCE_SSH_KEY secrets to enable (see docs/TEST_BOX.md)."
+            exit 0
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+          if [ -n "${TS_OAUTH_CLIENT_ID:-}" ] && [ -n "${TS_OAUTH_SECRET:-}" ]; then
+            echo "tailscale=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tailscale=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Join Tailscale ephemerally (tag:ci)
+        if: steps.gate.outputs.tailscale == 'true'
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - uses: actions/download-artifact@v4
+        if: steps.gate.outputs.run == 'true'
+        with:
+          name: acc-cli-linux
+          path: bin
+
+      - name: Pre-flight doctor & accounts auth check
+        id: preflight
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        run: |
+          chmod +x bin/acc
+          mkdir -p recordings .ssh-ci
+          printf '%s\n' "$SSH_KEY" > .ssh-ci/key
+          chmod 600 .ssh-ci/key
+          HOST_KEY_FLAG="--insecure"
+          if [ -n "${SSH_FINGERPRINT:-}" ]; then
+            HOST_KEY_FLAG="--fingerprint $SSH_FINGERPRINT"
+          fi
+          echo "host_key_flag=$HOST_KEY_FLAG" >> "$GITHUB_OUTPUT"
+
+          # shellcheck disable=SC2086
+          ./bin/acc doctor --ssh "$SSH_DEST" --identity .ssh-ci/key $HOST_KEY_FLAG --json \
+            > recordings/doctor-remote.json
+          # shellcheck disable=SC2086
+          ./bin/acc accounts --ssh "$SSH_DEST" --identity .ssh-ci/key $HOST_KEY_FLAG --json \
+            > recordings/accounts-remote.json || echo '[]' > recordings/accounts-remote.json
+
+          SIGNED_OUT=$(jq -r '[.[] | select(.state.state == "signed_out") | .harness] | join(",")' recordings/accounts-remote.json)
+          echo "signed_out=$SIGNED_OUT" >> "$GITHUB_OUTPUT"
+          if [ -n "$SIGNED_OUT" ]; then
+            echo "::warning::Signed-out harness(es) on remote test box: $SIGNED_OUT (re-login needed on the host)"
+          fi
+
+      - name: Run acc test against remote host over SSH
+        id: remote
+        if: steps.gate.outputs.run == 'true'
+        shell: bash
+        continue-on-error: true
+        run: |
+          HOST_KEY_FLAG="${{ steps.preflight.outputs.host_key_flag }}"
+          WANT="${{ inputs.harnesses || 'all' }}"
+          if [ "$WANT" != "all" ]; then
+            TARGET_ARGS="${WANT//,/ }"
+          elif [ -n "${REMOTE_HARNESSES:-}" ]; then
+            TARGET_ARGS="${REMOTE_HARNESSES//,/ }"
+          else
+            TARGET_ARGS="--all"
+          fi
+          STRICT_FLAG=""
+          if [ "${{ github.event_name != 'workflow_dispatch' || inputs.strict }}" = "true" ]; then
+            STRICT_FLAG="--strict"
+          fi
+          SUITE_FLAG=""
+          if [ -n "${{ inputs.suite }}" ]; then
+            SUITE_FLAG="--suite ${{ inputs.suite }}"
+          fi
+          set +e
+          # shellcheck disable=SC2086
+          ./bin/acc test $TARGET_ARGS \
+            --ssh "$SSH_DEST" \
+            --identity .ssh-ci/key \
+            $HOST_KEY_FLAG \
+            --tier "${{ inputs.tier || 'quick' }}" \
+            $STRICT_FLAG \
+            $SUITE_FLAG \
+            --record-dir recordings/remote \
+            --json > recordings/report-remote.json
+          RC=$?
+          set -e
+          rm -rf .ssh-ci
+          cat recordings/report-remote.json || true
+          exit "$RC"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.gate.outputs.run == 'true' && always()
+        with:
+          name: conformance-remote-${{ github.run_id }}
+          path: recordings/
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: File or update issue on scheduled remote-box failure or expired auth
+        if: steps.gate.outputs.run == 'true' && github.event_name == 'schedule' && (steps.remote.outcome == 'failure' || steps.preflight.outputs.signed_out != '')
+        shell: bash
+        run: |
+          SIGNED_OUT="${{ steps.preflight.outputs.signed_out }}"
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          if [ -n "$SIGNED_OUT" ]; then
+            AUTH_TITLE="Test box auth expired: $SIGNED_OUT"
+            AUTH_BODY=$(cat <<EOF
+          One or more harnesses on the remote conformance test box are signed out: **$SIGNED_OUT**.
+
+          Sign back in on the test box:
+          \`\`\`sh
+          acc accounts login <harness>
+          \`\`\`
+          Workflow run: $RUN_URL
+          EOF
+            )
+            EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "\"$AUTH_TITLE\" in:title" --json number -q '.[0].number')
+            if [ -n "$EXISTING" ]; then
+              gh issue comment "$EXISTING" --repo "${{ github.repository }}" --body "$AUTH_BODY"
+            else
+              gh issue create --repo "${{ github.repository }}" --title "$AUTH_TITLE" --body "$AUTH_BODY"
+            fi
+          fi
+          if [ "${{ steps.remote.outcome }}" = "failure" ]; then
+            TITLE="Harness conformance regression: remote-box"
+            FAILED_LIST=$(jq -r '[.cases[] | select(.outcome == "fail") | "- `\(.target).\(.scenario)`: \(.detail // "failed")"] | join("\n")' recordings/report-remote.json 2>/dev/null || echo "- (see report-remote.json)")
+            BODY=$(cat <<EOF
+          Automated conformance tests failed on the remote test box.
+
+          - Workflow run & wire recordings artifact: $RUN_URL
+          - Tier: \`${{ inputs.tier || 'quick' }}\` (strict=${{ github.event_name != 'workflow_dispatch' || inputs.strict }})
+          - Signed-out harnesses (if any): \`${SIGNED_OUT:-none}\`
+
+          ### Failed scenarios
+          $FAILED_LIST
+          EOF
+            )
+            EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "\"$TITLE\" in:title" --json number -q '.[0].number')
+            if [ -n "$EXISTING" ]; then
+              gh issue comment "$EXISTING" --repo "${{ github.repository }}" --body "$BODY"
+            else
+              gh issue create --repo "${{ github.repository }}" --title "$TITLE" --body "$BODY"
+            fi
+          fi
+
+      - name: Fail job if remote conformance failed
+        if: steps.gate.outputs.run == 'true' && steps.remote.outcome == 'failure'
+        run: exit 1

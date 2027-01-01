@@ -1,6 +1,6 @@
 // Types for @acc/node. The core's values are its serde shapes, as in acc-wasm's declarations.
 
-export type HarnessId = "claude" | "codex" | "cursor" | "copilot" | "pi" | "opencode" | "antigravity";
+export type HarnessId = "claude" | "codex" | "cursor" | "copilot" | "pi" | "opencode" | "antigravity" | "vibe";
 
 export interface HarnessInfo {
   harness: HarnessId;

@@ -654,7 +654,11 @@ pub fn driver_for(spec: &SessionSpec, attach: bool, tag: &str) -> Box<dyn Driver
             }))
         }
         Harness::Pi => Box::new(PiDriver::with_id_prefix(tag)),
-        h @ (Harness::Cursor | Harness::Copilot | Harness::Opencode | Harness::Antigravity) => {
+        h @ (Harness::Cursor
+        | Harness::Copilot
+        | Harness::Opencode
+        | Harness::Antigravity
+        | Harness::Vibe) => {
             let start = match (attach, resume) {
                 (true, _) => Start::Attach,
                 (false, Some(session_id)) => Start::Resume { session_id },
@@ -689,7 +693,7 @@ fn restore_driver(harness: Harness, state: Value) -> Result<Box<dyn Driver>, ser
         Harness::Claude => Box::new(serde_json::from_value::<ClaudeDriver>(state)?),
         Harness::Codex => Box::new(serde_json::from_value::<CodexDriver>(state)?),
         Harness::Pi => Box::new(serde_json::from_value::<PiDriver>(state)?),
-        Harness::Cursor | Harness::Copilot | Harness::Opencode | Harness::Antigravity => {
+        Harness::Cursor | Harness::Copilot | Harness::Opencode | Harness::Antigravity | Harness::Vibe => {
             Box::new(serde_json::from_value::<AcpDriver>(state)?)
         }
     })
@@ -1252,7 +1256,7 @@ impl Session {
         if !std::mem::take(&mut self.spec_dirty) {
             return None;
         }
-        Some(Exec::new(self.dir.write_spec_script(&self.spec.to_json())))
+        Some(self.dir.write_spec_exec(&self.spec.to_json()))
     }
 
     // ---- input ---------------------------------------------------------------
@@ -2460,6 +2464,37 @@ mod tests {
     }
 
     #[test]
+    fn mcp_secrets_in_spec_json_never_reach_a_script() {
+        // Codex and ACP agents get no mcp.json, but spec.json still holds
+        // the servers' headers and env; the launch and every later rewrite
+        // of spec.json send it on stdin.
+        for h in [Harness::Codex, Harness::Copilot, Harness::Claude] {
+            let mut r = req(h);
+            r.mcp_servers = vec![http_server(), mcp_server()];
+            let (mut s, exec) = Session::launch(r, "mcps", "t", 0).unwrap();
+            s.spec_dirty = true;
+            let write = s.take_spec_write().unwrap();
+            for secret in ["s3cret-token", "ACC_UI_SESSION"] {
+                assert!(!exec.script.contains(secret), "{h:?}: {}", exec.script);
+                assert!(!write.script.contains(secret), "{h:?}: {}", write.script);
+            }
+            let spec_line = String::from_utf8(exec.stdin).unwrap();
+            let spec_line = spec_line.lines().next().unwrap();
+            assert_eq!(
+                SessionSpec::from_json(spec_line).as_ref(),
+                Some(s.spec()),
+                "{h:?}"
+            );
+            let written = String::from_utf8(write.stdin).unwrap();
+            assert_eq!(
+                SessionSpec::from_json(written.trim()).as_ref(),
+                Some(s.spec()),
+                "{h:?}"
+            );
+        }
+    }
+
+    #[test]
     fn require_sandbox_needs_a_sandbox_and_is_kept() {
         let mut r = req(Harness::Claude);
         r.require_sandbox = true;
@@ -3007,20 +3042,37 @@ mod tests {
 
     #[test]
     fn spawn_flag_permissions_relaunch_with_the_new_value() {
-        for (h, value) in [(Harness::Cursor, "yolo"), (Harness::Opencode, "auto")] {
-            let mut r = req(h);
-            r.model = Some("m1".into());
-            let (mut s, _) = Session::launch(r, "s1", "a", 1).unwrap();
-            let Ok(Outbound::Relaunch(again)) = s.command(Command::SetOption {
-                id: OptionId::Permission,
-                value: value.into(),
-            }) else {
-                panic!("{h:?}: a spawn-flag permission relaunches")
-            };
-            assert_eq!(again.permission.as_deref(), Some(value), "{h:?}");
-            assert_eq!(again.model.as_deref(), Some("m1"), "{h:?}: the model stays");
-            assert!(again.replaces_parent && !again.fork, "{h:?}");
-        }
+        let mut r = req(Harness::Cursor);
+        r.model = Some("m1".into());
+        let (mut s, _) = Session::launch(r, "s1", "a", 1).unwrap();
+        let Ok(Outbound::Relaunch(again)) = s.command(Command::SetOption {
+            id: OptionId::Permission,
+            value: "yolo".into(),
+        }) else {
+            panic!("Cursor: a spawn-flag permission relaunches")
+        };
+        assert_eq!(again.permission.as_deref(), Some("yolo"));
+        assert_eq!(again.model.as_deref(), Some("m1"), "the model stays");
+        assert!(again.replaces_parent && !again.fork);
+
+        // Opencode's `auto` permission is handled live in AcpDriver (`Apply::Live`),
+        // so toggling it does not require a relaunch.
+        let (mut s, _) = Session::launch(req(Harness::Opencode), "s1", "a", 1).unwrap();
+        let Ok(Outbound::Send(bytes)) = s.command(Command::SetOption {
+            id: OptionId::Permission,
+            value: "auto".into(),
+        }) else {
+            panic!("Opencode permission applies live without relaunch")
+        };
+        assert!(bytes.is_empty());
+        assert_eq!(
+            s.options()
+                .iter()
+                .find(|o| o.id == OptionId::Permission)
+                .and_then(|o| o.current.as_deref()),
+            Some("auto")
+        );
+
         let (mut s, _) = Session::launch(req(Harness::Cursor), "s1", "a", 1).unwrap();
         let Ok(Outbound::Relaunch(again)) = s.command(Command::SetOption {
             id: OptionId::Model,

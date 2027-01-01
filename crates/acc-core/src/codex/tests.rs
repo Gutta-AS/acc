@@ -1,4 +1,4 @@
-//! Replays recorded `codex app-server` 0.162.1 sessions through the driver.
+//! Replays recorded `codex app-server` sessions (0.162.1; the goal one 0.172.0) through the driver.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
@@ -9,6 +9,7 @@ use crate::item::ItemDetail;
 const HANDSHAKE: &str = include_str!("../../tests/fixtures/codex/handshake.ndjson");
 const TURN: &str = include_str!("../../tests/fixtures/codex/turn-network-error.ndjson");
 const SUBAGENT: &str = include_str!("../../tests/fixtures/codex/subagent-0.162.1.ndjson");
+const GOAL: &str = include_str!("../../tests/fixtures/codex/goal-0.172.0.ndjson");
 const THREAD: &str = "01a125ba-bc10-7a62-8401-c7b0088728d3";
 
 fn replay(d: &mut CodexDriver, recording: &str) -> Vec<Event> {
@@ -471,6 +472,40 @@ fn model_not_found_is_final_and_named() {
         let want = format!("API spend limit reached ({scope})");
         assert_eq!(turn_error(&err).as_deref(), Some(want.as_str()));
     }
+    let err = json!({"message": "", "codexErrorInfo": "gatewaySpendLimitExceeded"});
+    assert_eq!(turn_error(&err).as_deref(), Some("Gateway spend limit reached"));
+    let err = json!({"message": "rate limit exceeded: slow down", "codexErrorInfo": "rateLimitExceeded"});
+    assert_eq!(
+        turn_error(&err).as_deref(),
+        Some("Rate limited: rate limit exceeded: slow down")
+    );
+
+    // Retries that ran out on HTTP 429 (0.178): the deadline, when sent,
+    // replaces the message.
+    let too_many = |message: &str, status: u64| {
+        json!({"message": message,
+            "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": status}}})
+    };
+    let err = too_many(
+        "exceeded retry limit, last status: 429 Too Many Requests. Try again at 2026-12-21 22:30:00 UTC.",
+        429,
+    );
+    assert_eq!(
+        turn_error(&err).as_deref(),
+        Some("Rate limited: try again at 2026-12-21 22:30:00 UTC")
+    );
+    let later = "exceeded retry limit, last status: 429 Too Many Requests. Try again later. \
+        If this keeps happening, check your provider's rate limits.";
+    let want = format!("Rate limited: {later}");
+    assert_eq!(turn_error(&too_many(later, 429)).as_deref(), Some(want.as_str()));
+    let err = too_many("", 429);
+    assert_eq!(turn_error(&err).as_deref(), Some("Rate limited"));
+    // Other statuses keep their bare message.
+    let err = too_many("exceeded retry limit, last status: 503 Service Unavailable", 503);
+    assert_eq!(
+        turn_error(&err).as_deref(),
+        Some("exceeded retry limit, last status: 503 Service Unavailable")
+    );
 }
 
 #[test]
@@ -517,6 +552,50 @@ fn spend_limit_error_is_final_and_names_its_scope() {
         &mut d,
         json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": "t1", "status": "failed",
         "error": {"message": "Spend limit exceeded", "codexErrorInfo": "projectSpendLimitExceeded"}}}}),
+    );
+    assert!(!events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.state != RunState::Error)));
+    assert_eq!(events.last(), Some(&Event::TurnCompleted));
+}
+
+#[test]
+fn gateway_spend_limit_error_is_final_and_keeps_its_guidance() {
+    let mut d = started();
+    let error = json!({"message": "Your workspace hit its spend cap. Ask your admin to raise it.",
+        "codexErrorInfo": "gatewaySpendLimitExceeded"});
+    let events = feed(
+        &mut d,
+        json!({"method": "error", "params": {"threadId": THREAD, "turnId": "t1", "willRetry": false, "error": error}}),
+    );
+    assert!(events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.state == RunState::Error
+            && s.message.as_deref()
+                == Some("Gateway spend limit reached: Your workspace hit its spend cap. Ask your admin to raise it."))));
+    let events = feed(
+        &mut d,
+        json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": "t1", "status": "failed", "error": error}}}),
+    );
+    assert!(!events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.state != RunState::Error)));
+    assert_eq!(events.last(), Some(&Event::TurnCompleted));
+}
+
+#[test]
+fn terminal_rate_limit_is_final_and_names_the_retry_time() {
+    let mut d = started();
+    let error = json!({
+        "message": "exceeded retry limit, last status: 429 Too Many Requests. Try again at 2026-12-21 22:30:00 UTC.",
+        "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 429}}});
+    let events = feed(
+        &mut d,
+        json!({"method": "error", "params": {"threadId": THREAD, "turnId": "t1", "willRetry": false, "error": error}}),
+    );
+    assert!(events.iter().any(|e| matches!(e,
+        Event::StateChanged(s) if s.state == RunState::Error
+            && s.message.as_deref() == Some("Rate limited: try again at 2026-12-21 22:30:00 UTC"))));
+    let events = feed(
+        &mut d,
+        json!({"method": "turn/completed", "params": {"threadId": THREAD, "turn": {"id": "t1", "status": "failed", "error": error}}}),
     );
     assert!(!events.iter().any(|e| matches!(e,
         Event::StateChanged(s) if s.state != RunState::Error)));
@@ -1428,4 +1507,246 @@ fn thread_goal_is_set_and_cleared() {
         json!({"method": "thread/goal/cleared", "params": {"threadId": "other"}}),
     );
     assert!(other.is_empty());
+}
+
+#[test]
+fn prompts_wait_for_in_flight_fork_and_new_thread() {
+    let mut d = started();
+    let fork = sent(&d.command(Command::Fork).unwrap());
+    assert_eq!(fork[0]["method"], "thread/fork");
+
+    // Prompt sent while `thread/fork` is in flight queues instead of hitting the old thread.
+    assert!(d.command(Command::prompt("on forked")).unwrap().is_empty());
+
+    let events = feed(
+        &mut d,
+        json!({"id": fork[0]["id"], "result": {"model": "gpt-6.1-sol", "thread": {"id": "thr-forked"}}}),
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::SessionStarted { native_id, .. } if native_id == "thr-forked"
+    )));
+    let flushed = sent(&d.poll_transmit());
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0]["method"], "turn/start");
+    assert_eq!(flushed[0]["params"]["threadId"], "thr-forked");
+    assert_eq!(flushed[0]["params"]["input"][0]["text"], "on forked");
+
+    // If a subsequent `thread/fork` fails, queued prompts still flush to the current thread.
+    let fork2 = sent(&d.command(Command::Fork).unwrap());
+    assert!(d.command(Command::prompt("still forked")).unwrap().is_empty());
+    feed(
+        &mut d,
+        json!({"id": fork2[0]["id"], "error": {"code": -32000, "message": "cannot fork"}}),
+    );
+    let flushed = sent(&d.poll_transmit());
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0]["method"], "turn/start");
+    assert_eq!(flushed[0]["params"]["threadId"], "thr-forked");
+    assert_eq!(flushed[0]["params"]["input"][0]["text"], "still forked");
+}
+
+#[test]
+fn mcp_tool_call_elicitation_is_a_permission_with_accept_and_policy_detail() {
+    let mut d = started();
+    let req = json!({
+        "method": "mcpServer/elicitation/request",
+        "id": 0,
+        "params": {
+            "threadId": THREAD,
+            "turnId": "t1",
+            "serverName": "acc_test",
+            "mode": "form",
+            "_meta": {
+                "codex_approval_kind": "mcp_tool_call",
+                "persist": ["session", "always"],
+                "tool_name": "acc_ping",
+                "tool_params": {"x": 1}
+            },
+            "message": "Allow the acc_test MCP server to run tool \"acc_ping\"?",
+            "requestedSchema": {"type": "object", "properties": {}}
+        }
+    });
+    let events = feed(&mut d, req);
+    let (rid, options, kind, detail) = events
+        .iter()
+        .find_map(|e| match e {
+            Event::PermissionRequested {
+                request_id,
+                options,
+                kind,
+                detail,
+                ..
+            } => Some((request_id.clone(), options.clone(), *kind, detail.clone())),
+            _ => None,
+        })
+        .expect("permission requested");
+    assert_eq!(rid, "0");
+    assert_eq!(kind, BlockKind::Permission);
+    assert_eq!(
+        options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+        ["accept", "accept_session", "accept_always", "decline", "cancel"]
+    );
+    assert_eq!(options[0].kind, Some(PermissionOptionKind::AllowOnce));
+    assert_eq!(options[1].kind, Some(PermissionOptionKind::AllowAlways));
+    assert_eq!(options[3].kind, Some(PermissionOptionKind::RejectOnce));
+    assert!(matches!(
+        detail,
+        Some(crate::item::ItemDetail::Tool {
+            ref tool,
+            kind: crate::item::ToolKind::Mcp,
+            ..
+        }) if tool == "acc_test/acc_ping"
+    ));
+
+    // A policy matching `mcp` picks the AllowOnce option.
+    let policy = crate::policy::Policy {
+        rules: vec![crate::policy::Rule {
+            decision: crate::policy::Decision::Allow,
+            tool: Some("mcp".into()),
+            path: None,
+            command: None,
+            read_only: false,
+        }],
+    };
+    let pr = crate::policy::Request::new(None, detail.as_ref());
+    assert_eq!(
+        policy.decide(&pr, "/tmp"),
+        Some((crate::policy::Decision::Allow, 0))
+    );
+    let chosen = crate::policy::option_for(crate::policy::Decision::Allow, &options).unwrap();
+    assert_eq!(chosen.id, "accept");
+
+    let reply = sent(
+        &d.command(Command::AnswerPermission {
+            request_id: rid,
+            option_id: "accept".into(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(
+        reply[0],
+        json!({"id": 0, "result": {"action": "accept", "content": {}, "_meta": null}})
+    );
+
+    // Persisted session approval carries `_meta.persist`.
+    feed(
+        &mut d,
+        json!({
+            "method": "mcpServer/elicitation/request",
+            "id": 1,
+            "params": {
+                "threadId": THREAD,
+                "serverName": "acc_test",
+                "mode": "form",
+                "_meta": {"codex_approval_kind": "mcp_tool_call", "persist": ["session"], "tool_name": "acc_ping"},
+                "message": "Allow?",
+                "requestedSchema": {"type": "object", "properties": {}}
+            }
+        }),
+    );
+    assert!(matches!(
+        d.command(Command::AnswerPermission {
+            request_id: "1".into(),
+            option_id: "accept_always".into(),
+        }),
+        Err(DriverError::InvalidOption(_))
+    ));
+    let reply = sent(
+        &d.command(Command::AnswerPermission {
+            request_id: "1".into(),
+            option_id: "accept_session".into(),
+        })
+        .unwrap(),
+    );
+    assert_eq!(
+        reply[0],
+        json!({"id": 1, "result": {"action": "accept", "content": {}, "_meta": {"persist": "session"}}})
+    );
+
+    // A non-empty form elicitation without approval metadata stays a Question without accept.
+    let events = feed(
+        &mut d,
+        json!({
+            "method": "mcpServer/elicitation/request",
+            "id": 2,
+            "params": {
+                "threadId": THREAD,
+                "serverName": "other",
+                "mode": "form",
+                "message": "Enter token",
+                "requestedSchema": {"type": "object", "properties": {"token": {"type": "string"}}}
+            }
+        }),
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::PermissionRequested {
+            kind: BlockKind::Question,
+            options,
+            detail: None,
+            ..
+        } if options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>() == ["decline", "cancel"]
+    )));
+    assert!(matches!(
+        d.command(Command::AnswerPermission {
+            request_id: "2".into(),
+            option_id: "accept".into(),
+        }),
+        Err(DriverError::InvalidOption(_))
+    ));
+}
+
+/// Recorded from 0.172.0: `thread/goal/set` (what `/goal` sends) on an idle
+/// thread starts a turn by itself; the agent works the goal in steps, marks
+/// it `complete`, and `thread/goal/clear` after the turn clears it. 0.172
+/// offers no `update_plan` tool, so the turn has no `turn/plan/updated`.
+#[test]
+fn recorded_goal_is_tracked_in_progress() {
+    use crate::progress::Progress;
+    let mut d = CodexDriver::default();
+    d.handshake();
+    let mut progress = Progress::new();
+    let mut goals = Vec::new();
+    let mut events = Vec::new();
+    for (at, line) in (0u64..).zip(GOAL.split_inclusive('\n')) {
+        for e in d.on_output(line.as_bytes()) {
+            progress.apply(&e, at, false);
+            if matches!(e, Event::Goal { .. }) {
+                goals.push(progress.goal.clone());
+            }
+            events.push(e);
+        }
+    }
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Unrecognized { .. })),
+        "{events:#?}"
+    );
+    let goal = |status, time_used_s| {
+        Some(Goal {
+            objective: "Work out 6*7, then 12*12, then report both results, one step at a time.".into(),
+            status,
+            tokens_used: Some(0),
+            token_budget: None,
+            time_used_s: Some(time_used_s),
+        })
+    };
+    assert_eq!(
+        goals,
+        [
+            goal(GoalStatus::Active, 0),
+            goal(GoalStatus::Active, 4),
+            goal(GoalStatus::Complete, 4),
+            None,
+        ]
+    );
+    // The goal's turn is the session's only one, and it ended.
+    assert_eq!(progress.activity.turns, 1);
+    assert_eq!(progress.activity.turn_started_ms, None);
+    // No plan: no counts, percent or current step.
+    assert_eq!(progress.plan, None);
+    assert_eq!(progress.counts(), None);
+    assert_eq!(progress.percent(), None);
+    assert_eq!(progress.current_step(), None);
+    assert!(!events.iter().any(|e| matches!(e, Event::Plan(_))));
 }

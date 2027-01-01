@@ -23,4 +23,4 @@
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"f68d3e39-26b6-4e51-a171-a1262e023daf","update":{"sessionUpdate":"usage_update","used":25766,"size":922000}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"f68d3e39-26b6-4e51-a171-a1262e023daf","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"},"messageId":"35e993e0-012a-4fda-b079-9b89c2866d86"}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"f68d3e39-26b6-4e51-a171-a1262e023daf","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"."},"messageId":"35e993e0-012a-4fda-b079-9b89c2866d86"}}}
-{"jsonrpc":"2.0","id":"acc-2","result":{"stopReason":"end_turn","usage":{"inputTokens":77098,"outputTokens":63,"totalTokens":77161,"thoughtTokens":0,"cachedReadTokens":34304,"cachedWriteTokens":0}}}
+{"jsonrpc":"2.0","id":"acc-2-prompt","result":{"stopReason":"end_turn","usage":{"inputTokens":77098,"outputTokens":63,"totalTokens":77161,"thoughtTokens":0,"cachedReadTokens":34304,"cachedWriteTokens":0}}}

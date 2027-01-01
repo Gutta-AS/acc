@@ -22,6 +22,7 @@ pub enum Harness {
     Pi,
     Opencode,
     Antigravity,
+    Vibe,
 }
 
 impl From<core_h::Harness> for Harness {
@@ -34,6 +35,7 @@ impl From<core_h::Harness> for Harness {
             core_h::Harness::Pi => Self::Pi,
             core_h::Harness::Opencode => Self::Opencode,
             core_h::Harness::Antigravity => Self::Antigravity,
+            core_h::Harness::Vibe => Self::Vibe,
         }
     }
 }
@@ -48,6 +50,7 @@ impl From<Harness> for core_h::Harness {
             Harness::Pi => Self::Pi,
             Harness::Opencode => Self::Opencode,
             Harness::Antigravity => Self::Antigravity,
+            Harness::Vibe => Self::Vibe,
         }
     }
 }

@@ -141,6 +141,7 @@ pub fn state_paths(harness: Harness) -> &'static [&'static str] {
             "~/.cache/opencode",
         ],
         Harness::Antigravity => &["~/.gemini", "~/.antigravity", "~/.config/antigravity"],
+        Harness::Vibe => &["~/.vibe"],
     }
 }
 
@@ -152,7 +153,7 @@ fn nested_off(harness: Harness) -> &'static [&'static str] {
         // Copilot 1.0.103+ applies its saved sandbox setting in ACP mode too.
         Harness::Copilot => &["--no-sandbox"],
         Harness::Cursor => &["--sandbox", "disabled"],
-        Harness::Pi | Harness::Opencode | Harness::Antigravity => &[],
+        Harness::Pi | Harness::Opencode | Harness::Antigravity | Harness::Vibe => &[],
     }
 }
 
@@ -563,7 +564,7 @@ mod tests {
             )),
         );
         assert!(cursor.contains(
-            "set -- \"$@\" env GROK_DISABLE_AUTOUPDATER=1 nice agent --model gpt-5\n\
+            "set -- \"$@\" env GROK_DISABLE_AUTOUPDATER=1 nice agent --model gpt-5 --trust\n\
              if [ \"$acc_sb\" = seatbelt ]; then set -- \"$@\" --sandbox disabled; fi\n\
              set -- \"$@\" acp\n"
         ));
