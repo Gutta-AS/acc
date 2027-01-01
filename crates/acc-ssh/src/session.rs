@@ -147,8 +147,7 @@ impl Session {
     /// id (or the session has no `spec.json`), [`Error::Remote`] while it is
     /// still running.
     pub async fn revive(host: Arc<Host>, id: &str, client_tag: &str) -> Result<Self> {
-        let dir = acc_core::detached::SessionDir::new(id)
-            .ok_or_else(|| Error::InvalidId(id.to_owned()))?;
+        let dir = acc_core::detached::SessionDir::new(id).ok_or_else(|| Error::InvalidId(id.to_owned()))?;
         let (_, spec_json) = crate::detached::inspect_one(&host, &dir).await?;
         let spec = spec_json
             .as_deref()

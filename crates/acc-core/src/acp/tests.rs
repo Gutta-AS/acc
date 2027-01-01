@@ -2447,12 +2447,18 @@ fn opencode_auto_permission_is_enforced_live_without_spawn_flag() {
     let init = one(&d.handshake());
     let _ = feed(
         &mut d,
-        &[result(init["id"].as_str().unwrap(), json!({ "protocolVersion": 1 }))],
+        &[result(
+            init["id"].as_str().unwrap(),
+            json!({ "protocolVersion": 1 }),
+        )],
     );
     let new_req = one(&d.poll_transmit());
     let _ = feed(
         &mut d,
-        &[result(new_req["id"].as_str().unwrap(), json!({ "sessionId": "s1" }))],
+        &[result(
+            new_req["id"].as_str().unwrap(),
+            json!({ "sessionId": "s1" }),
+        )],
     );
     let _ = d.poll_transmit();
 
@@ -2471,7 +2477,9 @@ fn opencode_auto_permission_is_enforced_live_without_spawn_flag() {
     });
     let events = feed(&mut d, &[perm_req]);
     assert!(
-        !events.iter().any(|e| matches!(e, Event::PermissionRequested { .. })),
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::PermissionRequested { .. })),
         "auto mode must not block: {events:?}"
     );
     assert!(events.iter().any(|e| matches!(
@@ -2504,7 +2512,11 @@ fn opencode_auto_permission_is_enforced_live_without_spawn_flag() {
         }
     });
     let events2 = feed(&mut d, &[perm_req_2]);
-    assert!(events2.iter().any(|e| matches!(e, Event::PermissionRequested { .. })));
+    assert!(
+        events2
+            .iter()
+            .any(|e| matches!(e, Event::PermissionRequested { .. }))
+    );
     assert!(d.poll_transmit().is_empty());
 }
 

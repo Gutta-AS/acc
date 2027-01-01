@@ -933,11 +933,17 @@ fn race_status_reveal_and_pick_work_offline() {
     .unwrap();
 
     // 1. Blind status --json must hide model/harness identities.
-    let status = acc().args(["race", "status", dir_str, "--json"]).output().unwrap();
+    let status = acc()
+        .args(["race", "status", dir_str, "--json"])
+        .output()
+        .unwrap();
     assert!(status.status.success(), "{status:?}");
     let status_txt = String::from_utf8_lossy(&status.stdout);
     assert!(!status_txt.contains("claude-opus"), "leaked id: {status_txt}");
-    assert!(!status_txt.contains("gpt-6.3-astra"), "leaked model: {status_txt}");
+    assert!(
+        !status_txt.contains("gpt-6.3-astra"),
+        "leaked model: {status_txt}"
+    );
     assert!(status_txt.contains("Candidate A"));
 
     // 2. Pick by blind slot letter `A` -> resolves to `codex-astra` and reveals.
@@ -951,10 +957,116 @@ fn race_status_reveal_and_pick_work_offline() {
     assert_eq!(picked["picked"]["candidate_id"], "codex-astra");
 
     // 3. Reveal is idempotent.
-    let rev = acc().args(["race", "reveal", dir_str, "--json"]).output().unwrap();
+    let rev = acc()
+        .args(["race", "reveal", dir_str, "--json"])
+        .output()
+        .unwrap();
     assert!(rev.status.success(), "{rev:?}");
     let rev_json: serde_json::Value = serde_json::from_slice(&rev.stdout).unwrap();
     assert_eq!(rev_json["candidates"].as_array().unwrap().len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flow_init_validate_dry_run_and_local_shell_flow() {
+    let dir = std::env::temp_dir().join(format!("acc-cli-flow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec_path = dir.join("swarm.yaml");
+    let spec_str = spec_path.to_str().unwrap();
+
+    // 1. Generate preset YAML.
+    let init = acc()
+        .args(["flow", "init", "plan-decompose-swarm", "-o", spec_str])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    assert!(spec_path.exists());
+
+    // 2. Validate generated YAML.
+    let val = acc().args(["flow", "validate", spec_str]).output().unwrap();
+    assert!(val.status.success(), "{val:?}");
+    let val_out = String::from_utf8_lossy(&val.stdout);
+    assert!(val_out.contains("workflow: plan-decompose-swarm"), "{val_out}");
+    assert!(
+        val_out.contains("map swarm over steps.decompose.json.subtasks"),
+        "{val_out}"
+    );
+
+    // 3. Dry-run with required input emits initial Claude plan action as JSON.
+    let dry = acc()
+        .args([
+            "flow",
+            "run",
+            spec_str,
+            "--input",
+            "task=Add PKCE",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "{dry:?}");
+    let actions: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(actions.as_array().unwrap().len(), 1);
+    assert_eq!(actions[0]["step_id"], "plan");
+    assert_eq!(actions[0]["harness"], "claude");
+
+    // 4. Execute a real local shell+map workflow and inspect via `acc flow status` (Unix `sh`).
+    #[cfg(unix)]
+    {
+        let local_spec = dir.join("local.yaml");
+        std::fs::write(
+            &local_spec,
+            r#"
+name: cli-local-demo
+root:
+  kind: sequence
+  id: main
+  steps:
+    - kind: shell
+      id: list
+      command: 'printf ''["x","y"]'''
+      output: json
+    - kind: map
+      id: workers
+      items_from: steps.list.json
+      body:
+        kind: shell
+        id: echo_one
+        command: "printf 'item={{item}}'"
+"#,
+        )
+        .unwrap();
+        let run_out_dir = dir.join("run-out");
+        let run = acc()
+            .args([
+                "flow",
+                "run",
+                local_spec.to_str().unwrap(),
+                dir.to_str().unwrap(),
+                "--out",
+                run_out_dir.to_str().unwrap(),
+                "--yes",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+
+        let status = acc()
+            .args(["flow", "status", run_out_dir.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+        let report: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(report["status"], "completed");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

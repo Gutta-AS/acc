@@ -1641,12 +1641,13 @@ impl AcpDriver {
             && let Some(opt) = options
                 .iter()
                 .find(|o| o.kind == Some(PermissionOptionKind::AllowOnce))
-                .or_else(|| options.iter().find(|o| o.kind == Some(PermissionOptionKind::AllowAlways)))
+                .or_else(|| {
+                    options
+                        .iter()
+                        .find(|o| o.kind == Some(PermissionOptionKind::AllowAlways))
+                })
         {
-            self.answer_permission(
-                id,
-                json!({ "outcome": "selected", "optionId": opt.id }),
-            );
+            self.answer_permission(id, json!({ "outcome": "selected", "optionId": opt.id }));
             if let Some(tid) = tool_call_id {
                 out.push(Event::ItemApproval {
                     id: tid,
@@ -3377,9 +3378,7 @@ impl AcpDriver {
                     .pending
                     .values()
                     .any(|p| matches!(p, Pending::NewSession | Pending::Fork));
-                if (self.session_id.is_none() || self.switching || opening)
-                    && self.phase != Phase::Failed
-                {
+                if (self.session_id.is_none() || self.switching || opening) && self.phase != Phase::Failed {
                     self.queued_prompts.push((text, attachments));
                     return Ok(Vec::new());
                 }

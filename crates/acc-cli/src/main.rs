@@ -3,6 +3,7 @@
 
 mod accounts;
 mod doctor;
+mod flow;
 mod host;
 mod loadout;
 mod ops;
@@ -41,6 +42,8 @@ enum TopCmd {
     Acp(Box<run::RunArgs>),
     /// Run multiple (harness, model) entries concurrently on the same task in isolated git worktrees.
     Race(race::RaceArgs),
+    /// Validate, run, and inspect composable multi-agent workflows (`acc-flow`).
+    Flow(flow::FlowArgs),
     /// Manage detached sessions (list, status, stop, kill, remove, prune, revive, logs, send, snapshot, transcript, tui).
     Sessions(sessions::SessionsArgs),
     /// Legacy alias for managing detached sessions on an SSH host.
@@ -82,6 +85,7 @@ fn main() -> ExitCode {
         TopCmd::Run(a) => run::run(*a, false),
         TopCmd::Acp(a) => run::run(*a, true),
         TopCmd::Race(a) => race::run(a),
+        TopCmd::Flow(a) => flow::run(a),
         TopCmd::Sessions(a) => sessions::run(a),
         TopCmd::SshSessions(a) => sessions::run_legacy_ssh_sessions(a),
         TopCmd::Worktree(a) => ops::run_worktree(a),
