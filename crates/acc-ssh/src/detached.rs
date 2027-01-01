@@ -96,6 +96,25 @@ pub async fn list(host: &Host) -> Result<Vec<Listing>> {
     Ok(scripts::parse_list(&out.stdout_str()))
 }
 
+/// Status and `spec.json` of a single session `dir` in one round-trip,
+/// without scanning every other session under `~/.acc/s`.
+#[cfg(feature = "drivers")]
+pub(crate) async fn inspect_one(host: &Host, dir: &SessionDir) -> Result<(Status, Option<String>)> {
+    let mut script = dir.status_script();
+    script.push_str(
+        "[ -f \"$d/spec.json\" ] && printf 'SPEC\\t%s\\n' \"$(tr -d '\\n' <\"$d/spec.json\")\"; true\n",
+    );
+    let out = host.exec(&script, b"").await?.ok()?;
+    let stdout = out.stdout_str();
+    let status = scripts::parse_status(&stdout).unwrap_or(Status::Missing);
+    let spec_json = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("SPEC\t"))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok((status, spec_json))
+}
+
 impl Detached {
     /// Starts `spec` detached in `cwd` on the host as session `id`,
     /// recording `spec_json` (a [`acc_core::session::SessionSpec`]) so any
@@ -122,19 +141,17 @@ impl Detached {
     /// the launch required and couldn't apply is
     /// [`Error::SandboxUnavailable`].
     pub async fn launch_exec(host: Arc<Host>, id: &str, exec: &acc_core::exec::Exec) -> Result<Self> {
-        SessionDir::new(id).ok_or_else(|| Error::InvalidId(id.to_owned()))?;
-        // Remember where this run's output starts.
-        let before = list(&host).await?;
-        let offset = before.iter().find(|l| l.id == id).map_or(0, |l| l.status.size());
-        if before
-            .iter()
-            .any(|l| l.id == id && matches!(l.status, Status::Alive { .. }))
-        {
+        let dir = SessionDir::new(id).ok_or_else(|| Error::InvalidId(id.to_owned()))?;
+        // Remember where this run's output starts without listing every session on the host.
+        let status_out = host.exec(&dir.status_script(), b"").await?.ok()?;
+        let before = scripts::parse_status(&status_out.stdout_str()).unwrap_or(Status::Missing);
+        if matches!(before, Status::Alive { .. }) {
             return Err(Error::Remote {
                 code: None,
                 stderr: format!("session {id} is already running"),
             });
         }
+        let offset = before.size();
         let out = host.exec(&exec.script, &exec.stdin).await?;
         if out.code == Some(EXIT_NO_SANDBOX) {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -319,6 +336,11 @@ impl Detached {
     pub async fn status(&self) -> Result<Status> {
         let out = self.host.exec(&self.dir.status_script(), b"").await?.ok()?;
         Ok(scripts::parse_status(&out.stdout_str()).unwrap_or(Status::Missing))
+    }
+
+    #[cfg(feature = "drivers")]
+    pub(crate) async fn inspect(&self) -> Result<(Status, Option<String>)> {
+        inspect_one(&self.host, &self.dir).await
     }
 
     /// Asks the harness to exit (SIGTERM). Readers then drain the log and
