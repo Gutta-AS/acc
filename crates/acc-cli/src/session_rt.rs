@@ -14,6 +14,7 @@ use std::time::Duration;
 use acc_core::Event;
 use acc_core::command::Command;
 use acc_core::detached::{EXIT_NO_SANDBOX, EXIT_NOT_RUNNING, SessionDir, parse_sandbox};
+use acc_core::exec::Exec;
 use acc_core::sandbox::Applied;
 use acc_core::session::{LaunchRequest, Outbound, Session, SessionSpec, Update};
 use acc_ssh::{Detached, Host, Read};
@@ -111,6 +112,16 @@ pub enum PollResult {
     TimedOut,
 }
 
+/// What [`ManagedSession::wait`] saw, for [`ManagedSession::handle`].
+#[derive(Debug)]
+pub enum Ready {
+    Pending,
+    AlreadyExited,
+    Read(Read),
+    Tick,
+    TimedOut,
+}
+
 /// Live driver around `acc_core::session::Session` on a `Host` (local or SSH).
 #[derive(Debug)]
 pub struct ManagedSession {
@@ -122,6 +133,16 @@ pub struct ManagedSession {
     exited: bool,
     pending_updates: Vec<Update>,
     unrecognized: Vec<Event>,
+    /// Sessions this one was relaunched from (fork, handoff, restart-only
+    /// options), for [`Self::stop_all`] and [`Self::remove_all`].
+    earlier: Vec<Earlier>,
+}
+
+/// How to stop and to remove a session that was relaunched from.
+#[derive(Debug)]
+struct Earlier {
+    stop: Exec,
+    remove: Exec,
 }
 
 impl ManagedSession {
@@ -163,6 +184,7 @@ impl ManagedSession {
             exited: false,
             pending_updates: Vec::new(),
             unrecognized: Vec::new(),
+            earlier: Vec::new(),
         };
         me.flush_transmit().await?;
         pending_updates.extend(me.session.take_updates(now_ms()));
@@ -215,6 +237,7 @@ impl ManagedSession {
             exited: false,
             pending_updates: Vec::new(),
             unrecognized: Vec::new(),
+            earlier: Vec::new(),
         };
         me.collect_unrecognized(&pending_updates);
         me.pending_updates = pending_updates;
@@ -268,6 +291,7 @@ impl ManagedSession {
             exited: false,
             pending_updates: Vec::new(),
             unrecognized: Vec::new(),
+            earlier: Vec::new(),
         };
         me.collect_unrecognized(&pending_updates);
         me.pending_updates = pending_updates;
@@ -374,6 +398,10 @@ impl ManagedSession {
                 let mut updates = next.on_launched(&out.stdout_str());
                 let pipe =
                     Detached::attach(self.host.clone(), &new_id, next.offset()).map_err(|e| e.to_string())?;
+                self.earlier.push(Earlier {
+                    stop: self.session.kill_exec(),
+                    remove: self.session.remove_exec(),
+                });
                 self.session = next;
                 self.pipe = pipe;
                 self.exited = false;
@@ -389,85 +417,81 @@ impl ManagedSession {
         }
     }
 
-    pub async fn next(&mut self, max_wait: Option<Duration>) -> Result<PollResult, String> {
+    /// Waits for the next thing to handle, without acting on it.
+    ///
+    /// Cancel-safe: dropping the future loses nothing, so it can sit in a
+    /// `select!`. Pass what it returns to [`Self::handle`], which is not, and
+    /// so must run to completion.
+    pub async fn wait(&self, max_wait: Option<Duration>) -> Result<Ready, String> {
         if !self.pending_updates.is_empty() {
-            let u = std::mem::take(&mut self.pending_updates);
-            return Ok(PollResult::Updates(u));
+            return Ok(Ready::Pending);
         }
         if self.exited {
-            return Ok(PollResult::Exited(None, Vec::new()));
+            return Ok(Ready::AlreadyExited);
         }
+        let tick_wait = self
+            .session
+            .next_tick_ms()
+            .map(|at| Duration::from_millis(at.saturating_sub(now_ms())));
+        let (wait, on_timeout) = match (tick_wait, max_wait) {
+            (Some(t), Some(r)) if t > r => (r, Ready::TimedOut),
+            (Some(t), _) => (t, Ready::Tick),
+            (None, Some(r)) => (r, Ready::TimedOut),
+            (None, None) => return self.pipe.read().await.map(Ready::Read).map_err(|e| e.to_string()),
+        };
+        match tokio::time::timeout(wait, self.pipe.read()).await {
+            Ok(read) => read.map(Ready::Read).map_err(|e| e.to_string()),
+            Err(_) => Ok(on_timeout),
+        }
+    }
+
+    /// Acts on what [`Self::wait`] returned: feeds the session and writes its
+    /// replies. `None` when there is nothing to report yet.
+    pub async fn handle(&mut self, ready: Ready) -> Result<Option<PollResult>, String> {
+        let updates = match ready {
+            Ready::Pending => {
+                let updates = std::mem::take(&mut self.pending_updates);
+                return Ok(Some(PollResult::Updates(updates)));
+            }
+            Ready::AlreadyExited => return Ok(Some(PollResult::Exited(None, Vec::new()))),
+            Ready::TimedOut => return Ok(Some(PollResult::TimedOut)),
+            Ready::Tick => self.session.tick(now_ms()),
+            Ready::Read(Read::Data(bytes)) => {
+                if let Some(rec) = self.recorder.as_mut() {
+                    rec.record_out(&bytes);
+                }
+                self.session.feed(&bytes, now_ms())
+            }
+            Ready::Read(Read::Exited(code)) => {
+                self.exited = true;
+                let exit_text = code.map_or_else(String::new, |c| c.to_string());
+                let updates = self.session.on_exit_file(&exit_text, now_ms());
+                if let Some(rec) = self.recorder.as_mut() {
+                    rec.record_updates(&updates);
+                    rec.write_transcript(&self.session);
+                }
+                self.collect_unrecognized(&updates);
+                self.capture_stderr_to_recorder().await;
+                return Ok(Some(PollResult::Exited(code, updates)));
+            }
+        };
+        if let Some(rec) = self.recorder.as_mut() {
+            rec.record_updates(&updates);
+        }
+        self.collect_unrecognized(&updates);
+        self.flush_transmit().await?;
+        Ok((!updates.is_empty()).then_some(PollResult::Updates(updates)))
+    }
+
+    /// [`Self::wait`] and [`Self::handle`] until there is something to
+    /// report. Not cancel-safe.
+    pub async fn next(&mut self, max_wait: Option<Duration>) -> Result<PollResult, String> {
         let deadline = max_wait.map(|d| tokio::time::Instant::now() + d);
         loop {
-            let tick_wait = self
-                .session
-                .next_tick_ms()
-                .map(|at| Duration::from_millis(at.saturating_sub(now_ms())));
-            let rem_wait = deadline.map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()));
-
-            enum WaitKind {
-                None,
-                Tick(Duration),
-                Deadline(Duration),
-            }
-            let wait = match (tick_wait, rem_wait) {
-                (Some(t), Some(r)) if t <= r => WaitKind::Tick(t),
-                (Some(_), Some(r)) => WaitKind::Deadline(r),
-                (Some(t), None) => WaitKind::Tick(t),
-                (None, Some(r)) => WaitKind::Deadline(r),
-                (None, None) => WaitKind::None,
-            };
-
-            let read = match wait {
-                WaitKind::None => self.pipe.read().await.map_err(|e| e.to_string())?,
-                WaitKind::Tick(d) => match tokio::time::timeout(d, self.pipe.read()).await {
-                    Ok(r) => r.map_err(|e| e.to_string())?,
-                    Err(_) => {
-                        let updates = self.session.tick(now_ms());
-                        if !updates.is_empty() {
-                            if let Some(rec) = self.recorder.as_mut() {
-                                rec.record_updates(&updates);
-                            }
-                            self.collect_unrecognized(&updates);
-                            self.flush_transmit().await?;
-                            return Ok(PollResult::Updates(updates));
-                        }
-                        continue;
-                    }
-                },
-                WaitKind::Deadline(d) => match tokio::time::timeout(d, self.pipe.read()).await {
-                    Ok(r) => r.map_err(|e| e.to_string())?,
-                    Err(_) => return Ok(PollResult::TimedOut),
-                },
-            };
-
-            match read {
-                Read::Data(bytes) => {
-                    if let Some(rec) = self.recorder.as_mut() {
-                        rec.record_out(&bytes);
-                    }
-                    let updates = self.session.feed(&bytes, now_ms());
-                    if let Some(rec) = self.recorder.as_mut() {
-                        rec.record_updates(&updates);
-                    }
-                    self.collect_unrecognized(&updates);
-                    self.flush_transmit().await?;
-                    if !updates.is_empty() {
-                        return Ok(PollResult::Updates(updates));
-                    }
-                }
-                Read::Exited(code) => {
-                    self.exited = true;
-                    let exit_text = code.map_or_else(String::new, |c| c.to_string());
-                    let updates = self.session.on_exit_file(&exit_text, now_ms());
-                    if let Some(rec) = self.recorder.as_mut() {
-                        rec.record_updates(&updates);
-                        rec.write_transcript(&self.session);
-                    }
-                    self.collect_unrecognized(&updates);
-                    self.capture_stderr_to_recorder().await;
-                    return Ok(PollResult::Exited(code, updates));
-                }
+            let remaining = deadline.map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()));
+            let ready = self.wait(remaining).await?;
+            if let Some(result) = self.handle(ready).await? {
+                return Ok(result);
             }
         }
     }
@@ -514,5 +538,33 @@ impl ManagedSession {
             .await
             .map(drop)
             .map_err(|e| format!("remove session: {e}"))
+    }
+
+    /// Stops the session and those it was relaunched from: a fork leaves its
+    /// original running. Tries them all; returns the first error.
+    pub async fn stop_all(&self) -> Result<(), String> {
+        let mut result = if self.exited { Ok(()) } else { self.stop().await };
+        for e in &self.earlier {
+            result = result.and(self.run_earlier(&e.stop, "stop").await);
+        }
+        result
+    }
+
+    /// Removes the session and those it was relaunched from, stopping what
+    /// still runs. Tries them all; returns the first error.
+    pub async fn remove_all(&self) -> Result<(), String> {
+        let mut result = self.remove().await;
+        for e in &self.earlier {
+            result = result.and(self.run_earlier(&e.remove, "remove").await);
+        }
+        result
+    }
+
+    async fn run_earlier(&self, exec: &Exec, what: &str) -> Result<(), String> {
+        self.host
+            .exec(&exec.script, &exec.stdin)
+            .await
+            .map(drop)
+            .map_err(|e| format!("{what} earlier session: {e}"))
     }
 }
