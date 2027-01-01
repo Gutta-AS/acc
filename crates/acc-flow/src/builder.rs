@@ -39,6 +39,7 @@
 use std::collections::BTreeMap;
 
 use acc_core::Harness;
+use acc_core::command::Attachment;
 use acc_core::harness::Launcher;
 use acc_core::policy::Policy;
 use acc_core::sandbox::Sandbox;
@@ -167,8 +168,20 @@ impl AgentDefaults {
     }
 
     #[must_use]
+    pub fn verify_timeout_secs(mut self, secs: u64) -> Self {
+        self.verify_timeout_secs = Some(secs);
+        self
+    }
+
+    #[must_use]
     pub fn worktree_base(mut self, base: impl Into<String>) -> Self {
         self.worktree_base = Some(base.into());
+        self
+    }
+
+    #[must_use]
+    pub fn worktree_fetch(mut self, fetch: bool) -> Self {
+        self.worktree_fetch = fetch;
         self
     }
 }
@@ -182,6 +195,7 @@ impl Node {
                 harness,
                 model: None,
                 prompt: String::new(),
+                attachments: Vec::new(),
                 system_prompt: None,
                 permission: None,
                 agent: None,
@@ -195,6 +209,10 @@ impl Node {
                 worktree: WorktreeMode::Inherit,
                 output: OutputFormat::Text,
                 verify: None,
+                verify_timeout_secs: None,
+                verify_fatal: true,
+                verify_env: BTreeMap::new(),
+                artifact_dir: None,
                 max_retries: 0,
                 timeout_secs: None,
                 labels: BTreeMap::new(),
@@ -279,6 +297,12 @@ impl AgentBuilder {
     }
 
     #[must_use]
+    pub fn attachments(mut self, attachments: Vec<Attachment>) -> Self {
+        self.spec.attachments = attachments;
+        self
+    }
+
+    #[must_use]
     pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.spec.system_prompt = Some(prompt.into());
         self
@@ -342,16 +366,29 @@ impl AgentBuilder {
     #[must_use]
     pub fn isolated_worktree(mut self) -> Self {
         self.spec.worktree = WorktreeMode::Isolated {
+            name: None,
             base: None,
             branch: None,
+            fetch: false,
         };
         self
     }
 
-    /// Run this agent in an isolated git worktree with explicit base/branch.
+    /// Run this agent in an isolated git worktree with explicit options.
     #[must_use]
-    pub fn isolated_worktree_from(mut self, base: Option<String>, branch: Option<String>) -> Self {
-        self.spec.worktree = WorktreeMode::Isolated { base, branch };
+    pub fn isolated_worktree_with(
+        mut self,
+        name: Option<String>,
+        base: Option<String>,
+        branch: Option<String>,
+        fetch: bool,
+    ) -> Self {
+        self.spec.worktree = WorktreeMode::Isolated {
+            name,
+            base,
+            branch,
+            fetch,
+        };
         self
     }
 
@@ -366,6 +403,30 @@ impl AgentBuilder {
     #[must_use]
     pub fn verify(mut self, command: impl Into<String>) -> Self {
         self.spec.verify = Some(command.into());
+        self
+    }
+
+    #[must_use]
+    pub fn verify_timeout_secs(mut self, secs: u64) -> Self {
+        self.spec.verify_timeout_secs = Some(secs);
+        self
+    }
+
+    #[must_use]
+    pub fn verify_fatal(mut self, fatal: bool) -> Self {
+        self.spec.verify_fatal = fatal;
+        self
+    }
+
+    #[must_use]
+    pub fn verify_env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+        self.spec.verify_env.insert(k.into(), v.into());
+        self
+    }
+
+    #[must_use]
+    pub fn artifact_dir(mut self, dir: impl Into<String>) -> Self {
+        self.spec.artifact_dir = Some(dir.into());
         self
     }
 

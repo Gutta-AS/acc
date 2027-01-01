@@ -3,37 +3,28 @@
 //! capture diffs + full wire recordings into a portable Run Bundle (`race.json`),
 //! retry failed entries, and merge/pick a winner cleanly.
 //!
-//! Pure CLI-layer orchestration built directly on `ManagedSession`,
-//! `WireRecorder`, `acc_core::worktree`, `acc_core::sandbox`, and
-//! `acc_core::policy`. Zero additions to `acc-core`.
+//! Built directly on `acc-flow` (`acc_flow::presets::race` + `FlowRunner`):
+//! `acc-flow` owns concurrency, worktree provisioning, detached session driving,
+//! wire recording, diff capture, and verification; this module adds the blind
+//! evaluation, reveal, pick/merge, and `race.json` manifest layer.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use acc_core::command::OptionId;
-use acc_core::event::{ItemKind, Usage};
+use acc_core::event::Usage;
 use acc_core::harness::Launcher;
-use acc_core::item::parse_unified;
 use acc_core::policy::Policy;
 use acc_core::sandbox::{Preset, Sandbox};
-use acc_core::session::{LaunchRequest, SpendCap, SpendUnit};
-use acc_core::state::{BlockKind, RunState};
-use acc_core::Event;
-use acc_ssh::Host;
+use acc_core::session::{SpendCap, SpendUnit};
+use acc_flow::presets::{RaceCompetitor, race as race_node};
+use acc_flow::runner::{FlowRunner, GateDecision, RunnerConfig, RunnerEvent};
+use acc_flow::{AgentDefaults, AgentFailureKind, FlowEngine, TaskOutcome, VerifyReport, Workflow, template};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Semaphore};
-use tokio::task::LocalSet;
 
-use crate::host::{
-    HostArgs, Target, new_session_id, now_ms, parse_harness, parse_kv, read_image_attachment,
-    short_name,
-};
-use crate::session_rt::{ManagedSession, PollResult, WireRecorder};
+use crate::host::{HostArgs, Target, now_ms, parse_harness, parse_kv, read_image_attachment, short_name};
 
 const RACE_SCHEMA_VERSION: u32 = 1;
 const SLOT_LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -410,9 +401,7 @@ fn cmd_run(args: RaceRunArgs) -> Result<ExitCode, String> {
     let prompt = match (&args.prompt, &args.prompt_file) {
         (Some(_), Some(_)) => return Err("pass either --prompt or --prompt-file, not both".into()),
         (Some(p), None) => p.clone(),
-        (None, Some(path)) => {
-            fs::read_to_string(path).map_err(|e| format!("read prompt {path}: {e}"))?
-        }
+        (None, Some(path)) => fs::read_to_string(path).map_err(|e| format!("read prompt {path}: {e}"))?,
         (None, None) => return Err("missing --prompt <TEXT> or --prompt-file <PATH>".into()),
     };
     if prompt.trim().is_empty() {
@@ -473,8 +462,7 @@ fn cmd_run(args: RaceRunArgs) -> Result<ExitCode, String> {
     };
     fs::create_dir_all(out_dir.join("candidates"))
         .map_err(|e| format!("create output dir {}: {e}", out_dir.display()))?;
-    fs::write(out_dir.join("prompt.txt"), &prompt)
-        .map_err(|e| format!("write prompt.txt: {e}"))?;
+    fs::write(out_dir.join("prompt.txt"), &prompt).map_err(|e| format!("write prompt.txt: {e}"))?;
 
     let slots = if args.blind {
         shuffled_slots(entries.len())
@@ -600,8 +588,7 @@ fn cmd_retry(args: RaceRetryArgs) -> Result<ExitCode, String> {
         .enumerate()
         .filter(|(_, c)| {
             c.status != CandidateStatus::Done
-                || (args.include_verify_failed
-                    && c.verify.as_ref().is_some_and(|v| !v.passed))
+                || (args.include_verify_failed && c.verify.as_ref().is_some_and(|v| !v.passed))
         })
         .map(|(i, _)| i)
         .collect();
@@ -727,589 +714,309 @@ fn cmd_discard(args: RaceDiscardArgs) -> Result<ExitCode, String> {
             }
         }
     }
-    eprintln!("acc race: discarded {removed} worktree(s) for {}", manifest.race_id);
+    eprintln!(
+        "acc race: discarded {removed} worktree(s) for {}",
+        manifest.race_id
+    );
     Ok(ExitCode::SUCCESS)
 }
 
 fn execute_batch(
     target: &Target,
     out_dir: &Path,
-    manifest: RaceManifest,
+    mut manifest: RaceManifest,
     indices: Vec<usize>,
     print_progress: bool,
 ) -> Result<RaceManifest, String> {
-    let host = target.host().clone();
-    let shared = Arc::new(Mutex::new(manifest));
-    let out_dir = Arc::new(out_dir.to_path_buf());
+    let mut attachments = Vec::new();
+    for img in &manifest.attach_images {
+        attachments.push(read_image_attachment(img)?);
+    }
 
-    let concurrency = target.block_on(async { shared.lock().await.concurrency.max(1) });
-    let sem = Arc::new(Semaphore::new(concurrency));
+    let mut id_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut competitors = Vec::with_capacity(indices.len());
+    for idx in indices {
+        let cand = &manifest.candidates[idx];
+        let harness = parse_harness(&cand.harness)?;
+        let cand_dir = out_dir.join("candidates").join(&cand.id);
+        let wt_name = manifest
+            .use_worktree
+            .then(|| make_worktree_name(&manifest.race_id, &cand.id));
 
-    target.block_on(async {
-        let local = LocalSet::new();
-        local
-            .run_until(async {
-                let mut handles = Vec::with_capacity(indices.len());
-                for idx in indices {
-                    let host = host.clone();
-                    let shared = shared.clone();
-                    let out_dir = out_dir.clone();
-                    let sem = sem.clone();
-                    handles.push(tokio::task::spawn_local(async move {
-                        let Ok(_permit) = sem.acquire_owned().await else {
-                            return;
-                        };
-                        run_one_candidate(host, shared, out_dir, idx, print_progress).await;
-                    }));
-                }
-                for h in handles {
-                    if let Err(e) = h.await {
-                        eprintln!("acc race: worker panicked: {e}");
+        let launcher = if cand.program.is_some() || !cand.launcher_args.is_empty() {
+            Some(Launcher {
+                program: cand.program.clone(),
+                prefix: Vec::new(),
+                args: cand.launcher_args.clone(),
+            })
+        } else {
+            None
+        };
+
+        let mut labels = manifest.labels.clone();
+        labels.insert("acc_race".into(), manifest.race_id.clone());
+        labels.insert("acc_race_candidate".into(), cand.id.clone());
+
+        let mut verify_env = BTreeMap::new();
+        verify_env.insert("ACC_RACE_CANDIDATE".into(), cand.id.clone());
+        verify_env.insert("ACC_RACE_WORKTREE".into(), wt_name.clone().unwrap_or_default());
+        verify_env.insert("ACC_RACE_OUT".into(), cand_dir.to_string_lossy().into_owned());
+
+        id_to_idx.insert(cand.id.clone(), idx);
+        competitors.push(RaceCompetitor {
+            id: cand.id.clone(),
+            harness,
+            model: cand.requested_model.clone(),
+            permission: cand.permission.clone(),
+            agent: cand.agent.clone(),
+            account: cand.account.clone(),
+            launcher,
+            worktree_name: wt_name,
+            artifact_dir: Some(cand_dir.to_string_lossy().into_owned()),
+            verify_env,
+            labels,
+        });
+    }
+
+    let mut defaults = AgentDefaults::default()
+        .timeout_secs(manifest.timeout_sec)
+        .verify_timeout_secs(manifest.verify_timeout_sec)
+        .require_sandbox(manifest.require_sandbox)
+        .worktree_fetch(manifest.worktree_fetch);
+    if let Some(sb) = manifest.sandbox.clone() {
+        defaults = defaults.sandbox(sb);
+    }
+    if let Some(pol) = manifest.policy.clone() {
+        defaults = defaults.policy(pol);
+    }
+    if let Some(cap) = manifest.spend_cap {
+        defaults = defaults.spend_cap(cap);
+    }
+    if let Some(base) = manifest.worktree_base.clone() {
+        defaults = defaults.worktree_base(base);
+    }
+
+    // Escape literal `{{` so arbitrary code prompts passed to `acc race` are
+    // never misinterpreted as flow template expressions.
+    let root = race_node(
+        "race",
+        competitors,
+        template::escape_literal(&manifest.prompt),
+        manifest.system_prompt.as_deref().map(template::escape_literal),
+        attachments,
+        manifest.ask_for_plan,
+        manifest.use_worktree,
+        manifest.worktree_base.clone(),
+        manifest.worktree_fetch,
+        manifest.verify_cmd.as_deref().map(template::escape_literal),
+        manifest.concurrency.max(1),
+    );
+
+    let wf = Workflow::builder(&manifest.race_id).defaults(defaults).root(root);
+    let engine = FlowEngine::new(&manifest.race_id, wf, BTreeMap::new()).map_err(|e| e.to_string())?;
+
+    let mut cfg = RunnerConfig::new(&manifest.cwd);
+    cfg.out_dir = Some(out_dir.to_path_buf());
+    cfg.write_report = false;
+    cfg.record_wire = true;
+    cfg.keep_sessions = manifest.keep_sessions;
+    cfg.default_timeout_secs = manifest.timeout_sec;
+    cfg.auto_approve_gates = true;
+
+    let blind = manifest.blind;
+    let timeout_sec = manifest.timeout_sec;
+
+    target
+        .block_on(FlowRunner::run(
+            engine,
+            target.host().clone(),
+            cfg,
+            |ev| match ev {
+                RunnerEvent::ActionDispatched { step_id, .. } => {
+                    let Some(&idx) = id_to_idx.get(&step_id) else {
+                        return;
+                    };
+                    manifest.candidates[idx].status = CandidateStatus::Running;
+                    let _ = write_manifest(out_dir, &manifest);
+                    if print_progress {
+                        let name = candidate_display_name(&manifest.candidates[idx], blind);
+                        eprintln!("  [{name}] starting...");
                     }
                 }
-            })
-            .await;
-    });
+                RunnerEvent::TaskFinished {
+                    step_id,
+                    wall_ms,
+                    failure_kind,
+                    error,
+                    outcome,
+                    ..
+                } => {
+                    let Some(&idx) = id_to_idx.get(&step_id) else {
+                        return;
+                    };
+                    let c = &mut manifest.candidates[idx];
+                    c.wall_clock_ms = wall_ms;
+                    if let Some(out) = outcome {
+                        apply_flow_outcome(c, *out, failure_kind, error);
+                    }
+                    if print_progress {
+                        let name = candidate_display_name(c, blind);
+                        eprintln!("  [{name}] {}", format_candidate_summary(c, blind, timeout_sec));
+                    }
+                    let _ = write_manifest(out_dir, &manifest);
+                }
+                RunnerEvent::MergeWorktree { .. } | RunnerEvent::FlowFinished { .. } => {}
+            },
+            |_| GateDecision {
+                approved: true,
+                feedback: None,
+            },
+        ))
+        .map_err(|e| e.to_string())?;
 
-    let final_manifest = target.block_on(async { shared.lock().await.clone() });
-    write_manifest(out_dir.as_ref(), &final_manifest)?;
-    Ok(final_manifest)
+    write_manifest(out_dir, &manifest)?;
+    Ok(manifest)
 }
 
-async fn run_one_candidate(
-    host: Arc<Host>,
-    shared: Arc<Mutex<RaceManifest>>,
-    out_dir: Arc<PathBuf>,
-    idx: usize,
-    print_progress: bool,
-) {
-    let (
-        race_id,
-        base_cwd,
-        prompt,
-        system_prompt,
-        attach_images,
-        ask_for_plan,
-        verify_cmd,
-        verify_timeout_sec,
-        timeout_sec,
-        use_worktree,
-        worktree_base,
-        worktree_fetch,
-        sandbox,
-        require_sandbox,
-        policy,
-        spend_cap,
-        keep_sessions,
-        labels,
-        blind,
-        cand_snapshot,
-    ) = {
-        let mut m = shared.lock().await;
-        m.candidates[idx].status = CandidateStatus::Running;
-        let _ = write_manifest(out_dir.as_ref(), &m);
-        (
-            m.race_id.clone(),
-            m.cwd.clone(),
-            m.prompt.clone(),
-            m.system_prompt.clone(),
-            m.attach_images.clone(),
-            m.ask_for_plan,
-            m.verify_cmd.clone(),
-            m.verify_timeout_sec,
-            m.timeout_sec,
-            m.use_worktree,
-            m.worktree_base.clone(),
-            m.worktree_fetch,
-            m.sandbox.clone(),
-            m.require_sandbox,
-            m.policy.clone(),
-            m.spend_cap,
-            m.keep_sessions,
-            m.labels.clone(),
-            m.blind,
-            m.candidates[idx].clone(),
-        )
-    };
-
-    let display_name = if blind {
-        cand_snapshot.blind_label.clone()
+fn candidate_display_name(c: &RaceCandidate, blind: bool) -> String {
+    if blind {
+        c.blind_label.clone()
     } else {
         format!(
             "{} ({}{})",
-            cand_snapshot.id,
-            cand_snapshot.harness,
-            cand_snapshot
-                .requested_model
+            c.id,
+            c.harness,
+            c.requested_model
                 .as_deref()
                 .map(|m| format!(":{m}"))
                 .unwrap_or_default()
         )
-    };
-    if print_progress {
-        eprintln!("  [{display_name}] starting...");
     }
+}
 
-    let start = Instant::now();
-    let outcome = execute_candidate_inner(
-        &host,
-        &out_dir,
-        &race_id,
-        &base_cwd,
-        &prompt,
-        system_prompt,
-        &attach_images,
-        ask_for_plan,
-        verify_cmd.as_deref(),
-        verify_timeout_sec,
-        timeout_sec,
-        use_worktree,
-        worktree_base.as_deref(),
-        worktree_fetch,
-        sandbox,
-        require_sandbox,
-        policy,
-        spend_cap,
-        keep_sessions,
-        labels,
-        &cand_snapshot,
-    )
-    .await;
-
-    let wall_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let mut m = shared.lock().await;
-    let c = &mut m.candidates[idx];
-    c.wall_clock_ms = wall_ms;
-    match outcome {
-        Ok(res) => {
-            c.status = res.status;
-            c.session_id = Some(res.session_id);
-            c.worktree = res.worktree;
-            c.worktree_dir = res.worktree_dir;
-            c.branch = res.branch;
-            c.resolved_model = res.resolved_model;
-            c.turns = res.turns;
-            c.usage = res.usage;
-            c.diff_files = res.diff_files;
-            c.diff_added = res.diff_added;
-            c.diff_removed = res.diff_removed;
-            c.diff_path = res.diff_path;
-            c.verify = res.verify;
-            c.error = res.error;
+fn format_candidate_summary(c: &RaceCandidate, blind: bool, timeout_sec: u64) -> String {
+    match c.status {
+        CandidateStatus::Done => {
+            let v = match &c.verify {
+                Some(vr) if vr.passed => " verify=PASS",
+                Some(_) => " verify=FAIL",
+                None => "",
+            };
+            format!(
+                "done ({:.1}s, {} file(s) +{}/-{}{v})",
+                c.wall_clock_ms as f64 / 1000.0,
+                c.diff_files,
+                c.diff_added,
+                c.diff_removed
+            )
         }
-        Err(err) => {
-            c.status = CandidateStatus::Failed;
-            c.error = Some(err);
-        }
-    }
-    if print_progress {
-        let summary = match c.status {
-            CandidateStatus::Done => {
-                let v = match &c.verify {
-                    Some(vr) if vr.passed => " verify=PASS",
-                    Some(_) => " verify=FAIL",
-                    None => "",
-                };
+        CandidateStatus::TimedOut => format!("timed out after {timeout_sec}s"),
+        CandidateStatus::AuthRequired => {
+            if blind {
+                "auth required (reveal for details)".to_owned()
+            } else {
                 format!(
-                    "done ({:.1}s, {} file(s) +{}/-{}{v})",
-                    wall_ms as f64 / 1000.0,
-                    c.diff_files,
-                    c.diff_added,
-                    c.diff_removed
+                    "auth required: {}",
+                    c.error.as_deref().unwrap_or("sign in required")
                 )
             }
-            CandidateStatus::TimedOut => format!("timed out after {timeout_sec}s"),
-            CandidateStatus::AuthRequired => {
-                if blind {
-                    "auth required (reveal for details)".to_owned()
-                } else {
-                    format!(
-                        "auth required: {}",
-                        c.error.as_deref().unwrap_or("sign in required")
-                    )
-                }
+        }
+        _ => {
+            if blind {
+                "failed (reveal for details)".to_owned()
+            } else {
+                format!("failed: {}", c.error.as_deref().unwrap_or("unknown error"))
             }
-            _ => {
-                if blind {
-                    "failed (reveal for details)".to_owned()
-                } else {
-                    format!("failed: {}", c.error.as_deref().unwrap_or("unknown error"))
-                }
-            }
-        };
-        eprintln!("  [{display_name}] {summary}");
+        }
     }
-    let _ = write_manifest(out_dir.as_ref(), &m);
 }
 
-struct CandidateOutcome {
-    status: CandidateStatus,
-    session_id: String,
-    worktree: Option<String>,
-    worktree_dir: Option<String>,
-    branch: Option<String>,
-    resolved_model: Option<String>,
-    turns: usize,
-    usage: Option<Usage>,
-    diff_files: usize,
-    diff_added: usize,
-    diff_removed: usize,
-    diff_path: Option<String>,
-    verify: Option<VerifyResult>,
-    error: Option<String>,
+fn apply_flow_outcome(
+    c: &mut RaceCandidate,
+    outcome: TaskOutcome,
+    failure_kind: Option<AgentFailureKind>,
+    fallback_error: Option<String>,
+) {
+    match outcome {
+        TaskOutcome::AgentCompleted {
+            session_id,
+            resolved_model,
+            turns,
+            worktree,
+            diff,
+            verify,
+            usage,
+            ..
+        } => {
+            c.status = CandidateStatus::Done;
+            c.session_id = session_id;
+            c.resolved_model = resolved_model;
+            c.turns = turns;
+            c.usage = usage;
+            if let Some(wt) = worktree {
+                c.worktree = Some(wt.name);
+                c.worktree_dir = wt.cwd;
+                c.branch = Some(wt.branch);
+            }
+            if let Some(d) = diff {
+                c.diff_files = d.files;
+                c.diff_added = d.added;
+                c.diff_removed = d.removed;
+                c.diff_path = d.path;
+            }
+            c.verify = verify.map(verify_report_to_result);
+            c.error = None;
+        }
+        TaskOutcome::AgentFailed {
+            error,
+            kind,
+            session_id,
+            resolved_model,
+            turns,
+            worktree,
+            diff,
+            verify,
+            usage,
+        } => {
+            let effective = failure_kind.unwrap_or(kind);
+            c.status = match effective {
+                AgentFailureKind::AuthRequired => CandidateStatus::AuthRequired,
+                AgentFailureKind::TimedOut => CandidateStatus::TimedOut,
+                AgentFailureKind::VerifyFailed | AgentFailureKind::Error => CandidateStatus::Failed,
+            };
+            c.session_id = session_id;
+            c.resolved_model = resolved_model;
+            c.turns = turns;
+            c.usage = usage;
+            if let Some(wt) = worktree {
+                c.worktree = Some(wt.name);
+                c.worktree_dir = wt.cwd;
+                c.branch = Some(wt.branch);
+            }
+            if let Some(d) = diff {
+                c.diff_files = d.files;
+                c.diff_added = d.added;
+                c.diff_removed = d.removed;
+                c.diff_path = d.path;
+            }
+            c.verify = verify.map(verify_report_to_result);
+            c.error = Some(error);
+        }
+        _ => {
+            c.status = CandidateStatus::Failed;
+            c.error = fallback_error;
+        }
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_candidate_inner(
-    host: &Arc<Host>,
-    out_dir: &Path,
-    race_id: &str,
-    base_cwd: &str,
-    prompt: &str,
-    system_prompt: Option<String>,
-    attach_images: &[String],
-    ask_for_plan: bool,
-    verify_cmd: Option<&str>,
-    verify_timeout_sec: u64,
-    timeout_sec: u64,
-    use_worktree: bool,
-    worktree_base: Option<&str>,
-    worktree_fetch: bool,
-    sandbox: Option<Sandbox>,
-    require_sandbox: bool,
-    policy: Option<Policy>,
-    spend_cap: Option<SpendCap>,
-    keep_sessions: bool,
-    mut labels: BTreeMap<String, String>,
-    cand: &RaceCandidate,
-) -> Result<CandidateOutcome, String> {
-    let harness = parse_harness(&cand.harness)?;
-    let session_id = new_session_id("r");
-    let cand_dir = out_dir.join("candidates").join(&cand.id);
-    let rec_dir = cand_dir.join("acc");
-    fs::create_dir_all(&rec_dir).map_err(|e| format!("create {}: {e}", rec_dir.display()))?;
-
-    let mut run_cwd = base_cwd.to_owned();
-    let mut worktree = None;
-    let mut worktree_dir = None;
-    let mut branch = None;
-
-    if use_worktree {
-        let wt_name = make_worktree_name(race_id, &cand.id);
-        let script = acc_core::worktree::add_script_with(
-            base_cwd,
-            &wt_name,
-            worktree_base,
-            None,
-            worktree_fetch,
-        );
-        let out = host
-            .exec(&script, b"")
-            .await
-            .and_then(acc_ssh::Output::ok)
-            .map_err(|e| format!("worktree add {wt_name}: {e}"))?;
-        let (wt_dir, wt_branch) = acc_core::worktree::parse_add(&out.stdout_str())
-            .ok_or("unexpected output from worktree add")?;
-        run_cwd = wt_dir.clone();
-        worktree = Some(wt_name);
-        worktree_dir = Some(wt_dir);
-        branch = Some(wt_branch);
-    }
-
-    let mut attachments = Vec::new();
-    for img in attach_images {
-        attachments.push(read_image_attachment(img)?);
-    }
-
-    labels.insert("acc_race".into(), race_id.to_owned());
-    labels.insert("acc_race_candidate".into(), cand.id.clone());
-
-    let launcher = if cand.program.is_some() || !cand.launcher_args.is_empty() {
-        Some(Launcher {
-            program: cand.program.clone(),
-            prefix: Vec::new(),
-            args: cand.launcher_args.clone(),
-        })
-    } else {
-        None
-    };
-
-    let req = LaunchRequest {
-        harness: Some(harness),
-        cwd: run_cwd.clone(),
-        model: cand.requested_model.clone(),
-        permission: cand.permission.clone(),
-        agent: cand.agent.clone(),
-        title: Some(format!("race:{race_id}:{}", cand.id)),
-        prompt: Some(prompt.to_owned()),
-        attachments,
-        labels,
-        launcher,
-        worktree: worktree.clone(),
-        sandbox,
-        require_sandbox,
-        system_prompt,
-        ask_for_plan,
-        account: cand.account.clone(),
-        spend_cap,
-        ..Default::default()
-    };
-
-    let recorder = WireRecorder::create(&rec_dir)?;
-    let client_tag = format!("race{}", std::process::id());
-    let mut managed =
-        ManagedSession::launch(host.clone(), &session_id, req, &client_tag, Some(recorder)).await?;
-
-    if let Some(pol) = policy {
-        let updates = managed.session_mut().set_policy(Some(pol));
-        managed.flush_transmit().await?;
-        if let Some(rec) = managed.recorder_mut() {
-            rec.record_updates(&updates);
-        }
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(timeout_sec);
-    let mut status = CandidateStatus::Done;
-    let mut error_notes: Vec<String> = Vec::new();
-    let mut saw_turn_completed = false;
-    let mut started_model: Option<String> = None;
-
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            status = CandidateStatus::TimedOut;
-            error_notes.push(format!("timed out after {timeout_sec}s"));
-            break;
-        }
-        let rem = deadline.saturating_duration_since(now);
-        match managed.next(Some(rem)).await {
-            Ok(PollResult::Updates(updates)) => {
-                let mut stop_now = false;
-                for u in &updates {
-                    match &u.event {
-                        Event::SessionStarted { model: Some(m), .. } if !m.trim().is_empty() => {
-                            started_model = Some(m.clone());
-                        }
-                        Event::AuthRequired { message, .. } => {
-                            status = CandidateStatus::AuthRequired;
-                            error_notes.push(message.clone());
-                            stop_now = true;
-                        }
-                        Event::StateChanged(st) => match st.state {
-                            RunState::Blocked {
-                                kind: BlockKind::Auth,
-                            } => {
-                                status = CandidateStatus::AuthRequired;
-                                if let Some(msg) = &st.message {
-                                    error_notes.push(msg.clone());
-                                }
-                                stop_now = true;
-                            }
-                            RunState::Error => {
-                                if let Some(msg) = &st.message {
-                                    error_notes.push(msg.clone());
-                                }
-                            }
-                            _ => {}
-                        },
-                        Event::Notice { message } => {
-                            error_notes.push(message.clone());
-                        }
-                        Event::TurnCompleted if !u.replay => {
-                            saw_turn_completed = true;
-                            stop_now = true;
-                        }
-                        _ => {}
-                    }
-                }
-                if stop_now {
-                    break;
-                }
-            }
-            Ok(PollResult::Exited(code, _)) => {
-                if !saw_turn_completed && code != Some(0) {
-                    status = CandidateStatus::Failed;
-                    error_notes.push(format!(
-                        "harness exited with code {}",
-                        code.map_or_else(|| "signal".to_owned(), |c| c.to_string())
-                    ));
-                }
-                break;
-            }
-            Ok(PollResult::TimedOut) => {
-                status = CandidateStatus::TimedOut;
-                error_notes.push(format!("timed out after {timeout_sec}s"));
-                break;
-            }
-            Err(e) => {
-                status = CandidateStatus::Failed;
-                error_notes.push(e);
-                break;
-            }
-        }
-    }
-
-    managed.capture_stderr_to_recorder().await;
-    let resolved_model = managed
-        .session()
-        .options()
-        .iter()
-        .find(|o| o.id == OptionId::Model)
-        .and_then(|o| o.current.clone())
-        .or(started_model)
-        .or_else(|| managed.session().spec().model.clone());
-    let turns = managed
-        .session()
-        .transcript()
-        .items()
-        .iter()
-        .filter(|i| i.kind == ItemKind::AgentMessage)
-        .count();
-    let usage_val = managed.session().usage().clone();
-    let usage = if usage_val.input_tokens.is_some()
-        || usage_val.output_tokens.is_some()
-        || usage_val.cost_usd.is_some()
-    {
-        Some(usage_val)
-    } else {
-        None
-    };
-
-    if !managed.is_exited() {
-        let _ = managed.stop().await;
-    }
-    if !keep_sessions {
-        let _ = managed.remove().await;
-    }
-
-    // Capture unified git diff from the worktree (even if timed out, partial edits may exist).
-    let (diff_files, diff_added, diff_removed, diff_path) = if let Some(wt) = worktree.as_deref() {
-        let diff_script = acc_core::worktree::diff_script(wt);
-        match host.exec(&diff_script, b"").await {
-            Ok(out) if out.code == Some(0) => {
-                let text = out.stdout_str();
-                let parsed = parse_unified(&text, "");
-                let added: usize = parsed.iter().map(|f| f.added as usize).sum();
-                let removed: usize = parsed.iter().map(|f| f.removed as usize).sum();
-                let files = parsed.len();
-                let p = cand_dir.join("diff.patch");
-                let _ = fs::write(&p, &text);
-                (files, added, removed, Some(p.to_string_lossy().into_owned()))
-            }
-            _ => (0, 0, 0, None),
-        }
-    } else {
-        (0, 0, 0, None)
-    };
-
-    // Run optional per-worktree verifier command when the candidate wasn't auth-blocked.
-    let verify = if let Some(cmd) = verify_cmd
-        && status != CandidateStatus::AuthRequired
-    {
-        Some(
-            run_verifier(
-                host,
-                &run_cwd,
-                cmd,
-                verify_timeout_sec,
-                &cand_dir,
-                &cand.id,
-                worktree.as_deref(),
-            )
-            .await,
-        )
-    } else {
-        None
-    };
-
-    let error = if error_notes.is_empty() {
-        None
-    } else {
-        Some(error_notes.join(" | "))
-    };
-
-    Ok(CandidateOutcome {
-        status,
-        session_id,
-        worktree,
-        worktree_dir,
-        branch,
-        resolved_model,
-        turns,
-        usage,
-        diff_files,
-        diff_added,
-        diff_removed,
-        diff_path,
-        verify,
-        error,
-    })
-}
-
-async fn run_verifier(
-    host: &Arc<Host>,
-    cwd: &str,
-    cmd: &str,
-    timeout_sec: u64,
-    cand_dir: &Path,
-    cand_id: &str,
-    worktree: Option<&str>,
-) -> VerifyResult {
-    let stdout_file = cand_dir.join("verify.stdout.log");
-    let stderr_file = cand_dir.join("verify.stderr.log");
-    let script = format!(
-        "cd {} || exit 2\n\
-         export ACC_RACE_CANDIDATE={}\n\
-         export ACC_RACE_WORKTREE={}\n\
-         export ACC_RACE_OUT={}\n\
-         {cmd}\n",
-        acc_core::shell::quote(cwd),
-        acc_core::shell::quote(cand_id),
-        acc_core::shell::quote(worktree.unwrap_or("")),
-        acc_core::shell::quote(&cand_dir.to_string_lossy()),
-    );
-
-    let start = Instant::now();
-    let res = tokio::time::timeout(Duration::from_secs(timeout_sec), host.exec(&script, b"")).await;
-    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-    match res {
-        Ok(Ok(out)) => {
-            let _ = fs::write(&stdout_file, &out.stdout);
-            let _ = fs::write(&stderr_file, &out.stderr);
-            VerifyResult {
-                exit_code: out.code.map(|c| c as i32),
-                passed: out.code == Some(0),
-                timed_out: false,
-                duration_ms,
-                stdout_path: stdout_file.to_string_lossy().into_owned(),
-                stderr_path: stderr_file.to_string_lossy().into_owned(),
-            }
-        }
-        Ok(Err(e)) => {
-            let _ = fs::write(&stdout_file, "");
-            let _ = fs::write(&stderr_file, e.to_string());
-            VerifyResult {
-                exit_code: None,
-                passed: false,
-                timed_out: false,
-                duration_ms,
-                stdout_path: stdout_file.to_string_lossy().into_owned(),
-                stderr_path: stderr_file.to_string_lossy().into_owned(),
-            }
-        }
-        Err(_) => {
-            let _ = fs::write(&stdout_file, "");
-            let _ = fs::write(&stderr_file, format!("verifier timed out after {timeout_sec}s\n"));
-            VerifyResult {
-                exit_code: Some(124),
-                passed: false,
-                timed_out: true,
-                duration_ms,
-                stdout_path: stdout_file.to_string_lossy().into_owned(),
-                stderr_path: stderr_file.to_string_lossy().into_owned(),
-            }
-        }
+fn verify_report_to_result(v: VerifyReport) -> VerifyResult {
+    VerifyResult {
+        exit_code: v.exit_code,
+        passed: v.passed,
+        timed_out: v.timed_out,
+        duration_ms: v.duration_ms,
+        stdout_path: v.stdout_path.unwrap_or_default(),
+        stderr_path: v.stderr_path.unwrap_or_default(),
     }
 }
 
@@ -1506,7 +1213,11 @@ fn os_random_u64() -> u64 {
 
 fn resolve_candidate_selector(manifest: &RaceManifest, selector: &str) -> Result<usize, String> {
     let q = selector.trim();
-    if let Some(i) = manifest.candidates.iter().position(|c| c.id.eq_ignore_ascii_case(q)) {
+    if let Some(i) = manifest
+        .candidates
+        .iter()
+        .position(|c| c.id.eq_ignore_ascii_case(q))
+    {
         return Ok(i);
     }
     if let Some(i) = manifest
@@ -1607,10 +1318,7 @@ fn output_manifest(manifest: &RaceManifest, out_dir: &Path, json: bool) -> Resul
         out_dir.display()
     );
     if hide {
-        println!(
-            "{:<14} {:<14} {:<16} {:<10}",
-            "Slot", "Status", "Diff", "Verify"
-        );
+        println!("{:<14} {:<14} {:<16} {:<10}", "Slot", "Status", "Diff", "Verify");
         for c in ordered {
             let diff = format!("{}f +{}/-{}", c.diff_files, c.diff_added, c.diff_removed);
             let ver = match &c.verify {
@@ -1657,11 +1365,7 @@ fn output_manifest(manifest: &RaceManifest, out_dir: &Path, json: bool) -> Resul
                 .as_ref()
                 .and_then(|u| u.cost_usd)
                 .map_or_else(|| "-".to_owned(), |v| format!("${v:.3}"));
-            let picked_mark = if manifest
-                .picked
-                .as_ref()
-                .is_some_and(|p| p.candidate_id == c.id)
-            {
+            let picked_mark = if manifest.picked.as_ref().is_some_and(|p| p.candidate_id == c.id) {
                 " *"
             } else {
                 ""
@@ -1725,11 +1429,8 @@ fn build_sandbox(
     show_credentials: bool,
     require_sandbox: bool,
 ) -> Result<Option<Sandbox>, String> {
-    let on = preset_raw.is_some()
-        || !write.is_empty()
-        || !hide.is_empty()
-        || show_credentials
-        || require_sandbox;
+    let on =
+        preset_raw.is_some() || !write.is_empty() || !hide.is_empty() || show_credentials || require_sandbox;
     if !on {
         return Ok(None);
     }
@@ -1764,7 +1465,11 @@ fn parse_spend_cap(s: &str) -> Result<SpendCap, String> {
     let unit = match unit.trim().to_ascii_lowercase().as_str() {
         "usd" | "dollars" | "$" => SpendUnit::Usd,
         "credits" | "credit" => SpendUnit::Credits,
-        other => return Err(format!("unknown spend cap unit {other:?} (expected usd or credits)")),
+        other => {
+            return Err(format!(
+                "unknown spend cap unit {other:?} (expected usd or credits)"
+            ));
+        }
     };
     Ok(SpendCap { amount, unit })
 }

@@ -45,6 +45,12 @@ pub fn resolve_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
+/// Escapes literal `{{` sequences so arbitrary user text (e.g. code snippets
+/// containing Mustache/Jinja/Helm braces) can be embedded safely in a template.
+pub fn escape_literal(s: &str) -> String {
+    s.replace("{{", r"\{{")
+}
+
 /// Renders a template string against `ctx`, replacing every `{{ expr }}`.
 ///
 /// Literal `{{` can be escaped as `\{{`.

@@ -19,6 +19,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use acc_core::Harness;
+use acc_core::command::Attachment;
 use acc_core::harness::Launcher;
 use acc_core::policy::Policy;
 use acc_core::sandbox::Sandbox;
@@ -162,7 +163,11 @@ pub struct AgentDefaults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_base: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worktree_fetch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -235,12 +240,18 @@ pub enum WorktreeMode {
     Inherit,
     /// Provision an isolated git worktree (`~/.acc/w/<name>`) for this step.
     Isolated {
+        /// Optional explicit worktree name (`[A-Za-z0-9_-]{1,64}`). Auto-generated when `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         /// Optional git commit-ish to branch from (defaults to workflow base or `HEAD`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<String>,
         /// Optional branch name template (defaults to `acc/<worktree_name>`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
+        /// Fetch the repository remote before creating the worktree.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fetch: bool,
     },
 }
 
@@ -269,6 +280,10 @@ pub enum ConflictPolicy {
     Skip,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Specification for a single ACC agent invocation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentSpec {
@@ -279,6 +294,9 @@ pub struct AgentSpec {
     pub model: Option<String>,
     /// Prompt template rendered against the workflow context.
     pub prompt: String,
+    /// Optional image attachments sent with the prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     /// Optional system prompt template appended to the harness's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
@@ -305,10 +323,26 @@ pub struct AgentSpec {
     #[serde(default)]
     pub output: OutputFormat,
     /// Optional shell verification command run after the agent finishes
-    /// (for example `cargo test`). A non-zero exit fails the attempt and
-    /// triggers a retry if `max_retries > 0`.
+    /// (for example `cargo test`). When `verify_fatal` is `true` (default), a
+    /// non-zero exit fails the attempt and triggers a retry if `max_retries > 0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify: Option<String>,
+    /// Separate timeout in seconds for `verify` (falls back to `timeout_secs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_timeout_secs: Option<u64>,
+    /// Whether a failing `verify` command fails the step (default `true`).
+    /// Set to `false` to record [`crate::engine::VerifyReport`] on
+    /// [`crate::engine::NodeOutput::verify`] and let downstream steps inspect it.
+    #[serde(default = "default_true")]
+    pub verify_fatal: bool,
+    /// Extra environment variables exported to the `verify` shell script.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub verify_env: BTreeMap<String, String>,
+    /// Optional directory where per-step artifacts (`diff.patch`,
+    /// `verify.stdout.log`, `verify.stderr.log`, and `acc/` wire recordings)
+    /// are written by [`crate::runner::FlowRunner`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_dir: Option<String>,
     /// Number of retries after an initial failure or verification failure.
     #[serde(default)]
     pub max_retries: u32,
@@ -427,8 +461,17 @@ fn validate_node(node: &Node, seen: &mut HashSet<String>) -> Result<()> {
                 }
                 template::referenced_paths(verify)?;
             }
-            if let WorktreeMode::Isolated { branch: Some(br), .. } = &spec.worktree {
-                template::referenced_paths(br)?;
+            if let WorktreeMode::Isolated { name, branch, .. } = &spec.worktree {
+                if let Some(n) = name
+                    && !acc_core::worktree::valid_name(n)
+                {
+                    return Err(FlowError::Validation(format!(
+                        "agent node {id:?} has invalid worktree name {n:?}"
+                    )));
+                }
+                if let Some(br) = branch {
+                    template::referenced_paths(br)?;
+                }
             }
         }
         Node::Shell(spec) => {

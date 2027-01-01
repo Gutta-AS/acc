@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 
 use acc_core::Harness;
+use acc_core::command::Attachment;
 use acc_core::event::Usage;
 use acc_core::harness::Launcher;
 use acc_core::policy::Policy;
@@ -87,7 +88,51 @@ pub struct WorktreeRef {
     pub cwd: Option<String>,
 }
 
-/// Standardized output produced by any completed [`Node`].
+/// Classification of an agent step failure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentFailureKind {
+    /// Harness blocked waiting for authentication.
+    AuthRequired,
+    /// Agent exceeded its configured runtime timeout.
+    TimedOut,
+    /// Post-turn `verify` command failed or timed out.
+    VerifyFailed,
+    /// Generic launch, protocol, JSON extraction, or runtime error.
+    #[default]
+    Error,
+}
+
+/// Summary of git changes made inside an isolated worktree.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffStats {
+    pub files: usize,
+    pub added: usize,
+    pub removed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// Result of running a step's post-turn `verify` shell command.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyReport {
+    pub command: String,
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// Standardized output produced by any completed (or partially executed) [`Node`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeOutput {
     /// Text output (agent's final response, shell stdout, or fan-out summary).
@@ -104,9 +149,25 @@ pub struct NodeOutput {
     /// ACC session id (for agent steps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Model actually reported by the harness (if different from requested).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_model: Option<String>,
+    /// Number of assistant message turns recorded in the session.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turns: usize,
+    /// Unified diff summary captured from the step's isolated worktree, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<DiffStats>,
+    /// Post-turn verification command result, if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<VerifyReport>,
     /// Harness-reported usage for this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl NodeOutput {
@@ -130,6 +191,16 @@ impl NodeOutput {
         }
         if let Some(sid) = &self.session_id {
             map.insert("session_id".to_owned(), Value::String(sid.clone()));
+        }
+        if let Some(diff) = &self.diff
+            && let Ok(v) = serde_json::to_value(diff)
+        {
+            map.insert("diff".to_owned(), v);
+        }
+        if let Some(verify) = &self.verify
+            && let Ok(v) = serde_json::to_value(verify)
+        {
+            map.insert("verify".to_owned(), v);
         }
         Value::Object(map)
     }
@@ -179,6 +250,8 @@ pub struct AgentTask {
     pub harness: Harness,
     pub model: Option<String>,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     pub system_prompt: Option<String>,
     pub permission: Option<String>,
     pub agent: Option<String>,
@@ -191,6 +264,14 @@ pub struct AgentTask {
     pub ask_for_plan: bool,
     pub output: OutputFormat,
     pub verify: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub verify_fatal: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub verify_env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_dir: Option<String>,
     pub timeout_secs: Option<u64>,
     pub labels: BTreeMap<String, String>,
     /// If set, run in this isolated worktree (creating it on first attempt).
@@ -209,6 +290,9 @@ pub struct IsolatedWorktreePlan {
     pub base: Option<String>,
     /// Optional branch name (`None` = `acc/<name>`).
     pub branch: Option<String>,
+    /// Fetch remote before creating the worktree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fetch: bool,
 }
 
 /// Fully rendered host shell task.
@@ -255,23 +339,41 @@ pub struct TaskResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum TaskOutcome {
-    /// Agent finished a turn (and passed `verify`, if any).
+    /// Agent finished a turn (and passed `verify`, or `verify_fatal` is `false`).
     AgentCompleted {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_model: Option<String>,
+        #[serde(default)]
+        turns: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<WorktreeRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff: Option<DiffStats>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify: Option<VerifyReport>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
     },
-    /// Agent failed, timed out, or failed its `verify` command.
+    /// Agent failed, timed out, was auth-blocked, or failed a fatal `verify`.
     AgentFailed {
         error: String,
+        #[serde(default)]
+        kind: AgentFailureKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_model: Option<String>,
+        #[serde(default)]
+        turns: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<WorktreeRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff: Option<DiffStats>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify: Option<VerifyReport>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
     },
@@ -303,6 +405,8 @@ pub struct NodeTrace {
     pub logical_id: String,
     pub kind: String,
     pub status: NodeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<AgentFailureKind>,
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<NodeOutput>,
@@ -360,6 +464,8 @@ pub enum ExecKind {
         spec: Box<AgentSpec>,
         attempt: u32,
         last_error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_kind: Option<AgentFailureKind>,
         active_task_id: Option<String>,
         allocated_worktree: Option<IsolatedWorktreePlan>,
         reused_worktree: Option<WorktreeRef>,
@@ -566,6 +672,7 @@ fn instantiate_node(
             spec: spec.clone(),
             attempt: 0,
             last_error: None,
+            failure_kind: None,
             active_task_id: None,
             allocated_worktree: None,
             reused_worktree: None,
@@ -729,6 +836,7 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
             active_task_id,
             allocated_worktree,
             reused_worktree,
+            ..
         } => {
             if active_task_id.is_some() {
                 return;
@@ -786,7 +894,12 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
 
             let isolated_worktree = match &spec.worktree {
                 WorktreeMode::Inherit => None,
-                WorktreeMode::Isolated { base, branch } => {
+                WorktreeMode::Isolated {
+                    name,
+                    base,
+                    branch,
+                    fetch,
+                } => {
                     if let Some(existing) = allocated_worktree.clone() {
                         Some(existing)
                     } else {
@@ -804,12 +917,19 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
                             .clone()
                             .or_else(|| inherited_worktree.as_ref().map(|w| w.branch.clone()))
                             .or_else(|| env.defaults.worktree_base.clone());
-                        let wt_name = make_worktree_name(env.run_id, *seq, &logical_id);
-                        *seq += 1;
+                        let wt_name = match name {
+                            Some(explicit) => explicit.clone(),
+                            None => {
+                                let generated = make_worktree_name(env.run_id, *seq, &logical_id);
+                                *seq += 1;
+                                generated
+                            }
+                        };
                         let plan = IsolatedWorktreePlan {
                             name: wt_name,
                             base: resolved_base,
                             branch: rendered_branch,
+                            fetch: *fetch || env.defaults.worktree_fetch,
                         };
                         *allocated_worktree = Some(plan.clone());
                         Some(plan)
@@ -835,6 +955,7 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
                 harness: spec.harness,
                 model: spec.model.clone(),
                 prompt: rendered_prompt,
+                attachments: spec.attachments.clone(),
                 system_prompt: rendered_system,
                 permission: spec
                     .permission
@@ -850,6 +971,10 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
                 ask_for_plan: spec.ask_for_plan,
                 output: spec.output,
                 verify: rendered_verify,
+                verify_timeout_secs: spec.verify_timeout_secs.or(env.defaults.verify_timeout_secs),
+                verify_fatal: spec.verify_fatal,
+                verify_env: spec.verify_env.clone(),
+                artifact_dir: spec.artifact_dir.clone(),
                 timeout_secs: spec.timeout_secs.or(env.defaults.timeout_secs),
                 labels,
                 isolated_worktree,
@@ -1127,9 +1252,7 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
                     text: String::new(),
                     json: Some(Value::Array(Vec::new())),
                     worktree: inherited_worktree,
-                    exit_code: None,
-                    session_id: None,
-                    usage: None,
+                    ..NodeOutput::default()
                 });
                 node.status = NodeStatus::Completed;
                 return;
@@ -1206,6 +1329,7 @@ fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOutcome) -> b
             spec,
             attempt,
             last_error,
+            failure_kind,
             active_task_id,
             reused_worktree,
             ..
@@ -1218,7 +1342,11 @@ fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOutcome) -> b
                 TaskOutcome::AgentCompleted {
                     text,
                     session_id,
+                    resolved_model,
+                    turns,
                     worktree,
+                    diff,
+                    verify,
                     usage,
                 } => {
                     if worktree.is_some() {
@@ -1238,36 +1366,66 @@ fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOutcome) -> b
                                     *last_error = Some(err);
                                     node.status = NodeStatus::Pending;
                                 } else {
+                                    *failure_kind = Some(AgentFailureKind::Error);
                                     node.status = NodeStatus::Failed { error: err };
                                 }
                                 return true;
                             }
                         },
                     };
+                    *failure_kind = None;
                     node.output = Some(NodeOutput {
                         text: text.clone(),
                         json: parsed_json,
                         worktree: worktree.clone().or_else(|| node.inherited_worktree.clone()),
                         exit_code: Some(0),
                         session_id: session_id.clone(),
+                        resolved_model: resolved_model.clone(),
+                        turns: *turns,
+                        diff: diff.clone(),
+                        verify: verify.clone(),
                         usage: usage.clone(),
                     });
                     node.status = NodeStatus::Completed;
                     true
                 }
-                TaskOutcome::AgentFailed { error, worktree, .. } => {
+                TaskOutcome::AgentFailed {
+                    error,
+                    kind,
+                    session_id,
+                    resolved_model,
+                    turns,
+                    worktree,
+                    diff,
+                    verify,
+                    usage,
+                } => {
                     if worktree.is_some() {
                         *reused_worktree = worktree.clone();
                     }
+                    node.output = Some(NodeOutput {
+                        text: String::new(),
+                        json: None,
+                        worktree: worktree.clone().or_else(|| node.inherited_worktree.clone()),
+                        exit_code: None,
+                        session_id: session_id.clone(),
+                        resolved_model: resolved_model.clone(),
+                        turns: *turns,
+                        diff: diff.clone(),
+                        verify: verify.clone(),
+                        usage: usage.clone(),
+                    });
                     if *attempt <= spec.max_retries {
                         *last_error = Some(error.clone());
                         node.status = NodeStatus::Pending;
                     } else {
+                        *failure_kind = Some(*kind);
                         node.status = NodeStatus::Failed { error: error.clone() };
                     }
                     true
                 }
                 _ => {
+                    *failure_kind = Some(AgentFailureKind::Error);
                     node.status = NodeStatus::Failed {
                         error: "mismatched task outcome for agent task".to_owned(),
                     };
@@ -1319,8 +1477,7 @@ fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOutcome) -> b
                         json: parsed_json,
                         worktree: node.inherited_worktree.clone(),
                         exit_code: Some(*exit_code),
-                        session_id: None,
-                        usage: None,
+                        ..NodeOutput::default()
                     });
                     node.status = NodeStatus::Completed;
                     true
@@ -1350,9 +1507,7 @@ fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOutcome) -> b
                                 "feedback": feedback,
                             })),
                             worktree: node.inherited_worktree.clone(),
-                            exit_code: None,
-                            session_id: None,
-                            usage: None,
+                            ..NodeOutput::default()
                         });
                         node.status = NodeStatus::Completed;
                     } else {
@@ -1561,10 +1716,7 @@ fn aggregate_parallel_output(children: &[ExecNode]) -> NodeOutput {
     NodeOutput {
         text: lines.join("\n\n"),
         json: Some(Value::Object(obj)),
-        worktree: None,
-        exit_code: None,
-        session_id: None,
-        usage: None,
+        ..NodeOutput::default()
     }
 }
 
@@ -1580,10 +1732,7 @@ fn aggregate_map_output(children: &[ExecNode]) -> NodeOutput {
     NodeOutput {
         text: lines.join("\n\n"),
         json: Some(Value::Array(arr)),
-        worktree: None,
-        exit_code: None,
-        session_id: None,
-        usage: None,
+        ..NodeOutput::default()
     }
 }
 
@@ -1600,19 +1749,24 @@ fn has_waiting_gate(node: &ExecNode) -> bool {
 }
 
 fn collect_traces(node: &ExecNode, out: &mut Vec<NodeTrace>) {
-    let (kind, attempts) = match &node.kind {
-        ExecKind::Agent { attempt, .. } => ("agent", *attempt),
-        ExecKind::Shell { .. } => ("shell", 1),
-        ExecKind::Gate { .. } => ("gate", 1),
-        ExecKind::Sequence { .. } => ("sequence", 1),
-        ExecKind::Parallel { .. } => ("parallel", 1),
-        ExecKind::Map { .. } => ("map", 1),
+    let (kind, attempts, failure_kind) = match &node.kind {
+        ExecKind::Agent {
+            attempt,
+            failure_kind,
+            ..
+        } => ("agent", *attempt, *failure_kind),
+        ExecKind::Shell { .. } => ("shell", 1, None),
+        ExecKind::Gate { .. } => ("gate", 1, None),
+        ExecKind::Sequence { .. } => ("sequence", 1, None),
+        ExecKind::Parallel { .. } => ("parallel", 1, None),
+        ExecKind::Map { .. } => ("map", 1, None),
     };
     out.push(NodeTrace {
         instance_id: node.instance_id.clone(),
         logical_id: node.logical_id.clone(),
         kind: kind.to_owned(),
         status: node.status.clone(),
+        failure_kind,
         attempts,
         output: node.output.clone(),
     });

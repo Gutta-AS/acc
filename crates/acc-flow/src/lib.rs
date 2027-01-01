@@ -35,8 +35,9 @@ pub mod template;
 
 pub use builder::{AgentBuilder, MapBuilder, ParallelBuilder, ShellBuilder, WorkflowBuilder};
 pub use engine::{
-    Action, AgentTask, FlowEngine, FlowSnapshot, FlowStatus, GateTask, IsolatedWorktreePlan, MergeTask,
-    NodeOutput, NodeStatus, NodeTrace, SNAPSHOT_VERSION, ShellTask, TaskOutcome, TaskResult, WorktreeRef,
+    Action, AgentFailureKind, AgentTask, DiffStats, FlowEngine, FlowSnapshot, FlowStatus, GateTask,
+    IsolatedWorktreePlan, MergeTask, NodeOutput, NodeStatus, NodeTrace, SNAPSHOT_VERSION, ShellTask,
+    TaskOutcome, TaskResult, VerifyReport, WorktreeRef,
 };
 pub use error::{FlowError, Result};
 pub use spec::{

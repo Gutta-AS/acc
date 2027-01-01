@@ -127,3 +127,91 @@ pub fn parallel_review_synthesize() -> Workflow {
         )
         .root(Node::sequence("pipeline", vec![reviews, synth]))
 }
+
+/// Composable competitor spec for [`race`].
+#[derive(Debug, Clone)]
+pub struct RaceCompetitor {
+    pub id: String,
+    pub harness: Harness,
+    pub model: Option<String>,
+    pub permission: Option<String>,
+    pub agent: Option<String>,
+    pub account: Option<String>,
+    pub launcher: Option<acc_core::harness::Launcher>,
+    pub worktree_name: Option<String>,
+    pub artifact_dir: Option<String>,
+    pub verify_env: std::collections::BTreeMap<String, String>,
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
+/// Composable `Node::Parallel` primitive for racing multiple `(harness, model)`
+/// competitors on the same prompt.
+///
+/// Because this returns a plain [`Node`], it powers `acc race` directly **and**
+/// can be embedded inside larger workflows (for example
+/// `plan -> presets::race(...) -> judge -> merge`).
+#[allow(clippy::too_many_arguments)]
+pub fn race(
+    id: impl Into<String>,
+    competitors: Vec<RaceCompetitor>,
+    prompt: impl Into<String>,
+    system_prompt: Option<String>,
+    attachments: Vec<acc_core::command::Attachment>,
+    ask_for_plan: bool,
+    use_worktree: bool,
+    worktree_base: Option<String>,
+    worktree_fetch: bool,
+    verify: Option<String>,
+    concurrency: usize,
+) -> Node {
+    let prompt = prompt.into();
+    let branches: Vec<Node> = competitors
+        .into_iter()
+        .map(|c| {
+            let mut b = Node::agent(c.id, c.harness)
+                .prompt(prompt.clone())
+                .attachments(attachments.clone())
+                .ask_for_plan(ask_for_plan)
+                .verify_fatal(false);
+            if let Some(m) = c.model {
+                b = b.model(m);
+            }
+            if let Some(p) = c.permission {
+                b = b.permission(p);
+            }
+            if let Some(a) = c.agent {
+                b = b.agent_persona(a);
+            }
+            if let Some(acc) = c.account {
+                b = b.account(acc);
+            }
+            if let Some(l) = c.launcher {
+                b = b.launcher(l);
+            }
+            if let Some(sys) = system_prompt.clone() {
+                b = b.system_prompt(sys);
+            }
+            if use_worktree {
+                b = b.isolated_worktree_with(c.worktree_name, worktree_base.clone(), None, worktree_fetch);
+            }
+            if let Some(v) = verify.clone() {
+                b = b.verify(v);
+            }
+            if let Some(dir) = c.artifact_dir {
+                b = b.artifact_dir(dir);
+            }
+            for (k, v) in c.verify_env {
+                b = b.verify_env(k, v);
+            }
+            for (k, v) in c.labels {
+                b = b.label(k, v);
+            }
+            b.build()
+        })
+        .collect();
+
+    Node::parallel(id, branches)
+        .max_concurrency(concurrency.max(1))
+        .fail_fast(false)
+        .build()
+}

@@ -3,12 +3,29 @@
 use std::collections::BTreeMap;
 
 use acc_core::Harness;
-use acc_flow::presets::plan_decompose_swarm;
+use acc_flow::presets::{RaceCompetitor, plan_decompose_swarm, race as race_node};
 use acc_flow::{
     Action, ConflictPolicy, FlowEngine, FlowStatus, MergeStrategy, Node, NodeStatus, TaskOutcome, TaskResult,
-    Workflow, WorktreeRef,
+    VerifyReport, Workflow, WorktreeRef,
 };
 use serde_json::json;
+
+fn completed_agent(
+    text: impl Into<String>,
+    session_id: Option<&str>,
+    worktree: Option<WorktreeRef>,
+) -> TaskOutcome {
+    TaskOutcome::AgentCompleted {
+        text: text.into(),
+        session_id: session_id.map(str::to_owned),
+        resolved_model: None,
+        turns: 1,
+        worktree,
+        diff: None,
+        verify: None,
+        usage: None,
+    }
+}
 
 #[test]
 fn plan_decompose_swarm_full_lifecycle() {
@@ -38,12 +55,11 @@ fn plan_decompose_swarm_full_lifecycle() {
     engine
         .complete(TaskResult {
             task_id: plan_task.task_id.clone(),
-            outcome: TaskOutcome::AgentCompleted {
-                text: "1. Add PKCE verifier\n2. Update token endpoint\n3. Add integration tests".to_owned(),
-                session_id: Some("s-plan".to_owned()),
-                worktree: None,
-                usage: None,
-            },
+            outcome: completed_agent(
+                "1. Add PKCE verifier\n2. Update token endpoint\n3. Add integration tests",
+                Some("s-plan"),
+                None,
+            ),
         })
         .expect("complete plan");
 
@@ -61,12 +77,11 @@ fn plan_decompose_swarm_full_lifecycle() {
     engine
         .complete(TaskResult {
             task_id: decomp_task.task_id.clone(),
-            outcome: TaskOutcome::AgentCompleted {
-                text: "Here are the subtasks:\n```json\n{\n  \"subtasks\": [\n    {\"id\": \"pkce\", \"title\": \"PKCE helper\", \"files\": [\"src/pkce.rs\"], \"prompt\": \"Implement S256 verifier\"},\n    {\"id\": \"token\", \"title\": \"Token exchange\", \"files\": [\"src/token.rs\"], \"prompt\": \"Send code_verifier\"},\n    {\"id\": \"tests\", \"title\": \"Tests\", \"files\": [\"tests/pkce.rs\"], \"prompt\": \"Add PKCE tests\"}\n  ]\n}\n```".to_owned(),
-                session_id: Some("s-decomp".to_owned()),
-                worktree: None,
-                usage: None,
-            },
+            outcome: completed_agent(
+                "Here are the subtasks:\n```json\n{\n  \"subtasks\": [\n    {\"id\": \"pkce\", \"title\": \"PKCE helper\", \"files\": [\"src/pkce.rs\"], \"prompt\": \"Implement S256 verifier\"},\n    {\"id\": \"token\", \"title\": \"Token exchange\", \"files\": [\"src/token.rs\"], \"prompt\": \"Send code_verifier\"},\n    {\"id\": \"tests\", \"title\": \"Tests\", \"files\": [\"tests/pkce.rs\"], \"prompt\": \"Add PKCE tests\"}\n  ]\n}\n```",
+                Some("s-decomp"),
+                None,
+            ),
         })
         .expect("complete decompose");
 
@@ -114,16 +129,15 @@ fn plan_decompose_swarm_full_lifecycle() {
         engine
             .complete(TaskResult {
                 task_id: w.task_id.clone(),
-                outcome: TaskOutcome::AgentCompleted {
-                    text: format!("Implemented subtask {idx}"),
-                    session_id: Some(format!("s-w-{idx}")),
-                    worktree: Some(WorktreeRef {
+                outcome: completed_agent(
+                    format!("Implemented subtask {idx}"),
+                    Some(&format!("s-w-{idx}")),
+                    Some(WorktreeRef {
                         name: wt_plan.name.clone(),
                         branch: format!("acc/{}", wt_plan.name),
                         cwd: Some(format!("/tmp/wt/{}", wt_plan.name)),
                     }),
-                    usage: None,
-                },
+                ),
             })
             .expect("complete worker");
     }
@@ -161,12 +175,7 @@ fn plan_decompose_swarm_full_lifecycle() {
     engine
         .complete(TaskResult {
             task_id: review.task_id.clone(),
-            outcome: TaskOutcome::AgentCompleted {
-                text: "LGTM — all 3 subtasks integrated cleanly.".to_owned(),
-                session_id: Some("s-rev".to_owned()),
-                worktree: None,
-                usage: None,
-            },
+            outcome: completed_agent("LGTM — all 3 subtasks integrated cleanly.", Some("s-rev"), None),
         })
         .expect("complete review");
 
@@ -204,16 +213,15 @@ fn retry_feeds_error_and_reuses_isolated_worktree() {
     engine
         .complete(TaskResult {
             task_id: a1.task_id.clone(),
-            outcome: TaskOutcome::AgentCompleted {
-                text: "not json at all".to_owned(),
-                session_id: None,
-                worktree: Some(WorktreeRef {
+            outcome: completed_agent(
+                "not json at all",
+                None,
+                Some(WorktreeRef {
                     name: wt1.name.clone(),
                     branch: format!("acc/{}", wt1.name),
                     cwd: Some("/tmp/wt1".to_owned()),
                 }),
-                usage: None,
-            },
+            ),
         })
         .expect("complete attempt 1");
 
@@ -230,12 +238,7 @@ fn retry_feeds_error_and_reuses_isolated_worktree() {
     engine
         .complete(TaskResult {
             task_id: a2.task_id.clone(),
-            outcome: TaskOutcome::AgentCompleted {
-                text: r#"{"ok": true}"#.to_owned(),
-                session_id: None,
-                worktree: None,
-                usage: None,
-            },
+            outcome: completed_agent(r#"{"ok": true}"#, None, None),
         })
         .expect("complete attempt 2");
 
@@ -291,16 +294,15 @@ fn map_respects_concurrency_and_composes_nested_sequence() {
     engine
         .complete(TaskResult {
             task_id: w0.task_id.clone(),
-            outcome: TaskOutcome::AgentCompleted {
-                text: "done a".to_owned(),
-                session_id: None,
-                worktree: Some(WorktreeRef {
+            outcome: completed_agent(
+                "done a",
+                None,
+                Some(WorktreeRef {
                     name: wt0.name.clone(),
                     branch: format!("acc/{}", wt0.name),
                     cwd: Some("/tmp/wt0".to_owned()),
                 }),
-                usage: None,
-            },
+            ),
         })
         .expect("complete w0");
 
@@ -339,16 +341,15 @@ fn map_respects_concurrency_and_composes_nested_sequence() {
         engine
             .complete(TaskResult {
                 task_id: w.task_id.clone(),
-                outcome: TaskOutcome::AgentCompleted {
-                    text: format!("done {tag}"),
-                    session_id: None,
-                    worktree: Some(WorktreeRef {
+                outcome: completed_agent(
+                    format!("done {tag}"),
+                    None,
+                    Some(WorktreeRef {
                         name: wt_name.clone(),
                         branch: format!("acc/{wt_name}"),
                         cwd: Some(format!("/tmp/{wt_name}")),
                     }),
-                    usage: None,
-                },
+                ),
             })
             .expect("complete agent");
     }
@@ -392,6 +393,131 @@ fn map_respects_concurrency_and_composes_nested_sequence() {
     assert!(engine.poll().is_empty());
     assert_eq!(engine.status(), FlowStatus::Completed);
     assert!(engine.traces().iter().all(|t| t.status == NodeStatus::Completed));
+}
+
+#[test]
+fn race_node_composes_inside_plan_race_judge_pipeline() {
+    let competitors = vec![
+        RaceCompetitor {
+            id: "codex-a".into(),
+            harness: Harness::Codex,
+            model: Some("gpt-5".into()),
+            permission: None,
+            agent: None,
+            account: None,
+            launcher: None,
+            worktree_name: Some("wt-codex-a".into()),
+            artifact_dir: None,
+            verify_env: BTreeMap::new(),
+            labels: BTreeMap::new(),
+        },
+        RaceCompetitor {
+            id: "deepseek-b".into(),
+            harness: Harness::Opencode,
+            model: Some("deepseek/deepseek-chat".into()),
+            permission: None,
+            agent: None,
+            account: None,
+            launcher: None,
+            worktree_name: Some("wt-deepseek-b".into()),
+            artifact_dir: None,
+            verify_env: BTreeMap::new(),
+            labels: BTreeMap::new(),
+        },
+    ];
+
+    let wf = Workflow::builder("plan-race-judge").root(Node::sequence(
+        "main",
+        vec![
+            Node::agent("plan", Harness::Claude).prompt("Draft plan").build(),
+            race_node(
+                "bakeoff",
+                competitors,
+                "Implement this plan:\n{{steps.plan.text}}",
+                None,
+                Vec::new(),
+                false,
+                true,
+                None,
+                false,
+                Some("cargo test".into()),
+                2,
+            ),
+            Node::agent("judge", Harness::Claude)
+                .prompt("Pick the winning solution:\n{{steps.bakeoff.text}}")
+                .build(),
+        ],
+    ));
+
+    let mut engine = FlowEngine::new("run-race-flow", wf, BTreeMap::new()).expect("engine");
+
+    // 1. Plan runs first.
+    let a = engine.poll();
+    assert_eq!(a.len(), 1);
+    let Action::RunAgent(plan) = &a[0] else {
+        panic!("expected plan");
+    };
+    engine
+        .complete(TaskResult {
+            task_id: plan.task_id.clone(),
+            outcome: completed_agent("Use trait Foo", None, None),
+        })
+        .expect("complete plan");
+
+    // 2. Embedded race fans out both competitors with rendered upstream plan & explicit worktree names.
+    let race_actions = engine.poll();
+    assert_eq!(race_actions.len(), 2);
+    for act in &race_actions {
+        let Action::RunAgent(t) = act else {
+            panic!("expected race competitor");
+        };
+        assert!(t.prompt.contains("Use trait Foo"));
+        assert!(!t.verify_fatal);
+        let wt = t.isolated_worktree.as_ref().expect("isolated wt");
+        engine
+            .complete(TaskResult {
+                task_id: t.task_id.clone(),
+                outcome: TaskOutcome::AgentCompleted {
+                    text: format!("Solution by {}", t.step_id),
+                    session_id: None,
+                    resolved_model: t.model.clone(),
+                    turns: 1,
+                    worktree: Some(WorktreeRef {
+                        name: wt.name.clone(),
+                        branch: format!("acc/{}", wt.name),
+                        cwd: None,
+                    }),
+                    diff: None,
+                    verify: Some(VerifyReport {
+                        command: "cargo test".into(),
+                        passed: t.step_id == "codex-a",
+                        exit_code: Some(if t.step_id == "codex-a" { 0 } else { 1 }),
+                        ..VerifyReport::default()
+                    }),
+                    usage: None,
+                },
+            })
+            .expect("complete competitor");
+    }
+
+    // 3. Judge receives both solutions from the embedded race.
+    let judge_actions = engine.poll();
+    assert_eq!(judge_actions.len(), 1);
+    let Action::RunAgent(judge) = &judge_actions[0] else {
+        panic!("expected judge");
+    };
+    assert!(judge.prompt.contains("Solution by codex-a"));
+    assert!(judge.prompt.contains("Solution by deepseek-b"));
+
+    engine
+        .complete(TaskResult {
+            task_id: judge.task_id.clone(),
+            outcome: completed_agent("Winner: codex-a", None, None),
+        })
+        .expect("complete judge");
+
+    assert!(engine.poll().is_empty());
+    assert_eq!(engine.status(), FlowStatus::Completed);
 }
 
 #[test]
