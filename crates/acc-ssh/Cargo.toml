@@ -15,6 +15,7 @@ acc-core = { workspace = true, default-features = false }
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
 # Randomness for `generate_key`; russh already depends on it.
 rand = "0.10"
+serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 # `SshConfig::proxy`: the SSH connection through a SOCKS5 proxy (tailscaled's userspace one).
@@ -25,7 +26,7 @@ default = ["drivers"]
 # `Session`: drive a harness over SSH. Off, the crate is `Host` and
 # `Detached` alone: run scripts and follow logs, for embedders that use
 # acc-core's host side only.
-drivers = ["acc-core/drivers"]
+drivers = ["acc-core/drivers", "dep:serde_json"]
 # `Host::local`: this machine's sessions, with `sh` instead of SSH.
 local = ["tokio/process"]
 

@@ -7,31 +7,49 @@
 //! use acc_core::Harness;
 //! use acc_flow::{MergeStrategy, Node, Workflow};
 //!
+//! let worker = Node::worktree(
+//!     "worker_wt",
+//!     Node::retry(
+//!         "worker_retry",
+//!         1,
+//!         Node::sequence(
+//!             "worker_seq",
+//!             vec![
+//!                 Node::agent("worker", Harness::Opencode)
+//!                     .model("deepseek/deepseek-chat")
+//!                     .prompt("Implement subtask {{item.title}}:\n{{item.prompt}}")
+//!                     .build(),
+//!                 Node::shell("verify", "cargo test").build(),
+//!             ],
+//!         ),
+//!     ),
+//! )
+//! .build();
+//!
 //! let flow = Workflow::builder("plan-decompose-swarm")
 //!     .required_input("task", "Feature or fix to implement")
-//!     .root(Node::sequence("pipeline", vec![
-//!         Node::agent("plan", Harness::Claude)
-//!             .model("claude-opus-4-6")
-//!             .prompt("Create a concrete engineering plan for:\n{{inputs.task}}")
-//!             .build(),
-//!         Node::agent("subtasks", Harness::Antigravity)
-//!             .model("gemini-3-pro")
-//!             .prompt("Break this plan into JSON subtasks `{\"subtasks\":[{\"id\",\"title\",\"prompt\"}]}`:\n{{steps.plan.text}}")
-//!             .expect_json()
-//!             .build(),
-//!         Node::map("swarm", "steps.subtasks.json.subtasks",
-//!             Node::agent("worker", Harness::Opencode)
-//!                 .model("deepseek/deepseek-chat")
-//!                 .isolated_worktree()
-//!                 .prompt("Implement subtask {{item.title}}:\n{{item.prompt}}")
-//!                 .verify("cargo test")
-//!                 .max_retries(1)
+//!     .root(Node::sequence(
+//!         "pipeline",
+//!         vec![
+//!             Node::agent("plan", Harness::Claude)
+//!                 .model("claude-opus-4-6")
+//!                 .prompt("Create a concrete engineering plan for:\n{{inputs.task}}")
 //!                 .build(),
-//!         )
-//!         .max_concurrency(4)
-//!         .merge(MergeStrategy::Squash)
-//!         .build(),
-//!     ]));
+//!             Node::retry(
+//!                 "subtasks_retry",
+//!                 1,
+//!                 Node::agent("subtasks", Harness::Antigravity)
+//!                     .model("gemini-3-pro")
+//!                     .prompt("Break this plan into JSON subtasks `{\"subtasks\":[{\"id\",\"title\",\"prompt\"}]}`:\n{{steps.plan.text}}")
+//!                     .expect_json()
+//!                     .build(),
+//!             ),
+//!             Node::map("swarm", "steps.subtasks.json.subtasks", worker)
+//!                 .max_concurrency(4)
+//!                 .merge(MergeStrategy::Squash)
+//!                 .build(),
+//!         ],
+//!     ));
 //!
 //! assert!(flow.validate().is_ok());
 //! ```
@@ -48,7 +66,7 @@ use serde_json::Value;
 
 use crate::spec::{
     AgentDefaults, AgentSpec, ConflictPolicy, GateSpec, InputSpec, MapSpec, MergeStrategy, Node,
-    OutputFormat, ParallelSpec, SCHEMA_VERSION, SequenceSpec, ShellSpec, Workflow, WorktreeMode,
+    OutputFormat, ParallelSpec, RetrySpec, SCHEMA_VERSION, SequenceSpec, ShellSpec, Workflow, WorktreeSpec,
 };
 
 impl Workflow {
@@ -168,12 +186,6 @@ impl AgentDefaults {
     }
 
     #[must_use]
-    pub fn verify_timeout_secs(mut self, secs: u64) -> Self {
-        self.verify_timeout_secs = Some(secs);
-        self
-    }
-
-    #[must_use]
     pub fn worktree_base(mut self, base: impl Into<String>) -> Self {
         self.worktree_base = Some(base.into());
         self
@@ -206,14 +218,7 @@ impl Node {
                 policy: None,
                 spend_cap: None,
                 ask_for_plan: false,
-                worktree: WorktreeMode::Inherit,
                 output: OutputFormat::Text,
-                verify: None,
-                verify_timeout_secs: None,
-                verify_fatal: true,
-                verify_env: BTreeMap::new(),
-                artifact_dir: None,
-                max_retries: 0,
                 timeout_secs: None,
                 labels: BTreeMap::new(),
             },
@@ -226,11 +231,35 @@ impl Node {
             spec: ShellSpec {
                 id: id.into(),
                 command: command.into(),
+                env: BTreeMap::new(),
                 output: OutputFormat::Text,
                 timeout_secs: None,
                 allow_failure: false,
             },
         }
+    }
+
+    /// Wraps any `body` node in an isolated git worktree (captures diff on completion).
+    pub fn worktree(id: impl Into<String>, body: Node) -> WorktreeBuilder {
+        WorktreeBuilder {
+            spec: WorktreeSpec {
+                id: id.into(),
+                name: None,
+                base: None,
+                branch: None,
+                fetch: false,
+                body: Box::new(body),
+            },
+        }
+    }
+
+    /// Wraps any `body` node with up to `max_retries` automatic retries on failure.
+    pub fn retry(id: impl Into<String>, max_retries: u32, body: Node) -> Node {
+        Node::Retry(RetrySpec {
+            id: id.into(),
+            max_retries,
+            body: Box::new(body),
+        })
     }
 
     /// Sequential composition: runs `steps` in order.
@@ -362,77 +391,10 @@ impl AgentBuilder {
         self
     }
 
-    /// Run this agent in an isolated git worktree branched from the default base.
-    #[must_use]
-    pub fn isolated_worktree(mut self) -> Self {
-        self.spec.worktree = WorktreeMode::Isolated {
-            name: None,
-            base: None,
-            branch: None,
-            fetch: false,
-        };
-        self
-    }
-
-    /// Run this agent in an isolated git worktree with explicit options.
-    #[must_use]
-    pub fn isolated_worktree_with(
-        mut self,
-        name: Option<String>,
-        base: Option<String>,
-        branch: Option<String>,
-        fetch: bool,
-    ) -> Self {
-        self.spec.worktree = WorktreeMode::Isolated {
-            name,
-            base,
-            branch,
-            fetch,
-        };
-        self
-    }
-
     /// Require and extract valid JSON from the agent's response.
     #[must_use]
     pub fn expect_json(mut self) -> Self {
         self.spec.output = OutputFormat::Json;
-        self
-    }
-
-    /// Run a shell verification command after the agent finishes.
-    #[must_use]
-    pub fn verify(mut self, command: impl Into<String>) -> Self {
-        self.spec.verify = Some(command.into());
-        self
-    }
-
-    #[must_use]
-    pub fn verify_timeout_secs(mut self, secs: u64) -> Self {
-        self.spec.verify_timeout_secs = Some(secs);
-        self
-    }
-
-    #[must_use]
-    pub fn verify_fatal(mut self, fatal: bool) -> Self {
-        self.spec.verify_fatal = fatal;
-        self
-    }
-
-    #[must_use]
-    pub fn verify_env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-        self.spec.verify_env.insert(k.into(), v.into());
-        self
-    }
-
-    #[must_use]
-    pub fn artifact_dir(mut self, dir: impl Into<String>) -> Self {
-        self.spec.artifact_dir = Some(dir.into());
-        self
-    }
-
-    #[must_use]
-    pub fn max_retries(mut self, retries: u32) -> Self {
-        self.spec.max_retries = retries;
         self
     }
 
@@ -461,6 +423,12 @@ pub struct ShellBuilder {
 
 impl ShellBuilder {
     #[must_use]
+    pub fn env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+        self.spec.env.insert(k.into(), v.into());
+        self
+    }
+
+    #[must_use]
     pub fn expect_json(mut self) -> Self {
         self.spec.output = OutputFormat::Json;
         self
@@ -480,6 +448,42 @@ impl ShellBuilder {
 
     pub fn build(self) -> Node {
         Node::Shell(self.spec)
+    }
+}
+
+/// Fluent builder for [`Node::Worktree`].
+#[derive(Debug, Clone)]
+pub struct WorktreeBuilder {
+    spec: WorktreeSpec,
+}
+
+impl WorktreeBuilder {
+    #[must_use]
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.spec.name = Some(name.into());
+        self
+    }
+
+    #[must_use]
+    pub fn base(mut self, base: impl Into<String>) -> Self {
+        self.spec.base = Some(base.into());
+        self
+    }
+
+    #[must_use]
+    pub fn branch(mut self, branch: impl Into<String>) -> Self {
+        self.spec.branch = Some(branch.into());
+        self
+    }
+
+    #[must_use]
+    pub fn fetch(mut self, fetch: bool) -> Self {
+        self.spec.fetch = fetch;
+        self
+    }
+
+    pub fn build(self) -> Node {
+        Node::Worktree(self.spec)
     }
 }
 

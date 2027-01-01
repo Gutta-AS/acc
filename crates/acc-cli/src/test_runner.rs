@@ -37,7 +37,7 @@ use tokio::net::TcpListener;
 
 use crate::doctor::probe_harnesses;
 use crate::host::{HostArgs, Target, new_session_id, now_ms, parse_harness, parse_kv, short_name};
-use crate::session_rt::{ManagedSession, PollResult, WireRecorder};
+use acc_ssh::{ManagedSession, PollResult, WireRecorder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Tier {

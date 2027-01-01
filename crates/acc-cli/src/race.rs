@@ -16,15 +16,16 @@ use std::process::ExitCode;
 use acc_core::event::Usage;
 use acc_core::harness::Launcher;
 use acc_core::policy::Policy;
-use acc_core::sandbox::{Preset, Sandbox};
-use acc_core::session::{SpendCap, SpendUnit};
+use acc_core::sandbox::Sandbox;
+use acc_core::session::SpendCap;
 use acc_flow::presets::{RaceCompetitor, race as race_node};
 use acc_flow::runner::{FlowRunner, GateDecision, RunnerConfig, RunnerEvent};
-use acc_flow::{AgentDefaults, AgentFailureKind, FlowEngine, TaskOutcome, VerifyReport, Workflow, template};
+use acc_flow::{AgentDefaults, AgentFailureKind, FlowEngine, TaskOutcome, Workflow, template};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 
 use crate::host::{HostArgs, Target, now_ms, parse_harness, parse_kv, read_image_attachment, short_name};
+use crate::launch_args::{load_policy, parse_sandbox, parse_spend_cap};
 
 const RACE_SCHEMA_VERSION: u32 = 1;
 const SLOT_LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -430,7 +431,7 @@ fn cmd_run(args: RaceRunArgs) -> Result<ExitCode, String> {
     }
 
     let policy = load_policy(args.policy.as_deref(), args.policy_file.as_deref())?;
-    let sandbox = build_sandbox(
+    let sandbox = parse_sandbox(
         args.sandbox.as_deref(),
         &args.sandbox_write,
         &args.sandbox_hide,
@@ -721,6 +722,13 @@ fn cmd_discard(args: RaceDiscardArgs) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[derive(Debug, Clone, Copy)]
+enum RaceStepRole {
+    Worktree(usize),
+    Agent(usize),
+    Verify(usize),
+}
+
 fn execute_batch(
     target: &Target,
     out_dir: &Path,
@@ -733,7 +741,8 @@ fn execute_batch(
         attachments.push(read_image_attachment(img)?);
     }
 
-    let mut id_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut step_roles: BTreeMap<String, RaceStepRole> = BTreeMap::new();
+    let mut artifact_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut competitors = Vec::with_capacity(indices.len());
     for idx in indices {
         let cand = &manifest.candidates[idx];
@@ -762,7 +771,15 @@ fn execute_batch(
         verify_env.insert("ACC_RACE_WORKTREE".into(), wt_name.clone().unwrap_or_default());
         verify_env.insert("ACC_RACE_OUT".into(), cand_dir.to_string_lossy().into_owned());
 
-        id_to_idx.insert(cand.id.clone(), idx);
+        let wt_step_id = format!("{}__wt", cand.id);
+        let verify_step_id = format!("{}__verify", cand.id);
+        step_roles.insert(cand.id.clone(), RaceStepRole::Agent(idx));
+        step_roles.insert(wt_step_id.clone(), RaceStepRole::Worktree(idx));
+        step_roles.insert(verify_step_id.clone(), RaceStepRole::Verify(idx));
+        artifact_dirs.insert(cand.id.clone(), cand_dir.clone());
+        artifact_dirs.insert(wt_step_id, cand_dir.clone());
+        artifact_dirs.insert(verify_step_id, cand_dir);
+
         competitors.push(RaceCompetitor {
             id: cand.id.clone(),
             harness,
@@ -772,7 +789,6 @@ fn execute_batch(
             account: cand.account.clone(),
             launcher,
             worktree_name: wt_name,
-            artifact_dir: Some(cand_dir.to_string_lossy().into_owned()),
             verify_env,
             labels,
         });
@@ -780,7 +796,6 @@ fn execute_batch(
 
     let mut defaults = AgentDefaults::default()
         .timeout_secs(manifest.timeout_sec)
-        .verify_timeout_secs(manifest.verify_timeout_sec)
         .require_sandbox(manifest.require_sandbox)
         .worktree_fetch(manifest.worktree_fetch);
     if let Some(sb) = manifest.sandbox.clone() {
@@ -798,6 +813,10 @@ fn execute_batch(
 
     // Escape literal `{{` so arbitrary code prompts passed to `acc race` are
     // never misinterpreted as flow template expressions.
+    let verify = manifest
+        .verify_cmd
+        .as_deref()
+        .map(|cmd| (template::escape_literal(cmd), manifest.verify_timeout_sec));
     let root = race_node(
         "race",
         competitors,
@@ -808,7 +827,7 @@ fn execute_batch(
         manifest.use_worktree,
         manifest.worktree_base.clone(),
         manifest.worktree_fetch,
-        manifest.verify_cmd.as_deref().map(template::escape_literal),
+        verify,
         manifest.concurrency.max(1),
     );
 
@@ -817,6 +836,7 @@ fn execute_batch(
 
     let mut cfg = RunnerConfig::new(&manifest.cwd);
     cfg.out_dir = Some(out_dir.to_path_buf());
+    cfg.artifact_dirs = artifact_dirs;
     cfg.write_report = false;
     cfg.record_wire = true;
     cfg.keep_sessions = manifest.keep_sessions;
@@ -825,6 +845,8 @@ fn execute_batch(
 
     let blind = manifest.blind;
     let timeout_sec = manifest.timeout_sec;
+    let use_worktree = manifest.use_worktree;
+    let has_verify = manifest.verify_cmd.is_some();
 
     target
         .block_on(FlowRunner::run(
@@ -832,8 +854,13 @@ fn execute_batch(
             target.host().clone(),
             cfg,
             |ev| match ev {
-                RunnerEvent::ActionDispatched { step_id, .. } => {
-                    let Some(&idx) = id_to_idx.get(&step_id) else {
+                RunnerEvent::ActionDispatched { step_id, kind, .. } => {
+                    let start_idx = match step_roles.get(&step_id) {
+                        Some(RaceStepRole::Worktree(idx)) if kind == "worktree" => Some(*idx),
+                        Some(RaceStepRole::Agent(idx)) if !use_worktree => Some(*idx),
+                        _ => None,
+                    };
+                    let Some(idx) = start_idx else {
                         return;
                     };
                     manifest.candidates[idx].status = CandidateStatus::Running;
@@ -851,15 +878,118 @@ fn execute_batch(
                     outcome,
                     ..
                 } => {
-                    let Some(&idx) = id_to_idx.get(&step_id) else {
+                    let (Some(&role), Some(out)) = (step_roles.get(&step_id), outcome) else {
                         return;
                     };
-                    let c = &mut manifest.candidates[idx];
-                    c.wall_clock_ms = wall_ms;
-                    if let Some(out) = outcome {
-                        apply_flow_outcome(c, *out, failure_kind, error);
-                    }
-                    if print_progress {
+                    let (idx, print_done) = match (role, *out) {
+                        (RaceStepRole::Worktree(idx), TaskOutcome::WorktreePrepared { worktree }) => {
+                            let c = &mut manifest.candidates[idx];
+                            c.worktree = Some(worktree.name);
+                            c.worktree_dir = worktree.cwd;
+                            c.branch = Some(worktree.branch);
+                            (idx, false)
+                        }
+                        (RaceStepRole::Worktree(idx), TaskOutcome::WorktreeFailed { error }) => {
+                            let c = &mut manifest.candidates[idx];
+                            c.status = CandidateStatus::Failed;
+                            c.error = Some(error);
+                            (idx, true)
+                        }
+                        (RaceStepRole::Worktree(idx), TaskOutcome::DiffCaptured { diff }) => {
+                            let c = &mut manifest.candidates[idx];
+                            if let Some(d) = diff {
+                                c.diff_files = d.files;
+                                c.diff_added = d.added;
+                                c.diff_removed = d.removed;
+                                c.diff_path = d.path;
+                            }
+                            (idx, true)
+                        }
+                        (
+                            RaceStepRole::Agent(idx),
+                            TaskOutcome::AgentCompleted {
+                                session_id,
+                                resolved_model,
+                                turns,
+                                duration_ms,
+                                usage,
+                                ..
+                            },
+                        ) => {
+                            let c = &mut manifest.candidates[idx];
+                            c.status = CandidateStatus::Done;
+                            c.wall_clock_ms = duration_ms.max(wall_ms);
+                            c.session_id = session_id;
+                            c.resolved_model = resolved_model;
+                            c.turns = turns;
+                            c.usage = usage;
+                            c.error = None;
+                            (idx, !use_worktree && !has_verify)
+                        }
+                        (
+                            RaceStepRole::Agent(idx),
+                            TaskOutcome::AgentFailed {
+                                error: err,
+                                kind,
+                                session_id,
+                                resolved_model,
+                                turns,
+                                duration_ms,
+                                usage,
+                            },
+                        ) => {
+                            let c = &mut manifest.candidates[idx];
+                            let effective = failure_kind.unwrap_or(kind);
+                            c.status = match effective {
+                                AgentFailureKind::AuthRequired => CandidateStatus::AuthRequired,
+                                AgentFailureKind::TimedOut => CandidateStatus::TimedOut,
+                                AgentFailureKind::Error => CandidateStatus::Failed,
+                            };
+                            c.wall_clock_ms = duration_ms.max(wall_ms);
+                            c.session_id = session_id;
+                            c.resolved_model = resolved_model;
+                            c.turns = turns;
+                            c.usage = usage;
+                            c.error = Some(err);
+                            (idx, !use_worktree)
+                        }
+                        (
+                            RaceStepRole::Verify(idx),
+                            TaskOutcome::ShellCompleted {
+                                exit_code,
+                                timed_out,
+                                duration_ms,
+                                stdout_path,
+                                stderr_path,
+                                ..
+                            },
+                        ) => {
+                            let c = &mut manifest.candidates[idx];
+                            c.verify = Some(VerifyResult {
+                                exit_code,
+                                passed: exit_code == Some(0) && !timed_out,
+                                timed_out,
+                                duration_ms,
+                                stdout_path: stdout_path.unwrap_or_default(),
+                                stderr_path: stderr_path.unwrap_or_default(),
+                            });
+                            (idx, !use_worktree)
+                        }
+                        (
+                            RaceStepRole::Worktree(idx)
+                            | RaceStepRole::Agent(idx)
+                            | RaceStepRole::Verify(idx),
+                            _,
+                        ) => {
+                            let c = &mut manifest.candidates[idx];
+                            c.status = CandidateStatus::Failed;
+                            c.error = error;
+                            (idx, !use_worktree)
+                        }
+                    };
+
+                    if print_done && print_progress {
+                        let c = &manifest.candidates[idx];
                         let name = candidate_display_name(c, blind);
                         eprintln!("  [{name}] {}", format_candidate_summary(c, blind, timeout_sec));
                     }
@@ -928,95 +1058,6 @@ fn format_candidate_summary(c: &RaceCandidate, blind: bool, timeout_sec: u64) ->
                 format!("failed: {}", c.error.as_deref().unwrap_or("unknown error"))
             }
         }
-    }
-}
-
-fn apply_flow_outcome(
-    c: &mut RaceCandidate,
-    outcome: TaskOutcome,
-    failure_kind: Option<AgentFailureKind>,
-    fallback_error: Option<String>,
-) {
-    match outcome {
-        TaskOutcome::AgentCompleted {
-            session_id,
-            resolved_model,
-            turns,
-            worktree,
-            diff,
-            verify,
-            usage,
-            ..
-        } => {
-            c.status = CandidateStatus::Done;
-            c.session_id = session_id;
-            c.resolved_model = resolved_model;
-            c.turns = turns;
-            c.usage = usage;
-            if let Some(wt) = worktree {
-                c.worktree = Some(wt.name);
-                c.worktree_dir = wt.cwd;
-                c.branch = Some(wt.branch);
-            }
-            if let Some(d) = diff {
-                c.diff_files = d.files;
-                c.diff_added = d.added;
-                c.diff_removed = d.removed;
-                c.diff_path = d.path;
-            }
-            c.verify = verify.map(verify_report_to_result);
-            c.error = None;
-        }
-        TaskOutcome::AgentFailed {
-            error,
-            kind,
-            session_id,
-            resolved_model,
-            turns,
-            worktree,
-            diff,
-            verify,
-            usage,
-        } => {
-            let effective = failure_kind.unwrap_or(kind);
-            c.status = match effective {
-                AgentFailureKind::AuthRequired => CandidateStatus::AuthRequired,
-                AgentFailureKind::TimedOut => CandidateStatus::TimedOut,
-                AgentFailureKind::VerifyFailed | AgentFailureKind::Error => CandidateStatus::Failed,
-            };
-            c.session_id = session_id;
-            c.resolved_model = resolved_model;
-            c.turns = turns;
-            c.usage = usage;
-            if let Some(wt) = worktree {
-                c.worktree = Some(wt.name);
-                c.worktree_dir = wt.cwd;
-                c.branch = Some(wt.branch);
-            }
-            if let Some(d) = diff {
-                c.diff_files = d.files;
-                c.diff_added = d.added;
-                c.diff_removed = d.removed;
-                c.diff_path = d.path;
-            }
-            c.verify = verify.map(verify_report_to_result);
-            c.error = Some(error);
-        }
-        _ => {
-            c.status = CandidateStatus::Failed;
-            c.error = fallback_error;
-        }
-    }
-}
-
-fn verify_report_to_result(v: VerifyReport) -> VerifyResult {
-    VerifyResult {
-        exit_code: v.exit_code,
-        passed: v.passed,
-        timed_out: v.timed_out,
-        duration_ms: v.duration_ms,
-        stdout_path: v.stdout_path.unwrap_or_default(),
-        stderr_path: v.stderr_path.unwrap_or_default(),
     }
 }
 
@@ -1404,74 +1445,6 @@ fn truncate(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
     out.push('…');
     out
-}
-
-fn load_policy(inline: Option<&str>, file: Option<&str>) -> Result<Option<Policy>, String> {
-    match (inline, file) {
-        (Some(_), Some(_)) => Err("pass either --policy or --policy-file, not both".into()),
-        (Some(raw), None) => serde_json::from_str(raw)
-            .map(Some)
-            .map_err(|e| format!("invalid --policy JSON: {e}")),
-        (None, Some(path)) => {
-            let text = fs::read_to_string(path).map_err(|e| format!("read policy {path}: {e}"))?;
-            serde_json::from_str(&text)
-                .map(Some)
-                .map_err(|e| format!("invalid policy JSON in {path}: {e}"))
-        }
-        (None, None) => Ok(None),
-    }
-}
-
-fn build_sandbox(
-    preset_raw: Option<&str>,
-    write: &[String],
-    hide: &[String],
-    show_credentials: bool,
-    require_sandbox: bool,
-) -> Result<Option<Sandbox>, String> {
-    let on =
-        preset_raw.is_some() || !write.is_empty() || !hide.is_empty() || show_credentials || require_sandbox;
-    if !on {
-        return Ok(None);
-    }
-    let preset = match preset_raw.unwrap_or("workspace") {
-        "workspace" => Preset::Workspace,
-        "read-only" | "readonly" | "read_only" => Preset::ReadOnly,
-        other => {
-            return Err(format!(
-                "unknown sandbox preset {other:?} (expected 'workspace' or 'read-only')"
-            ));
-        }
-    };
-    Ok(Some(Sandbox {
-        preset,
-        write: write.to_vec(),
-        hide: hide.to_vec(),
-        show_credentials,
-    }))
-}
-
-fn parse_spend_cap(s: &str) -> Result<SpendCap, String> {
-    let (amt, unit) = s
-        .split_once(':')
-        .ok_or_else(|| format!("spend cap must be AMOUNT:usd or AMOUNT:credits, got {s:?}"))?;
-    let amount: f64 = amt
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid spend cap amount {amt:?}"))?;
-    if !amount.is_finite() || amount <= 0.0 {
-        return Err(format!("spend cap amount must be positive, got {amount}"));
-    }
-    let unit = match unit.trim().to_ascii_lowercase().as_str() {
-        "usd" | "dollars" | "$" => SpendUnit::Usd,
-        "credits" | "credit" => SpendUnit::Credits,
-        other => {
-            return Err(format!(
-                "unknown spend cap unit {other:?} (expected usd or credits)"
-            ));
-        }
-    };
-    Ok(SpendCap { amount, unit })
 }
 
 #[cfg(test)]

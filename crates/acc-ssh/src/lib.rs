@@ -29,12 +29,16 @@ mod error;
 mod host;
 mod keys;
 #[cfg(feature = "drivers")]
+mod managed;
+#[cfg(feature = "drivers")]
 mod session;
 
 pub use detached::{Detached, Read, Retry, list};
 pub use error::Error;
 pub use host::{AgentSocket, Auth, Host, HostKeyCheck, Output, Proxy, SshConfig, Stream, StreamMsg};
 pub use keys::{KeyPair, generate_key};
+#[cfg(feature = "drivers")]
+pub use managed::{ManagedSession, PollResult, Ready, WireRecorder};
 #[cfg(feature = "drivers")]
 pub use session::Session;
 

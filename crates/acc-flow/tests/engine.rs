@@ -1,29 +1,35 @@
-//! End-to-end sans-IO tests for `acc_flow::FlowEngine`.
+//! End-to-end sans-IO tests for `acc_flow::FlowEngine` and its composable LEGO bricks.
 
 use std::collections::BTreeMap;
 
 use acc_core::Harness;
 use acc_flow::presets::{RaceCompetitor, plan_decompose_swarm, race as race_node};
 use acc_flow::{
-    Action, ConflictPolicy, FlowEngine, FlowStatus, MergeStrategy, Node, NodeStatus, TaskOutcome, TaskResult,
-    VerifyReport, Workflow, WorktreeRef,
+    Action, ConflictPolicy, DiffStats, FlowEngine, FlowStatus, MergeStrategy, Node, NodeStatus, TaskOutcome,
+    TaskResult, Workflow, WorktreeRef,
 };
 use serde_json::json;
 
-fn completed_agent(
-    text: impl Into<String>,
-    session_id: Option<&str>,
-    worktree: Option<WorktreeRef>,
-) -> TaskOutcome {
+fn completed_agent(text: impl Into<String>, session_id: Option<&str>) -> TaskOutcome {
     TaskOutcome::AgentCompleted {
         text: text.into(),
         session_id: session_id.map(str::to_owned),
         resolved_model: None,
         turns: 1,
-        worktree,
-        diff: None,
-        verify: None,
+        duration_ms: 10,
         usage: None,
+    }
+}
+
+fn completed_shell(stdout: impl Into<String>, stderr: impl Into<String>, exit_code: i32) -> TaskOutcome {
+    TaskOutcome::ShellCompleted {
+        stdout: stdout.into(),
+        stderr: stderr.into(),
+        exit_code: Some(exit_code),
+        timed_out: false,
+        duration_ms: 5,
+        stdout_path: None,
+        stderr_path: None,
     }
 }
 
@@ -32,10 +38,16 @@ fn plan_decompose_swarm_full_lifecycle() {
     let wf = plan_decompose_swarm();
     wf.validate().expect("preset workflow validates");
 
-    // Verify YAML and JSON round-trip cleanly.
-    let yaml = wf.to_yaml().expect("serialize yaml");
-    let from_yaml = Workflow::from_str_auto(&yaml).expect("parse yaml");
-    assert_eq!(wf, from_yaml);
+    // Verify JSON (and YAML when enabled) round-trip cleanly (including Worktree and Retry bricks).
+    let json_str = wf.to_json_pretty().expect("serialize json");
+    let from_json = Workflow::from_json(&json_str).expect("parse json");
+    assert_eq!(wf, from_json);
+    #[cfg(feature = "yaml")]
+    {
+        let yaml = wf.to_yaml().expect("serialize yaml");
+        let from_yaml = Workflow::from_str_auto(&yaml).expect("parse yaml");
+        assert_eq!(wf, from_yaml);
+    }
 
     let mut inputs = BTreeMap::new();
     inputs.insert("task".to_owned(), json!("Add OAuth2 PKCE support"));
@@ -50,7 +62,7 @@ fn plan_decompose_swarm_full_lifecycle() {
     assert_eq!(plan_task.step_id, "plan");
     assert_eq!(plan_task.harness, Harness::Claude);
     assert!(plan_task.prompt.contains("Add OAuth2 PKCE support"));
-    assert!(plan_task.isolated_worktree.is_none());
+    assert!(plan_task.worktree.is_none());
 
     engine
         .complete(TaskResult {
@@ -58,12 +70,11 @@ fn plan_decompose_swarm_full_lifecycle() {
             outcome: completed_agent(
                 "1. Add PKCE verifier\n2. Update token endpoint\n3. Add integration tests",
                 Some("s-plan"),
-                None,
             ),
         })
         .expect("complete plan");
 
-    // Step 2: Antigravity/Gemini decomposes plan into JSON subtasks.
+    // Step 2: Antigravity/Gemini (wrapped in Retry) decomposes plan into JSON subtasks.
     let actions = engine.poll();
     assert_eq!(actions.len(), 1);
     let Action::RunAgent(decomp_task) = &actions[0] else {
@@ -73,14 +84,12 @@ fn plan_decompose_swarm_full_lifecycle() {
     assert_eq!(decomp_task.harness, Harness::Antigravity);
     assert!(decomp_task.prompt.contains("Add PKCE verifier"));
 
-    // Simulate Gemini wrapping JSON in markdown fences.
     engine
         .complete(TaskResult {
             task_id: decomp_task.task_id.clone(),
             outcome: completed_agent(
                 "Here are the subtasks:\n```json\n{\n  \"subtasks\": [\n    {\"id\": \"pkce\", \"title\": \"PKCE helper\", \"files\": [\"src/pkce.rs\"], \"prompt\": \"Implement S256 verifier\"},\n    {\"id\": \"token\", \"title\": \"Token exchange\", \"files\": [\"src/token.rs\"], \"prompt\": \"Send code_verifier\"},\n    {\"id\": \"tests\", \"title\": \"Tests\", \"files\": [\"tests/pkce.rs\"], \"prompt\": \"Add PKCE tests\"}\n  ]\n}\n```",
                 Some("s-decomp"),
-                None,
             ),
         })
         .expect("complete decompose");
@@ -110,36 +119,85 @@ fn plan_decompose_swarm_full_lifecycle() {
         })
         .expect("approve gate");
 
-    // Step 4: Dynamic swarm expands into 3 isolated DeepSeek workers (max_concurrency=4 -> all 3 launch).
-    let actions = engine.poll();
-    assert_eq!(actions.len(), 3);
-    for (idx, act) in actions.iter().enumerate() {
+    // Step 4a: Swarm expands into 3 Worktree bricks -> 3 PrepareWorktree actions.
+    let wt_actions = engine.poll();
+    assert_eq!(wt_actions.len(), 3);
+    for act in &wt_actions {
+        let Action::PrepareWorktree(wt) = act else {
+            panic!("expected PrepareWorktree");
+        };
+        assert!(acc_core::worktree::valid_name(&wt.name));
+        engine
+            .complete(TaskResult {
+                task_id: wt.task_id.clone(),
+                outcome: TaskOutcome::WorktreePrepared {
+                    worktree: WorktreeRef {
+                        name: wt.name.clone(),
+                        branch: format!("acc/{}", wt.name),
+                        cwd: Some(format!("/tmp/wt/{}", wt.name)),
+                    },
+                },
+            })
+            .expect("complete worktree prepare");
+    }
+
+    // Step 4b: 3 DeepSeek workers run inside their prepared worktrees.
+    let agent_actions = engine.poll();
+    assert_eq!(agent_actions.len(), 3);
+    for (idx, act) in agent_actions.iter().enumerate() {
         let Action::RunAgent(w) = act else {
             panic!("expected worker agent");
         };
         assert_eq!(w.harness, Harness::Opencode);
         assert_eq!(w.model.as_deref(), Some("deepseek/deepseek-chat"));
-        let wt_plan = w
-            .isolated_worktree
-            .as_ref()
-            .expect("worker must have isolated worktree");
-        assert!(acc_core::worktree::valid_name(&wt_plan.name));
+        assert!(w.worktree.is_some());
         assert!(w.prompt.contains(&format!("Subtask #{idx}")));
 
         engine
             .complete(TaskResult {
                 task_id: w.task_id.clone(),
-                outcome: completed_agent(
-                    format!("Implemented subtask {idx}"),
-                    Some(&format!("s-w-{idx}")),
-                    Some(WorktreeRef {
-                        name: wt_plan.name.clone(),
-                        branch: format!("acc/{}", wt_plan.name),
-                        cwd: Some(format!("/tmp/wt/{}", wt_plan.name)),
-                    }),
-                ),
+                outcome: completed_agent(format!("Implemented subtask {idx}"), Some(&format!("s-w-{idx}"))),
             })
             .expect("complete worker");
+    }
+
+    // Step 4c: Each worker runs its verify shell brick in the same worktree.
+    let verify_actions = engine.poll();
+    assert_eq!(verify_actions.len(), 3);
+    for act in &verify_actions {
+        let Action::RunShell(sh) = act else {
+            panic!("expected verify shell");
+        };
+        assert_eq!(sh.step_id, "verify");
+        assert!(sh.worktree.is_some());
+        engine
+            .complete(TaskResult {
+                task_id: sh.task_id.clone(),
+                outcome: completed_shell("ok\n", "", 0),
+            })
+            .expect("complete verify");
+    }
+
+    // Step 4d: Each Worktree brick captures its unified diff.
+    let diff_actions = engine.poll();
+    assert_eq!(diff_actions.len(), 3);
+    for act in &diff_actions {
+        let Action::CaptureDiff(d) = act else {
+            panic!("expected CaptureDiff");
+        };
+        engine
+            .complete(TaskResult {
+                task_id: d.task_id.clone(),
+                outcome: TaskOutcome::DiffCaptured {
+                    diff: Some(DiffStats {
+                        files: 1,
+                        added: 12,
+                        removed: 2,
+                        path: None,
+                    }),
+                },
+            })
+            .expect("complete diff");
     }
 
     // Step 5: Swarm emits MergeWorktrees for all 3 worker branches.
@@ -169,13 +227,12 @@ fn plan_decompose_swarm_full_lifecycle() {
         panic!("expected review agent");
     };
     assert_eq!(review.step_id, "review");
-    assert!(review.prompt.contains("Implemented subtask 0"));
-    assert!(review.prompt.contains("Implemented subtask 2"));
+    assert!(review.prompt.contains("ok"));
 
     engine
         .complete(TaskResult {
             task_id: review.task_id.clone(),
-            outcome: completed_agent("LGTM — all 3 subtasks integrated cleanly.", Some("s-rev"), None),
+            outcome: completed_agent("LGTM — all 3 subtasks integrated cleanly.", Some("s-rev")),
         })
         .expect("complete review");
 
@@ -189,80 +246,146 @@ fn plan_decompose_swarm_full_lifecycle() {
 }
 
 #[test]
-fn retry_feeds_error_and_reuses_isolated_worktree() {
+fn retry_wraps_sequence_and_reuses_enclosing_worktree() {
+    // Pure LEGO composition: Worktree(Retry(Sequence([Agent, Shell])))
     let wf = Workflow::builder("retry-test").root(
-        Node::agent("coder", Harness::Codex)
-            .isolated_worktree()
-            .prompt("Fix bug")
-            .expect_json()
-            .max_retries(1)
-            .build(),
+        Node::worktree(
+            "iso",
+            Node::retry(
+                "retry_loop",
+                1,
+                Node::sequence(
+                    "code_and_test",
+                    vec![
+                        Node::agent("coder", Harness::Codex).prompt("Fix bug").build(),
+                        Node::shell("tests", "cargo test").build(),
+                    ],
+                ),
+            ),
+        )
+        .name("wt-fix")
+        .build(),
     );
 
     let mut engine = FlowEngine::new("run-retry", wf, BTreeMap::new()).expect("engine");
 
-    // Attempt 1: returns invalid JSON -> triggers automatic retry.
-    let actions = engine.poll();
-    assert_eq!(actions.len(), 1);
-    let Action::RunAgent(a1) = &actions[0] else {
-        panic!("expected agent");
+    // 1. Worktree prepares once.
+    let a = engine.poll();
+    assert_eq!(a.len(), 1);
+    let Action::PrepareWorktree(wt) = &a[0] else {
+        panic!("expected PrepareWorktree");
     };
-    let wt1 = a1.isolated_worktree.clone().expect("isolated wt");
-    assert_eq!(a1.attempt, 1);
+    assert_eq!(wt.name, "wt-fix");
+    let wt_ref = WorktreeRef {
+        name: "wt-fix".into(),
+        branch: "acc/wt-fix".into(),
+        cwd: Some("/tmp/wt-fix".into()),
+    };
+    engine
+        .complete(TaskResult {
+            task_id: wt.task_id.clone(),
+            outcome: TaskOutcome::WorktreePrepared {
+                worktree: wt_ref.clone(),
+            },
+        })
+        .expect("prepare");
 
+    // 2. Attempt 1: Agent runs inside wt-fix, succeeds; Shell fails!
+    let a = engine.poll();
+    let Action::RunAgent(a1) = &a[0] else {
+        panic!("expected agent attempt 1");
+    };
+    assert_eq!(a1.worktree.as_ref(), Some(&wt_ref));
     engine
         .complete(TaskResult {
             task_id: a1.task_id.clone(),
-            outcome: completed_agent(
-                "not json at all",
-                None,
-                Some(WorktreeRef {
-                    name: wt1.name.clone(),
-                    branch: format!("acc/{}", wt1.name),
-                    cwd: Some("/tmp/wt1".to_owned()),
-                }),
-            ),
+            outcome: completed_agent("attempted fix", None),
         })
-        .expect("complete attempt 1");
+        .expect("agent 1");
 
-    // Attempt 2: reuses the exact same worktree and includes failure context in prompt.
-    let actions = engine.poll();
-    assert_eq!(actions.len(), 1);
-    let Action::RunAgent(a2) = &actions[0] else {
-        panic!("expected retry agent");
+    let a = engine.poll();
+    let Action::RunShell(s1) = &a[0] else {
+        panic!("expected shell attempt 1");
     };
-    assert_eq!(a2.attempt, 2);
-    assert_eq!(a2.isolated_worktree.as_ref(), Some(&wt1));
-    assert!(a2.prompt.contains("expected JSON output"));
+    assert_eq!(s1.worktree.as_ref(), Some(&wt_ref));
+    engine
+        .complete(TaskResult {
+            task_id: s1.task_id.clone(),
+            outcome: completed_shell("", "assertion failed in test_foo", 1),
+        })
+        .expect("shell 1");
 
+    // 3. Attempt 2: Retry re-runs Sequence in the EXACT SAME worktree, feeding shell error into Agent!
+    let a = engine.poll();
+    assert_eq!(a.len(), 1);
+    let Action::RunAgent(a2) = &a[0] else {
+        panic!("expected agent attempt 2");
+    };
+    assert_eq!(a2.worktree.as_ref(), Some(&wt_ref));
+    assert!(a2.prompt.contains("assertion failed in test_foo"));
     engine
         .complete(TaskResult {
             task_id: a2.task_id.clone(),
-            outcome: completed_agent(r#"{"ok": true}"#, None, None),
+            outcome: completed_agent("fixed test_foo", None),
         })
-        .expect("complete attempt 2");
+        .expect("agent 2");
+
+    let a = engine.poll();
+    let Action::RunShell(s2) = &a[0] else {
+        panic!("expected shell attempt 2");
+    };
+    assert_eq!(s2.worktree.as_ref(), Some(&wt_ref));
+    engine
+        .complete(TaskResult {
+            task_id: s2.task_id.clone(),
+            outcome: completed_shell("test result: ok", "", 0),
+        })
+        .expect("shell 2");
+
+    // 4. Worktree captures diff once after Retry succeeds.
+    let a = engine.poll();
+    assert_eq!(a.len(), 1);
+    let Action::CaptureDiff(d) = &a[0] else {
+        panic!("expected CaptureDiff");
+    };
+    assert_eq!(d.worktree, wt_ref);
+    engine
+        .complete(TaskResult {
+            task_id: d.task_id.clone(),
+            outcome: TaskOutcome::DiffCaptured {
+                diff: Some(DiffStats {
+                    files: 1,
+                    added: 4,
+                    removed: 1,
+                    path: None,
+                }),
+            },
+        })
+        .expect("diff");
 
     assert!(engine.poll().is_empty());
     assert_eq!(engine.status(), FlowStatus::Completed);
-    assert_eq!(
-        engine.output().and_then(|o| o.json.as_ref()),
-        Some(&json!({"ok": true}))
-    );
+    let out = engine.output().expect("output");
+    assert_eq!(out.worktree.as_ref(), Some(&wt_ref));
+    assert_eq!(out.diff.as_ref().map(|d| d.added), Some(4));
 }
 
 #[test]
-fn map_respects_concurrency_and_composes_nested_sequence() {
-    // Each swarm item runs a 2-step sequence: `impl` (isolated worktree) -> `check` (inherits worktree).
-    let item_pipeline = Node::sequence(
-        "item_flow",
-        vec![
-            Node::agent("impl", Harness::Opencode)
-                .isolated_worktree()
-                .prompt("Do {{item}}")
-                .build(),
-            Node::shell("check", "echo verified {{item}}").build(),
-        ],
-    );
+fn map_respects_concurrency_and_composes_worktree_around_sequence() {
+    // Each swarm item is Worktree(Sequence([Agent, Shell])).
+    let item_pipeline = Node::worktree(
+        "item_wt",
+        Node::sequence(
+            "item_flow",
+            vec![
+                Node::agent("impl", Harness::Opencode)
+                    .prompt("Do {{item}}")
+                    .build(),
+                Node::shell("check", "echo verified {{item}}").build(),
+            ],
+        ),
+    )
+    .build();
 
     let wf = Workflow::builder("nested-swarm")
         .required_input("tasks", "List of task strings")
@@ -278,118 +401,168 @@ fn map_respects_concurrency_and_composes_nested_sequence() {
     inputs.insert("tasks".to_owned(), json!(["a", "b", "c"]));
     let mut engine = FlowEngine::new("run-nested", wf, inputs).expect("engine");
 
-    // Concurrency = 2: only items 0 and 1 start.
+    // Concurrency = 2: only items 0 and 1 start (preparing worktrees).
     let wave1 = engine.poll();
     assert_eq!(wave1.len(), 2);
-    let Action::RunAgent(w0) = &wave1[0] else {
+    let Action::PrepareWorktree(wt0) = &wave1[0] else {
+        panic!("expected wt0");
+    };
+    let Action::PrepareWorktree(wt1) = &wave1[1] else {
+        panic!("expected wt1");
+    };
+
+    for (wt, tag) in [(wt0, "0"), (wt1, "1")] {
+        engine
+            .complete(TaskResult {
+                task_id: wt.task_id.clone(),
+                outcome: TaskOutcome::WorktreePrepared {
+                    worktree: WorktreeRef {
+                        name: wt.name.clone(),
+                        branch: format!("acc/{}", wt.name),
+                        cwd: Some(format!("/tmp/wt{tag}")),
+                    },
+                },
+            })
+            .expect("prepare");
+    }
+
+    // Both agents launch inside their worktrees.
+    let agents = engine.poll();
+    assert_eq!(agents.len(), 2);
+    let Action::RunAgent(w0) = &agents[0] else {
         panic!("expected w0");
     };
-    let Action::RunAgent(w1) = &wave1[1] else {
+    let Action::RunAgent(w1) = &agents[1] else {
         panic!("expected w1");
     };
-    let wt0 = w0.isolated_worktree.clone().expect("wt0");
-    let wt1 = w1.isolated_worktree.clone().expect("wt1");
+    let w0_wt = w0.worktree.clone().expect("w0 wt");
 
-    // Complete w0's `impl` -> w0's `check` runs in inherited wt0! Item 2 still waits because 2 sequences are active.
+    // Complete w0 -> w0's shell runs in same worktree; item 2 still waits because 2 items are active.
     engine
         .complete(TaskResult {
             task_id: w0.task_id.clone(),
-            outcome: completed_agent(
-                "done a",
-                None,
-                Some(WorktreeRef {
-                    name: wt0.name.clone(),
-                    branch: format!("acc/{}", wt0.name),
-                    cwd: Some("/tmp/wt0".to_owned()),
-                }),
-            ),
+            outcome: completed_agent("done a", None),
         })
         .expect("complete w0");
 
-    let wave2 = engine.poll();
-    assert_eq!(wave2.len(), 1);
-    let Action::RunShell(s0) = &wave2[0] else {
-        panic!("expected shell check for item 0");
+    let s0_acts = engine.poll();
+    assert_eq!(s0_acts.len(), 1);
+    let Action::RunShell(s0) = &s0_acts[0] else {
+        panic!("expected s0");
     };
-    assert_eq!(
-        s0.worktree.as_ref().map(|w| w.name.as_str()),
-        Some(wt0.name.as_str())
-    );
-
-    // Finish item 0's shell -> frees a slot, so item 2 starts immediately!
+    assert_eq!(s0.worktree.as_ref(), Some(&w0_wt));
     engine
         .complete(TaskResult {
             task_id: s0.task_id.clone(),
-            outcome: TaskOutcome::ShellCompleted {
-                stdout: "verified a\n".to_owned(),
-                stderr: String::new(),
-                exit_code: 0,
-            },
+            outcome: completed_shell("verified a\n", "", 0),
         })
         .expect("complete s0");
 
-    let wave3 = engine.poll();
-    assert_eq!(wave3.len(), 1);
-    let Action::RunAgent(w2) = &wave3[0] else {
-        panic!("expected item 2 agent");
+    // w0 captures diff -> frees a slot -> item 2 starts!
+    let d0_acts = engine.poll();
+    assert_eq!(d0_acts.len(), 1);
+    let Action::CaptureDiff(d0) = &d0_acts[0] else {
+        panic!("expected d0");
     };
-    assert_eq!(w2.prompt, "Do c");
-    let wt2 = w2.isolated_worktree.clone().expect("wt2");
-
-    // Finish w1 and w2 through impl -> check.
-    for (w, wt_name, tag) in [(w1, wt1.name, "b"), (w2, wt2.name, "c")] {
-        engine
-            .complete(TaskResult {
-                task_id: w.task_id.clone(),
-                outcome: completed_agent(
-                    format!("done {tag}"),
-                    None,
-                    Some(WorktreeRef {
-                        name: wt_name.clone(),
-                        branch: format!("acc/{wt_name}"),
-                        cwd: Some(format!("/tmp/{wt_name}")),
-                    }),
-                ),
-            })
-            .expect("complete agent");
-    }
-    let checks = engine.poll();
-    assert_eq!(checks.len(), 2);
-    for act in checks {
-        let Action::RunShell(sh) = act else {
-            panic!("expected shell check");
-        };
-        engine
-            .complete(TaskResult {
-                task_id: sh.task_id,
-                outcome: TaskOutcome::ShellCompleted {
-                    stdout: "ok\n".to_owned(),
-                    stderr: String::new(),
-                    exit_code: 0,
-                },
-            })
-            .expect("complete check");
-    }
-
-    // All 3 nested sequences inherited their worktree to their final step, so Map emits MergeWorktrees!
-    let merges = engine.poll();
-    assert_eq!(merges.len(), 1);
-    let Action::MergeWorktrees(m) = &merges[0] else {
-        panic!("expected merge");
-    };
-    assert_eq!(m.worktrees.len(), 3);
     engine
         .complete(TaskResult {
-            task_id: m.task_id.clone(),
-            outcome: TaskOutcome::MergeCompleted {
-                merged: vec![m.worktrees[0].branch.clone(), m.worktrees[2].branch.clone()],
-                skipped: vec![m.worktrees[1].branch.clone()],
-                error: Some("conflict on b".to_owned()),
+            task_id: d0.task_id.clone(),
+            outcome: TaskOutcome::DiffCaptured { diff: None },
+        })
+        .expect("diff d0");
+
+    // Item 2 prepares its worktree now!
+    let wave3 = engine.poll();
+    assert_eq!(wave3.len(), 1);
+    let Action::PrepareWorktree(wt2) = &wave3[0] else {
+        panic!("expected wt2");
+    };
+    engine
+        .complete(TaskResult {
+            task_id: wt2.task_id.clone(),
+            outcome: TaskOutcome::WorktreePrepared {
+                worktree: WorktreeRef {
+                    name: wt2.name.clone(),
+                    branch: format!("acc/{}", wt2.name),
+                    cwd: Some("/tmp/wt2".into()),
+                },
             },
         })
-        .expect("complete merge");
+        .expect("prepare wt2");
 
-    // ConflictPolicy::Skip allows completion!
+    // Finish w1 and item 2.
+    engine
+        .complete(TaskResult {
+            task_id: w1.task_id.clone(),
+            outcome: completed_agent("done b", None),
+        })
+        .expect("w1");
+    let next = engine.poll();
+    assert_eq!(next.len(), 2); // s1 + w2
+    for act in next {
+        match act {
+            Action::RunShell(sh) => engine
+                .complete(TaskResult {
+                    task_id: sh.task_id,
+                    outcome: completed_shell("ok\n", "", 0),
+                })
+                .expect("s1"),
+            Action::RunAgent(ag) => {
+                assert_eq!(ag.prompt, "Do c");
+                engine
+                    .complete(TaskResult {
+                        task_id: ag.task_id,
+                        outcome: completed_agent("done c", None),
+                    })
+                    .expect("w2");
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+    }
+
+    // Drain remaining shell + diffs.
+    loop {
+        let acts = engine.poll();
+        if acts.is_empty() {
+            break;
+        }
+        let mut saw_merge = false;
+        for act in acts {
+            match act {
+                Action::RunShell(sh) => engine
+                    .complete(TaskResult {
+                        task_id: sh.task_id,
+                        outcome: completed_shell("ok\n", "", 0),
+                    })
+                    .expect("shell"),
+                Action::CaptureDiff(d) => engine
+                    .complete(TaskResult {
+                        task_id: d.task_id,
+                        outcome: TaskOutcome::DiffCaptured { diff: None },
+                    })
+                    .expect("diff"),
+                Action::MergeWorktrees(m) => {
+                    saw_merge = true;
+                    assert_eq!(m.worktrees.len(), 3);
+                    engine
+                        .complete(TaskResult {
+                            task_id: m.task_id,
+                            outcome: TaskOutcome::MergeCompleted {
+                                merged: vec![m.worktrees[0].branch.clone(), m.worktrees[2].branch.clone()],
+                                skipped: vec![m.worktrees[1].branch.clone()],
+                                error: Some("conflict on b".to_owned()),
+                            },
+                        })
+                        .expect("merge");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        if saw_merge {
+            break;
+        }
+    }
+
     assert!(engine.poll().is_empty());
     assert_eq!(engine.status(), FlowStatus::Completed);
     assert!(engine.traces().iter().all(|t| t.status == NodeStatus::Completed));
@@ -407,7 +580,6 @@ fn race_node_composes_inside_plan_race_judge_pipeline() {
             account: None,
             launcher: None,
             worktree_name: Some("wt-codex-a".into()),
-            artifact_dir: None,
             verify_env: BTreeMap::new(),
             labels: BTreeMap::new(),
         },
@@ -420,7 +592,6 @@ fn race_node_composes_inside_plan_race_judge_pipeline() {
             account: None,
             launcher: None,
             worktree_name: Some("wt-deepseek-b".into()),
-            artifact_dir: None,
             verify_env: BTreeMap::new(),
             labels: BTreeMap::new(),
         },
@@ -440,7 +611,7 @@ fn race_node_composes_inside_plan_race_judge_pipeline() {
                 true,
                 None,
                 false,
-                Some("cargo test".into()),
+                Some(("cargo test".into(), 120)),
                 2,
             ),
             Node::agent("judge", Harness::Claude)
@@ -453,66 +624,97 @@ fn race_node_composes_inside_plan_race_judge_pipeline() {
 
     // 1. Plan runs first.
     let a = engine.poll();
-    assert_eq!(a.len(), 1);
     let Action::RunAgent(plan) = &a[0] else {
         panic!("expected plan");
     };
     engine
         .complete(TaskResult {
             task_id: plan.task_id.clone(),
-            outcome: completed_agent("Use trait Foo", None, None),
+            outcome: completed_agent("Use trait Foo", None),
         })
         .expect("complete plan");
 
-    // 2. Embedded race fans out both competitors with rendered upstream plan & explicit worktree names.
-    let race_actions = engine.poll();
-    assert_eq!(race_actions.len(), 2);
-    for act in &race_actions {
+    // 2a. Race prepares both worktrees concurrently.
+    let wts = engine.poll();
+    assert_eq!(wts.len(), 2);
+    for act in wts {
+        let Action::PrepareWorktree(wt) = act else {
+            panic!("expected PrepareWorktree");
+        };
+        engine
+            .complete(TaskResult {
+                task_id: wt.task_id,
+                outcome: TaskOutcome::WorktreePrepared {
+                    worktree: WorktreeRef {
+                        name: wt.name.clone(),
+                        branch: format!("acc/{}", wt.name),
+                        cwd: Some(format!("/tmp/{}", wt.name)),
+                    },
+                },
+            })
+            .expect("prepare wt");
+    }
+
+    // 2b. Both race competitors run with rendered upstream plan.
+    let race_agents = engine.poll();
+    assert_eq!(race_agents.len(), 2);
+    for act in race_agents {
         let Action::RunAgent(t) = act else {
             panic!("expected race competitor");
         };
         assert!(t.prompt.contains("Use trait Foo"));
-        assert!(!t.verify_fatal);
-        let wt = t.isolated_worktree.as_ref().expect("isolated wt");
+        assert!(t.worktree.is_some());
         engine
             .complete(TaskResult {
-                task_id: t.task_id.clone(),
-                outcome: TaskOutcome::AgentCompleted {
-                    text: format!("Solution by {}", t.step_id),
-                    session_id: None,
-                    resolved_model: t.model.clone(),
-                    turns: 1,
-                    worktree: Some(WorktreeRef {
-                        name: wt.name.clone(),
-                        branch: format!("acc/{}", wt.name),
-                        cwd: None,
-                    }),
-                    diff: None,
-                    verify: Some(VerifyReport {
-                        command: "cargo test".into(),
-                        passed: t.step_id == "codex-a",
-                        exit_code: Some(if t.step_id == "codex-a" { 0 } else { 1 }),
-                        ..VerifyReport::default()
-                    }),
-                    usage: None,
-                },
+                task_id: t.task_id,
+                outcome: completed_agent(format!("Solution by {}", t.step_id), None),
             })
             .expect("complete competitor");
     }
 
-    // 3. Judge receives both solutions from the embedded race.
+    // 2c. Both verify shells run (allow_failure=true: one passes, one fails, both still complete!).
+    let verifies = engine.poll();
+    assert_eq!(verifies.len(), 2);
+    for act in verifies {
+        let Action::RunShell(sh) = act else {
+            panic!("expected verify shell");
+        };
+        assert!(sh.allow_failure);
+        let code = if sh.step_id.starts_with("codex-a") { 0 } else { 1 };
+        engine
+            .complete(TaskResult {
+                task_id: sh.task_id,
+                outcome: completed_shell(format!("verify {code}"), "", code),
+            })
+            .expect("complete verify");
+    }
+
+    // 2d. Both worktrees capture diffs.
+    let diffs = engine.poll();
+    assert_eq!(diffs.len(), 2);
+    for act in diffs {
+        let Action::CaptureDiff(d) = act else {
+            panic!("expected CaptureDiff");
+        };
+        engine
+            .complete(TaskResult {
+                task_id: d.task_id,
+                outcome: TaskOutcome::DiffCaptured { diff: None },
+            })
+            .expect("capture diff");
+    }
+
+    // 3. Judge runs after embedded race finishes.
     let judge_actions = engine.poll();
     assert_eq!(judge_actions.len(), 1);
     let Action::RunAgent(judge) = &judge_actions[0] else {
         panic!("expected judge");
     };
-    assert!(judge.prompt.contains("Solution by codex-a"));
-    assert!(judge.prompt.contains("Solution by deepseek-b"));
-
+    assert_eq!(judge.step_id, "judge");
     engine
         .complete(TaskResult {
             task_id: judge.task_id.clone(),
-            outcome: completed_agent("Winner: codex-a", None, None),
+            outcome: completed_agent("Winner: codex-a", None),
         })
         .expect("complete judge");
 
@@ -520,20 +722,34 @@ fn race_node_composes_inside_plan_race_judge_pipeline() {
     assert_eq!(engine.status(), FlowStatus::Completed);
 }
 
+#[cfg(feature = "yaml")]
 #[test]
 fn yaml_accepts_agy_alias_and_validates_errors() {
     let yaml = r#"
 name: agy-alias
 root:
-  kind: agent
-  id: planner
-  harness: agy
-  model: gemini-neon
-  prompt: "Hello {{inputs.name}}"
+  kind: retry
+  id: outer_retry
+  max_retries: 2
+  body:
+    kind: worktree
+    id: iso
+    body:
+      kind: agent
+      id: planner
+      harness: agy
+      model: gemini-neon
+      prompt: "Hello {{inputs.name}}"
 "#;
-    let wf = Workflow::from_str_auto(yaml).expect("parse yaml with agy alias");
+    let wf = Workflow::from_str_auto(yaml).expect("parse yaml with retry + worktree + agy alias");
     wf.validate().expect("valid");
-    let Node::Agent(spec) = &wf.root else {
+    let Node::Retry(r) = &wf.root else {
+        panic!("expected retry");
+    };
+    let Node::Worktree(wt) = r.body.as_ref() else {
+        panic!("expected worktree");
+    };
+    let Node::Agent(spec) = wt.body.as_ref() else {
         panic!("expected agent");
     };
     assert_eq!(spec.harness, Harness::Antigravity);

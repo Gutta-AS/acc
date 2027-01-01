@@ -97,6 +97,7 @@ dependencies = [
  "acc-core",
  "rand",
  "russh",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-socks",

@@ -17,8 +17,8 @@ use acc_core::event::{ItemKind, PlanStatus};
 use acc_core::harness::Launcher;
 use acc_core::item::ItemDetail;
 use acc_core::policy::Policy;
-use acc_core::sandbox::{Preset, Sandbox};
-use acc_core::session::{LaunchRequest, Session, SessionMcpServer, SpendCap, SpendUnit, Update};
+use acc_core::sandbox::Sandbox;
+use acc_core::session::{LaunchRequest, Session, SessionMcpServer, Update};
 use acc_core::state::RunState;
 use acc_core::{Event, Harness};
 use clap::Args;
@@ -27,7 +27,8 @@ use tokio::sync::mpsc;
 use crate::host::{
     HostArgs, Target, new_session_id, parse_harness, parse_kv, read_image_attachment, short_name, tui_command,
 };
-use crate::session_rt::{ManagedSession, PollResult, WireRecorder};
+use crate::launch_args::{load_policy, parse_sandbox, parse_spend_cap};
+use acc_ssh::{ManagedSession, PollResult, WireRecorder};
 
 pub const HELP: &str = "\
 type a prompt, or one of:
@@ -216,29 +217,13 @@ pub struct RunArgs {
 
 impl RunArgs {
     pub fn build_sandbox(&self) -> Result<Option<Sandbox>, String> {
-        let on = self.sandbox.is_some()
-            || !self.sandbox_write.is_empty()
-            || !self.sandbox_hide.is_empty()
-            || self.sandbox_show_credentials
-            || self.require_sandbox;
-        if !on {
-            return Ok(None);
-        }
-        let preset = match self.sandbox.as_deref().unwrap_or("workspace") {
-            "workspace" => Preset::Workspace,
-            "read-only" | "readonly" | "read_only" => Preset::ReadOnly,
-            other => {
-                return Err(format!(
-                    "unknown sandbox preset {other:?} (expected 'workspace' or 'read-only')"
-                ));
-            }
-        };
-        Ok(Some(Sandbox {
-            preset,
-            write: self.sandbox_write.clone(),
-            hide: self.sandbox_hide.clone(),
-            show_credentials: self.sandbox_show_credentials,
-        }))
+        parse_sandbox(
+            self.sandbox.as_deref(),
+            &self.sandbox_write,
+            &self.sandbox_hide,
+            self.sandbox_show_credentials,
+            self.require_sandbox,
+        )
     }
 }
 
@@ -672,37 +657,6 @@ fn build_launch_request(
         account: args.account.clone(),
         allow_account_switch: false,
     })
-}
-
-pub fn parse_spend_cap(raw: &str) -> Result<SpendCap, String> {
-    let (amt, unit) = raw
-        .split_once(':')
-        .ok_or_else(|| format!("invalid --spend-cap {raw:?} (expected AMOUNT:usd or AMOUNT:credits)"))?;
-    let amount: f64 = amt
-        .parse()
-        .map_err(|_| format!("invalid spend cap amount {amt:?}"))?;
-    let unit = match unit.to_ascii_lowercase().as_str() {
-        "usd" => SpendUnit::Usd,
-        "credits" | "credit" => SpendUnit::Credits,
-        other => return Err(format!("unknown spend unit {other:?} (expected usd or credits)")),
-    };
-    Ok(SpendCap { amount, unit })
-}
-
-pub fn load_policy(raw: Option<&str>, file: Option<&str>) -> Result<Option<Policy>, String> {
-    match (raw, file) {
-        (Some(_), Some(_)) => Err("pass either --policy or --policy-file, not both".into()),
-        (Some(s), None) => serde_json::from_str::<Policy>(s)
-            .map(Some)
-            .map_err(|e| format!("invalid --policy JSON: {e}")),
-        (None, Some(path)) => {
-            let text = std::fs::read_to_string(path).map_err(|e| format!("read policy {path}: {e}"))?;
-            serde_json::from_str::<Policy>(&text)
-                .map(Some)
-                .map_err(|e| format!("invalid policy JSON in {path}: {e}"))
-        }
-        (None, None) => Ok(None),
-    }
 }
 
 enum LocalAction {
@@ -1319,6 +1273,9 @@ fn truncate(s: &str) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use acc_core::sandbox::Preset;
+    use acc_core::session::{SpendCap, SpendUnit};
+
     use super::*;
 
     fn test_session() -> Session {
