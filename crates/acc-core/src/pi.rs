@@ -57,6 +57,9 @@ enum Pending {
     Panel(#[serde(deserialize_with = "crate::wire::static_str")] crate::wire::StaticStr),
     /// A change made from a panel; the panel is fetched again afterwards.
     PanelAction(#[serde(deserialize_with = "crate::wire::static_str")] crate::wire::StaticStr),
+    /// A `new_session`, `clone`, `switch_session`, `fork`, or its follow-up
+    /// `get_state` request. Prompts wait in `queued_prompts` until this clears.
+    SessionSwitch,
     /// Any other request; its response is handled by `command`.
     Plain,
 }
@@ -83,6 +86,10 @@ pub struct PiDriver {
     /// Dialogs ACC answered, reported as resolved once pi moves on.
     answered: Vec<String>,
     outgoing: Vec<u8>,
+    /// Prompts sent while a session switch (`new_session`, `clone`,
+    /// `switch_session`) is in flight, flushed once the new session is active.
+    #[serde(default)]
+    queued_prompts: Vec<(String, Vec<Attachment>)>,
     native_id: Option<String>,
     /// The session name pi last reported, from `/name`.
     #[serde(default)]
@@ -119,6 +126,7 @@ impl PiDriver {
             dialogs: HashMap::new(),
             answered: Vec::new(),
             outgoing: Vec::new(),
+            queued_prompts: Vec::new(),
             native_id: None,
             title: None,
             streaming: false,
@@ -182,6 +190,29 @@ impl PiDriver {
 
     fn simple(&mut self, kind: &str) -> Vec<u8> {
         self.request(obj(json!({ "type": kind })), Pending::Plain)
+    }
+
+    fn session_switch(&mut self, kind: &str) -> Vec<u8> {
+        self.request(obj(json!({ "type": kind })), Pending::SessionSwitch)
+    }
+
+    fn session_switching(&self) -> bool {
+        self.pending.values().any(|p| matches!(p, Pending::SessionSwitch))
+    }
+
+    fn flush_queued_prompts(&mut self) {
+        if self.session_switching() {
+            return;
+        }
+        let mut iter = std::mem::take(&mut self.queued_prompts).into_iter();
+        while let Some((text, attachments)) = iter.next() {
+            let bytes = self.prompt(text, &attachments);
+            self.outgoing.extend(bytes);
+            if self.session_switching() {
+                self.queued_prompts.extend(iter);
+                break;
+            }
+        }
     }
 
     fn state(&self, state: RunState, message: Option<String>) -> Event {
@@ -338,6 +369,9 @@ impl PiDriver {
             out.push(Event::Notice {
                 message: format!("{command} failed: {}", str_field(v, "error")),
             });
+            if matches!(pending, Some(Pending::SessionSwitch)) {
+                self.flush_queued_prompts();
+            }
             return;
         }
         let data = v.get("data").cloned().unwrap_or(Value::Null);
@@ -367,7 +401,12 @@ impl PiDriver {
             _ => None,
         };
         match command.as_str() {
-            "get_state" => self.on_state(&data, out),
+            "get_state" => {
+                self.on_state(&data, out);
+                if matches!(pending, Some(Pending::SessionSwitch)) {
+                    self.flush_queued_prompts();
+                }
+            }
             "get_commands" => self.on_commands(&data),
             "get_available_models" => {
                 let values = data
@@ -417,8 +456,10 @@ impl PiDriver {
                         context_window: self.usage.context_window,
                         ..Usage::default()
                     };
-                    let req = self.simple("get_state");
+                    let req = self.session_switch("get_state");
                     self.outgoing.extend(req);
+                } else {
+                    self.flush_queued_prompts();
                 }
             }
             "get_session_stats" => {
@@ -739,8 +780,8 @@ impl PiDriver {
         }
         let bytes = match (name, arg) {
             ("compact", hint) => self.compact(Some(hint).filter(|h| !h.is_empty())),
-            ("new", "") => self.simple("new_session"),
-            ("clone", "") => self.simple("clone"),
+            ("new", "") => self.session_switch("new_session"),
+            ("clone", "") => self.session_switch("clone"),
             ("session", "") => self.simple("get_session_stats"),
             ("tree", "") => self.simple("get_tree"),
             ("copy", "") => self.simple("get_last_assistant_text"),
@@ -750,7 +791,7 @@ impl PiDriver {
             ),
             ("resume", id) if !id.is_empty() => self.request(
                 obj(json!({ "type": "switch_session", "sessionPath": id })),
-                Pending::Plain,
+                Pending::SessionSwitch,
             ),
             ("model", model) if !model.is_empty() => self.set_model(model).ok()?,
             ("thinking", level) if !level.is_empty() => self.set_thinking(level),
@@ -799,7 +840,10 @@ impl PiDriver {
                 self.request(obj(body), Pending::PanelAction("settings"))
             }
             ("fork", "") => self.open_panel("fork"),
-            ("fork", entry) => self.request(obj(json!({ "type": "fork", "entryId": entry })), Pending::Plain),
+            ("fork", entry) => self.request(
+                obj(json!({ "type": "fork", "entryId": entry })),
+                Pending::SessionSwitch,
+            ),
             ("resume", id) => self.request(
                 obj(json!({ "type": "switch_session", "sessionPath": id })),
                 Pending::Plain,
@@ -915,14 +959,18 @@ impl Driver for PiDriver {
                 text, attachments, ..
             } => {
                 validate_attachments(&attachments)?;
+                if self.session_switching() {
+                    self.queued_prompts.push((text, attachments));
+                    return Ok(Vec::new());
+                }
                 self.prompt(text, &attachments)
             }
             Command::Interrupt => self.simple("abort"),
             Command::Compact { hint } => self.compact(hint.as_deref()),
-            Command::New => self.simple("new_session"),
+            Command::New => self.session_switch("new_session"),
             // pi's `fork` branches from an earlier entry; `clone` copies the
             // current branch into a new session, which is ACC's "fork".
-            Command::Fork => self.simple("clone"),
+            Command::Fork => self.session_switch("clone"),
             Command::Rename { name } => self.request(
                 obj(json!({ "type": "set_session_name", "name": name })),
                 Pending::Plain,
@@ -1715,7 +1763,9 @@ mod tests {
             (Some("anthropic"), Some("claude-sonnet-4-5"))
         );
         assert_eq!(one(&mut d, "/thinking high")["level"], "high");
-        assert_eq!(one(&mut d, "/new")["type"], "new_session");
+        let new = one(&mut d, "/new");
+        assert_eq!(new["type"], "new_session");
+        d.on_output(reply(&new["id"], "new_session", json!({ "cancelled": true })).as_bytes());
         // Extension, template and skill commands are expanded by pi itself.
         let p = one(&mut d, "/skill:review src");
         assert_eq!(
@@ -2105,5 +2155,48 @@ mod tests {
         assert_eq!(set[0]["enabled"], false);
         d.on_output(reply(&set[0]["id"], "set_auto_compaction", Value::Null).as_bytes());
         assert_eq!(sent(&d.poll_transmit())[0]["type"], "get_state");
+    }
+
+    #[test]
+    fn prompts_wait_until_clone_and_get_state_finish() {
+        let mut d = PiDriver::new();
+        let clone = sent(&d.command(Command::Fork).unwrap());
+        assert_eq!(clone[0]["type"], "clone");
+
+        // A prompt sent before `clone` settles is queued rather than racing it.
+        assert!(d.command(Command::prompt("after fork")).unwrap().is_empty());
+
+        // `clone` succeeds and requests `get_state`; the prompt still waits.
+        d.on_output(reply(&clone[0]["id"], "clone", json!({ "cancelled": false })).as_bytes());
+        let follow = sent(&d.poll_transmit());
+        assert_eq!(follow.len(), 1);
+        assert_eq!(follow[0]["type"], "get_state");
+
+        // Once `get_state` reports the new session, the queued prompt flushes.
+        let events = d.on_output(
+            reply(
+                &follow[0]["id"],
+                "get_state",
+                json!({ "sessionId": "s2", "isStreaming": false }),
+            )
+            .as_bytes(),
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::SessionStarted { native_id, .. } if native_id == "s2"
+        )));
+        let flushed = sent(&d.poll_transmit());
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0]["type"], "prompt");
+        assert_eq!(flushed[0]["message"], "after fork");
+
+        // A cancelled `new_session` flushes queued prompts onto the current session.
+        let new = sent(&d.command(Command::New).unwrap());
+        assert!(d.command(Command::prompt("still here")).unwrap().is_empty());
+        d.on_output(reply(&new[0]["id"], "new_session", json!({ "cancelled": true })).as_bytes());
+        let flushed = sent(&d.poll_transmit());
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0]["type"], "prompt");
+        assert_eq!(flushed[0]["message"], "still here");
     }
 }

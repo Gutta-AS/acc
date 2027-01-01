@@ -1,0 +1,3 @@
+{"id":"acc-0","jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"elicitation":{"form":{}},"fs":{"readTextFile":false,"writeTextFile":false},"plan":{},"session":{"compaction":{},"configOptions":{"boolean":{}}},"subagents":{},"terminal":false},"clientInfo":{"name":"acc","title":"Agent Control Core","version":"0.9.0"},"protocolVersion":1}}
+{"id":"acc-1","jsonrpc":"2.0","method":"session/new","params":{"cwd":"/home/v/proj","mcpServers":[]}}
+{"id":"acc-2-prompt","jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"Use your shell/bash tool to run `echo ACC_TOOL_OK` and report its output.","type":"text"}],"sessionId":"5a32d377-390e-09e3-2d70-0360767ec7c9"}}

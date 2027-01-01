@@ -509,7 +509,7 @@ fn detail(harness: Harness, kind: ItemKind, ext: &Value, text: &str) -> ItemDeta
             Harness::Claude => claude(kind, ext, text),
             Harness::Codex => codex(kind, ext, text),
             Harness::Pi => pi(kind, ext, text),
-            Harness::Cursor | Harness::Copilot | Harness::Opencode | Harness::Antigravity => {
+            Harness::Cursor | Harness::Copilot | Harness::Opencode | Harness::Antigravity | Harness::Vibe => {
                 acp(kind, ext, text)
             }
         },
@@ -578,11 +578,31 @@ fn without_bookkeeping(ext: &Value) -> Value {
 /// which every line of the report is indented by two spaces.
 const HAND_BACK_MARK: &str = "The report follows:\n";
 
+/// How Claude 2.1.353 points at a report sent with `SubagentHandback`, in
+/// the Agent call's result and in the task's `summary`: the report itself
+/// is in the task's `handback_report`.
+const HANDED_BACK_ELSEWHERE: &str = "This agent's report was delivered to you as a message";
+
+/// The report a subagent sent with `SubagentHandback` (Claude 2.1.353, in
+/// auto mode), under auto mode's warning when the review flagged it.
+fn claude_handback(task: &Value) -> Option<String> {
+    let report = task.get("handback_report")?;
+    let text = str_at(report, "text").map(str::trim).filter(|t| !t.is_empty())?;
+    Some(
+        match str_at(report, "note").map(str::trim).filter(|n| !n.is_empty()) {
+            Some(note) => format!("{note}\n\n{text}"),
+            None => text.to_owned(),
+        },
+    )
+}
+
 /// The report inside a Claude subagent's tool result. Claude 2.1 wraps it
 /// in a "[Subagent hand-back]" preamble and indents it; older versions
 /// return it bare. A background launch's acknowledgement is no report.
 fn claude_report(text: &str) -> Option<String> {
-    if text.starts_with("Async agent launched successfully") {
+    if text.starts_with("Async agent launched successfully")
+        || text.trim_start().starts_with(HANDED_BACK_ELSEWHERE)
+    {
         return None;
     }
     let report = match text.split_once(HAND_BACK_MARK) {
@@ -628,7 +648,9 @@ fn claude_subagent(name: &str, ext: &Value, text: &str) -> ItemDetail {
             .or_else(|| owned(result, "prompt")),
         child: owned(result, "agentId").or_else(|| owned(task, "task_id")),
         status,
-        output: report.or_else(|| owned(task, "summary")),
+        output: claude_handback(task).or(report).or_else(|| {
+            owned(task, "summary").filter(|s| !s.trim_start().starts_with(HANDED_BACK_ELSEWHERE))
+        }),
         model: owned(result, "resolvedModel"),
         background: result.get("isAsync").and_then(Value::as_bool) == Some(true)
             || task.get("is_backgrounded").and_then(Value::as_bool) == Some(true),
@@ -960,24 +982,35 @@ fn pi(kind: ItemKind, ext: &Value, text: &str) -> ItemDetail {
     }
 }
 
+/// The tool's native name on an ACP tool call: `name` (opencode, agy), or
+/// `_meta.tool_name` (Mistral Vibe: `bash`, `read_file`, `edit`, `task`, ...).
+fn acp_tool_name(update: &Value) -> Option<&str> {
+    str_at(update, "name")
+        .or_else(|| update.pointer("/_meta/tool_name").and_then(Value::as_str))
+        .filter(|n| !n.is_empty())
+}
+
 /// Whether an ACP tool call runs another agent: opencode's `task` (input
 /// `subagent_type`/`agent`, `description`, `prompt`; `name` `subagent` or
 /// `task` from 2.2), and agents that name the tool `subagent`, `task` or
-/// `Task` with an agent and a prompt, Cursor's `_toolName: "task"` input, and
-/// Antigravity's `invoke_subagent` (input `Prompt`, `Role`, `TypeName`) and
-/// `run_workflow` (input `Description`, `Script`: agents a script starts).
+/// `Task` with an agent and a prompt, Cursor's `_toolName: "task"` input,
+/// Mistral Vibe's `_meta.effect_kind: "subagent"` / `_meta.tool_name: "task"`,
+/// and Antigravity's `invoke_subagent` (input `Prompt`, `Role`, `TypeName`)
+/// and `run_workflow` (input `Description`, `Script`: agents a script starts).
 pub(crate) fn acp_is_subagent(update: &Value) -> bool {
     let input = update.get("rawInput").unwrap_or(&Value::Null);
     let title = str_at(update, "title").unwrap_or_default();
     let named = |k: &str| input.get(k).is_some_and(|v| v.is_string());
-    let tool = str_at(update, "name").map(str::to_ascii_lowercase);
+    let tool = acp_tool_name(update).map(str::to_ascii_lowercase);
     // Cursor 2026.11 titles the call "Task: <description>" and names the tool
     // in the input.
     let input_tool = str_at(input, "_toolName").map(str::to_ascii_lowercase);
-    matches!(
-        tool.as_deref(),
-        Some("subagent" | "task" | "invoke_subagent" | "run_workflow")
-    ) || matches!(input_tool.as_deref(), Some("subagent" | "task"))
+    update.pointer("/_meta/effect_kind").and_then(Value::as_str) == Some("subagent")
+        || matches!(
+            tool.as_deref(),
+            Some("subagent" | "task" | "invoke_subagent" | "run_workflow")
+        )
+        || matches!(input_tool.as_deref(), Some("subagent" | "task"))
         || (named("subagent_type") && (named("prompt") || named("description")))
         || (named("agent") && (named("task") || named("prompt")))
         || matches!(title, "task" | "Task" | "subagent" | "Subagent" | "Agent")
@@ -1028,6 +1061,7 @@ fn acp_subagent(name: &str, ext: &Value, output: Option<String>, text: &str) -> 
         .pointer("/metadata/sessionID")
         .or_else(|| raw_out.pointer("/metadata/sessionId"))
         .or_else(|| raw_out.get("sessionId"))
+        .or_else(|| ext.pointer("/_meta/child_session_id"))
         .and_then(Value::as_str)
         .map(str::to_owned)
         .or(child_in_text)
@@ -1048,6 +1082,12 @@ fn acp_subagent(name: &str, ext: &Value, output: Option<String>, text: &str) -> 
         .map(str::to_owned);
     let report = report
         .or_else(|| owned(sub, "report").filter(|r| !r.is_empty()))
+        .or_else(|| {
+            ext.pointer("/_meta/response")
+                .and_then(Value::as_str)
+                .filter(|r| !r.is_empty())
+                .map(str::to_owned)
+        })
         .or_else(|| (!text.is_empty()).then(|| text.to_owned()))
         .or(failure);
     // A child with no tool call to run under is its announcement's.
@@ -1062,6 +1102,11 @@ fn acp_subagent(name: &str, ext: &Value, output: Option<String>, text: &str) -> 
             .or_else(|| owned(input, "agent"))
             .or_else(|| owned(input, "Role"))
             .or_else(|| owned(input, "TypeName"))
+            .or_else(|| {
+                ext.pointer("/_meta/agent")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .or_else(|| label.clone()),
         description: owned(input, "description")
             .or_else(|| owned(input, "Description"))
@@ -1072,6 +1117,11 @@ fn acp_subagent(name: &str, ext: &Value, output: Option<String>, text: &str) -> 
         prompt: owned(input, "prompt")
             .or_else(|| owned(input, "Prompt"))
             .or_else(|| owned(input, "task"))
+            .or_else(|| {
+                ext.pointer("/_meta/task")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .or_else(|| owned(sub, "prompt").filter(|p| !p.is_empty())),
         child,
         status: raw_out
@@ -1123,7 +1173,7 @@ pub(crate) fn acp_tool_kind(update: &Value) -> ItemKind {
     if str_at(update, "name") == Some(AGY_MCP_TOOL) {
         return ItemKind::ToolCall;
     }
-    match str_at(update, "name").map(ToolKind::of) {
+    match acp_tool_name(update).map(ToolKind::of) {
         Some(ToolKind::Shell) => ItemKind::CommandExecution,
         Some(ToolKind::Edit) => ItemKind::FileChange,
         _ => match str_at(update, "kind") {
@@ -1159,10 +1209,10 @@ fn acp(kind: ItemKind, ext: &Value, text: &str) -> ItemDetail {
         }
     }
     // The tool's name when the agent gives one (opencode 2.2: `shell`,
-    // `patch`, `read`, ...; Antigravity: `run_command`, `read_file`, ...);
-    // otherwise ACP's tool kind (`read`, `edit`, `execute`, ...) is the
-    // closest it has.
-    let name = str_at(ext, "name").filter(|n| !n.is_empty()).unwrap_or(acp_kind);
+    // `patch`, `read`, ...; Antigravity: `run_command`, `read_file`, ...;
+    // Mistral Vibe: `_meta.tool_name`); otherwise ACP's tool kind (`read`,
+    // `edit`, `execute`, ...) is the closest it has.
+    let name = acp_tool_name(ext).unwrap_or(acp_kind);
     let tool_kind = match ToolKind::of(name) {
         ToolKind::Other => ToolKind::of(acp_kind),
         k => k,
@@ -1813,6 +1863,34 @@ mod tests {
         assert_eq!(output.as_deref(), Some("Reading files"));
         assert_eq!(status.as_deref(), Some("running"));
         assert_eq!(child.as_deref(), Some("a2"));
+    }
+
+    #[test]
+    fn claude_subagent_report_from_its_handback() {
+        let pointer = "This agent's report was delivered to you as a message from \"a3\" (its SubagentHandback call). Read it there; it is not repeated here.\n";
+        let output = |task: Value| {
+            let ext = json!({"name": "Agent", "input": {"description": "Bg"},
+                "content": [{"type": "text", "text": format!("  {pointer}  \nagentId: a3")}],
+                "task": task});
+            let ItemDetail::Subagent { output, .. } = detail(Harness::Claude, ItemKind::Subagent, &ext, "")
+            else {
+                panic!()
+            };
+            output
+        };
+        let report = json!({"text": "Found x", "toolUseId": "toolu_h"});
+        assert_eq!(
+            output(json!({"summary": pointer, "handback": "send", "handback_report": report})).as_deref(),
+            Some("Found x")
+        );
+        // Flagged by auto mode's review: the warning above the report.
+        let flagged = json!({"text": "Found x", "note": "SECURITY WARNING: check it"});
+        assert_eq!(
+            output(json!({"handback": "flagged", "handback_report": flagged})).as_deref(),
+            Some("SECURITY WARNING: check it\n\nFound x")
+        );
+        // Withheld: no report, and the pointer is none either.
+        assert_eq!(output(json!({"summary": pointer, "handback": "withheld"})), None);
     }
 
     #[test]

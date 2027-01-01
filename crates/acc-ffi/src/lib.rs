@@ -458,7 +458,7 @@ mod tests {
             assert_eq!(core.id(), info.id);
             let s = Session::new(config(info.harness)).unwrap();
             assert_eq!(s.harness(), info.harness);
-            assert_eq!(s.launch_spec().program, info.program);
+            assert_eq!(s.launch_spec().program, core.launch(None).program);
         }
     }
 
