@@ -1,0 +1,30 @@
+[package]
+name = "acc-sync"
+description = "Local-first reactive state & delta-sync engine for ACC frontends (sans-IO core + optional acc-ssh multi-host driver)"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+publish.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Async multi-host sync runtime built on `acc-ssh` + `tokio` (drives local or SSH hosts).
+ssh = ["dep:acc-ssh", "dep:tokio", "acc-ssh/drivers"]
+
+[dependencies]
+acc-accounts = { workspace = true }
+acc-core = { workspace = true, features = ["drivers"] }
+acc-flow = { workspace = true }
+acc-ssh = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"], optional = true }
+
+[dev-dependencies]
+acc-ssh = { workspace = true, features = ["drivers", "local"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true
