@@ -14,6 +14,7 @@
 //! | opencode | `opencode.json(c)` | `mcp`, `type: local/remote`, `command` as an array, `enabled` |
 //! | pi | `~/.pi/agent/mcp.json`, `.pi/mcp.json` | `mcpServers`, `url` for HTTP (no SSE), `enabled` |
 //! | Antigravity | `~/.gemini/config/mcp_config.json` | `mcpServers`, `serverUrl` for HTTP (no SSE), `disabled` |
+//! | Mistral Vibe | `~/.vibe/config.toml`, `.vibe/config.toml` | `[[mcp_servers]]`, `transport: stdio/streamable-http/http`, `disabled` |
 
 use acc_core::harness::Harness;
 use serde::{Deserialize, Serialize};
@@ -121,6 +122,8 @@ enum Format {
     Json(Dialect, &'static str),
     /// Codex's `config.toml`, `[mcp_servers.<name>]`.
     CodexToml,
+    /// Mistral Vibe's `config.toml`, `[[mcp_servers]]`.
+    VibeToml,
 }
 
 /// Every harness is named, so a new one can't fall into another's format.
@@ -135,6 +138,7 @@ fn format(harness: Harness) -> Result<Format, LoadoutError> {
         Harness::Opencode => Format::Json(Dialect::Opencode, "mcp"),
         Harness::Pi => Format::Json(Dialect::Pi, "mcpServers"),
         Harness::Antigravity => Format::Json(Dialect::Antigravity, "mcpServers"),
+        Harness::Vibe => Format::VibeToml,
     })
 }
 
@@ -320,6 +324,7 @@ pub fn servers(harness: Harness, text: &str) -> Result<Vec<McpServer>, LoadoutEr
     let (d, key) = match format(harness)? {
         Format::Json(d, key) => (d, key),
         Format::CodexToml => return Ok(codex_servers(text)),
+        Format::VibeToml => return Ok(vibe_servers(text)),
     };
     let doc = json_doc(text)?;
     let Some(container) = doc.get(&[key]) else {
@@ -342,6 +347,7 @@ pub fn upsert(harness: Harness, text: &str, server: &McpServer) -> Result<String
     let (d, key) = match format(harness)? {
         Format::Json(d, key) => (d, key),
         Format::CodexToml => return codex_upsert(text, server),
+        Format::VibeToml => return vibe_upsert(text, server),
     };
     let mut doc = json_doc(text)?;
     if doc.get(&[key]).is_some_and(|v| v.as_object().is_none()) {
@@ -360,6 +366,11 @@ pub fn remove(harness: Harness, text: &str, name: &str) -> Result<String, Loadou
         Format::CodexToml => {
             let mut doc = toml::Document::parse(text);
             doc.remove_table(&format!("mcp_servers.{name}"));
+            return Ok(doc.text());
+        }
+        Format::VibeToml => {
+            let mut doc = toml::Document::parse(text);
+            doc.remove_array_table("mcp_servers", "name", name);
             return Ok(doc.text());
         }
     };
@@ -476,6 +487,170 @@ fn codex_upsert(text: &str, server: &McpServer) -> Result<String, LoadoutError> 
     let mut doc = toml::Document::parse(text);
     doc.set_table(
         &format!("mcp_servers.{}", server.name),
+        &scalars.into_iter().chain(tables).collect::<Vec<_>>(),
+    );
+    Ok(doc.text())
+}
+
+// ---- Mistral Vibe: TOML array of tables (`[[mcp_servers]]`) ----------------
+
+const VIBE_TOML_KEYS: [&str; 9] = [
+    "name",
+    "transport",
+    "command",
+    "args",
+    "env",
+    "url",
+    "headers",
+    "auth",
+    "disabled",
+];
+
+fn vibe_servers(text: &str) -> Vec<McpServer> {
+    toml::Document::parse(text)
+        .array_tables("mcp_servers")
+        .into_iter()
+        .filter_map(|table| {
+            let name = table.get("name").and_then(Toml::as_str)?.to_owned();
+            let json = table.to_json();
+            let kind = table.get("transport").and_then(Toml::as_str);
+            let pairs = |v: Option<&Json>| v.map(Json::string_pairs).unwrap_or_default();
+            let transport = match kind {
+                Some("stdio") => {
+                    let (command, mut args) = match table.get("command") {
+                        Some(Toml::String(c)) => (c.clone(), Vec::new()),
+                        Some(Toml::Array(arr)) => {
+                            let parts: Vec<String> =
+                                arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+                            let Some((first, rest)) = parts.split_first() else {
+                                return Some(McpServer {
+                                    name,
+                                    transport: McpTransport::Unknown {
+                                        what: "stdio without command".into(),
+                                    },
+                                    enabled: !matches!(table.get("disabled"), Some(Toml::Bool(true))),
+                                    extras: Json::Object(json.without(&VIBE_TOML_KEYS)),
+                                });
+                            };
+                            (first.clone(), rest.to_vec())
+                        }
+                        _ => {
+                            return Some(McpServer {
+                                name,
+                                transport: McpTransport::Unknown {
+                                    what: "stdio without command".into(),
+                                },
+                                enabled: !matches!(table.get("disabled"), Some(Toml::Bool(true))),
+                                extras: Json::Object(json.without(&VIBE_TOML_KEYS)),
+                            });
+                        }
+                    };
+                    if let Some(extra_args) = table.get("args").and_then(|a| a.to_json().string_array()) {
+                        args.extend(extra_args);
+                    }
+                    McpTransport::Stdio {
+                        command,
+                        args,
+                        env: pairs(json.get("env")),
+                    }
+                }
+                Some("http" | "streamable-http") | None
+                    if table.get("url").and_then(Toml::as_str).is_some() =>
+                {
+                    let url = table.get("url").and_then(Toml::as_str)?.to_owned();
+                    let headers = pairs(json.get("auth").and_then(|a| a.get("headers")))
+                        .into_iter()
+                        .chain(pairs(json.get("headers")))
+                        .collect();
+                    McpTransport::Http { url, headers }
+                }
+                other => McpTransport::Unknown {
+                    what: other.unwrap_or("unrecognised table").to_owned(),
+                },
+            };
+            let enabled = !matches!(table.get("disabled"), Some(Toml::Bool(true)));
+            let mut extras = json.without(&VIBE_TOML_KEYS);
+            // Keep non-static auth blocks (e.g. OAuth, api_key_env) in extras.
+            if let Some(auth) = json.get("auth") {
+                let plain_static = auth.get("type").and_then(Json::as_str) == Some("static")
+                    && auth.without(&["type", "headers"]).is_empty();
+                if !plain_static {
+                    extras.push(("auth".into(), auth.clone()));
+                }
+            }
+            Some(McpServer {
+                name,
+                transport,
+                enabled,
+                extras: Json::Object(extras),
+            })
+        })
+        .collect()
+}
+
+fn vibe_upsert(text: &str, server: &McpServer) -> Result<String, LoadoutError> {
+    let strings = |pairs: &[(String, String)]| {
+        let mut pairs = pairs.to_vec();
+        pairs.sort();
+        Toml::Table(pairs.into_iter().map(|(k, v)| (k, Toml::String(v))).collect())
+    };
+    let mut entries: Vec<(String, Toml)> = vec![("name".into(), Toml::String(server.name.clone()))];
+    match &server.transport {
+        McpTransport::Stdio { command, args, env } => {
+            entries.push(("transport".into(), Toml::String("stdio".into())));
+            entries.push(("command".into(), Toml::String(command.clone())));
+            if !args.is_empty() {
+                entries.push((
+                    "args".into(),
+                    Toml::Array(args.iter().cloned().map(Toml::String).collect()),
+                ));
+            }
+            if !env.is_empty() {
+                entries.push(("env".into(), strings(env)));
+            }
+        }
+        McpTransport::Http { url, headers } => {
+            entries.push(("transport".into(), Toml::String("streamable-http".into())));
+            entries.push(("url".into(), Toml::String(url.clone())));
+            if !headers.is_empty() && server.extras.get("auth").is_none() {
+                entries.push((
+                    "auth".into(),
+                    Toml::Table(vec![
+                        ("type".into(), Toml::String("static".into())),
+                        ("headers".into(), strings(headers)),
+                    ]),
+                ));
+            }
+        }
+        McpTransport::Sse { .. } => {
+            return Err(LoadoutError::Unsupported(
+                "Mistral Vibe takes no SSE servers".into(),
+            ));
+        }
+        McpTransport::Unknown { what } => {
+            return Err(LoadoutError::Unsupported(format!(
+                "can't write a server ACC doesn't understand ({what})"
+            )));
+        }
+    }
+    if !server.enabled {
+        entries.push(("disabled".into(), Toml::Bool(true)));
+    }
+    for (k, v) in server.extras.as_object().unwrap_or(&[]) {
+        if let Some(v) = Toml::from_json(v)
+            && !entries.iter().any(|(key, _)| key == k)
+        {
+            entries.push((k.clone(), v));
+        }
+    }
+    let (tables, scalars): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(|(_, v)| matches!(v, Toml::Table(_)));
+    let mut doc = toml::Document::parse(text);
+    doc.set_array_table(
+        "mcp_servers",
+        "name",
+        &server.name,
         &scalars.into_iter().chain(tables).collect::<Vec<_>>(),
     );
     Ok(doc.text())
@@ -647,6 +822,45 @@ mod tests {
         let gone = remove(Harness::Codex, &off, "a").unwrap();
         assert!(!gone.contains("[mcp_servers.a"));
         assert_eq!(servers(Harness::Codex, &gone).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn vibe_toml() {
+        let text = "theme = \"tokyo-night\"\n";
+        let a = upsert(Harness::Vibe, text, &stdio("a")).unwrap();
+        let http_h = McpServer {
+            transport: McpTransport::Http {
+                url: "https://x/mcp".into(),
+                headers: vec![("X-Api".into(), "abc".into())],
+            },
+            ..http("b")
+        };
+        let b = upsert(Harness::Vibe, &a, &http_h).unwrap();
+        assert!(b.contains("theme = \"tokyo-night\""));
+        assert!(b.contains("[[mcp_servers]]"));
+        let got = servers(Harness::Vibe, &b).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].portable(), stdio("a"));
+        assert_eq!(got[1].portable(), http_h);
+        let off = set_enabled(Harness::Vibe, &b, "b", false).unwrap();
+        assert!(off.contains("disabled = true"));
+        assert!(!servers(Harness::Vibe, &off).unwrap()[1].enabled);
+        let on = set_enabled(Harness::Vibe, &off, "b", true).unwrap();
+        assert!(servers(Harness::Vibe, &on).unwrap()[1].enabled);
+        let gone = remove(Harness::Vibe, &on, "a").unwrap();
+        assert_eq!(servers(Harness::Vibe, &gone).unwrap().len(), 1);
+        assert_eq!(servers(Harness::Vibe, &gone).unwrap()[0].name, "b");
+        let sse = McpServer {
+            transport: McpTransport::Sse {
+                url: "https://x/sse".into(),
+                headers: vec![],
+            },
+            ..http("s")
+        };
+        assert!(matches!(
+            upsert(Harness::Vibe, "", &sse),
+            Err(LoadoutError::Unsupported(_))
+        ));
     }
 
     #[test]

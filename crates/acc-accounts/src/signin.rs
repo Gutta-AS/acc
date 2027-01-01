@@ -57,7 +57,9 @@ pub fn methods(harness: Harness) -> Vec<SignInMethod> {
     match harness {
         Harness::Claude => vec![terminal],
         Harness::Codex => vec![terminal, key("OpenAI API key")],
-        Harness::Cursor | Harness::Antigravity | Harness::Opencode => vec![terminal, SignInMethod::Acp],
+        Harness::Cursor | Harness::Antigravity | Harness::Opencode | Harness::Vibe => {
+            vec![terminal, SignInMethod::Acp]
+        }
         Harness::Copilot => vec![
             terminal,
             key("GitHub token (fine-grained, with Copilot Requests)"),
@@ -119,6 +121,7 @@ pub fn terminal_command(
         Harness::Opencode => "auth login",
         Harness::Antigravity if headless => "login --no-browser",
         Harness::Antigravity => "login",
+        Harness::Vibe => "--setup",
     };
     Ok(format!("{}exec \"$p\" {args}\n", preamble(harness, profile)?))
 }
@@ -145,7 +148,7 @@ pub fn api_key_script(harness: Harness, profile: Option<&str>) -> Result<String,
 pub fn signout_script(harness: Harness, profile: Option<&str>) -> Result<String, AccountsError> {
     let args = match harness {
         Harness::Claude => "auth logout",
-        Harness::Codex | Harness::Cursor | Harness::Antigravity => "logout",
+        Harness::Codex | Harness::Cursor | Harness::Antigravity | Harness::Vibe => "logout",
         Harness::Copilot => {
             return Err(AccountsError::Unsupported(
                 "Copilot CLI has no logout command (sign out with ACP `auth/logout`, or remove the token from the keyring)".to_owned(),

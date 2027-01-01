@@ -1563,7 +1563,7 @@ fn launch_specs() {
     let oc = launch_spec(Harness::Opencode, Some("ignored"), Some("auto"), None);
     assert_eq!(
         (oc.program.as_str(), oc.args.as_slice()),
-        ("opencode", ["--auto".to_owned(), "acp".to_owned()].as_slice())
+        ("opencode", ["acp".to_owned()].as_slice())
     );
     assert_eq!(oc.protocol, crate::harness::Protocol::Acp);
 }
@@ -2115,6 +2115,110 @@ fn failed_prompt_shows_provider_status_and_retry_delay() {
 }
 
 #[test]
+fn reached_quota_says_so_and_when_it_resets() {
+    let mut d = ready_opencode(json!({}));
+    let error_message = |d: &mut AcpDriver, error: Value| {
+        let prompt = one(&d.command(Command::prompt("go")).expect("prompt"));
+        let events = feed(
+            d,
+            &[json!({ "jsonrpc": "2.0", "id": prompt["id"], "error": error })],
+        );
+        assert_eq!(events.last(), Some(&Event::TurnCompleted));
+        events
+            .iter()
+            .find_map(|e| match e {
+                Event::StateChanged(s) if s.state == RunState::Error => s.message.clone(),
+                _ => None,
+            })
+            .expect("error state")
+    };
+    // The frames opencode 2.6.7 sends (#73743), with and without a delay.
+    assert_eq!(
+        error_message(
+            &mut d,
+            json!({ "code": -32003, "message": "Weekly limit reached",
+                    "data": { "service": "session", "errorName": "provider.quota",
+                              "status": 429, "retryAfterMs": 3_600_000 } })
+        ),
+        "Quota reached: Weekly limit reached (429), retry in 1 h"
+    );
+    assert_eq!(
+        error_message(
+            &mut d,
+            json!({ "code": -32003, "message": "Monthly limit reached",
+                    "data": { "service": "session", "errorName": "provider.quota", "status": 429 } })
+        ),
+        "Quota reached: Monthly limit reached (429)"
+    );
+    // The quotas-and-limits RFD's shape.
+    assert_eq!(
+        error_message(
+            &mut d,
+            json!({ "code": -32003, "message": "5-hour limit reached",
+                    "data": { "poolId": "plan", "meterId": "five-hour",
+                              "resetsAt": "2026-10-06T18:00:00Z" } })
+        ),
+        "Quota reached: 5-hour limit reached, resets 2026-10-06 18:00 UTC"
+    );
+    // Every field is optional, and `null` means not reported.
+    assert_eq!(
+        error_message(
+            &mut d,
+            json!({ "code": -32003, "message": "Quota exceeded",
+                    "data": { "poolId": null, "meterId": null, "resetsAt": null } })
+        ),
+        "Quota exceeded"
+    );
+    assert_eq!(
+        error_message(&mut d, json!({ "code": -32003, "message": "Limit reached" })),
+        "Quota reached: Limit reached"
+    );
+}
+
+#[test]
+fn reached_quota_is_named_outside_a_prompt_too() {
+    let mut d = ready_opencode(json!({}));
+    let req = set_option(&mut d, OptionId::Model, "mock/mock-2");
+    let events = feed(
+        &mut d,
+        &[json!({ "jsonrpc": "2.0", "id": req["id"], "error": {
+            "code": -32003, "message": "Limit reached", "data": { "resetsAt": "2026-10-06T18:00:00Z" } } })],
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Notice { message }
+            if message.ends_with(": Quota reached: Limit reached, resets 2026-10-06 18:00 UTC"))),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn delays_and_reset_times_read_well() {
+    for (secs, want) in [
+        (60, "60 s"),
+        (119, "119 s"),
+        (120, "2 min"),
+        (121, "3 min"),
+        (3_541, "1 h"),
+        (5_400, "1 h 30 min"),
+        (604_800, "168 h"),
+    ] {
+        assert_eq!(delay(secs), want);
+    }
+    for (at, want) in [
+        ("2026-10-06T18:00:00Z", Some("2026-10-06 18:00 UTC")),
+        ("2026-10-06T18:00:00.123+00:00", Some("2026-10-06 18:00 UTC")),
+        ("2026-10-06T20:00:00+02:00", Some("2026-10-06 20:00 UTC+02:00")),
+        ("2026-10-06T18:00:00", None),
+        ("2026-10-06", None),
+        ("2026-10-06é18:00:00Z", None),
+        ("in a while, when it is ready", None),
+        ("", None),
+    ] {
+        assert_eq!(reset_time(at).as_deref(), want, "{at}");
+    }
+}
+
+#[test]
 fn opencode_tool_names_classify_its_calls() {
     let mut d = ready_opencode(json!({}));
     let events = feed(
@@ -2323,19 +2427,85 @@ fn cursor_lists_tui_builtins_and_yolo_permission() {
 }
 
 #[test]
-fn opencode_auto_permission_is_a_spawn_flag() {
+fn opencode_auto_permission_is_enforced_live_without_spawn_flag() {
     let mut cfg = AcpConfig::new("/tmp", Start::New);
     cfg.permission = Some("auto".into());
-    let d = AcpDriver::new(Harness::Opencode, cfg);
+    let mut d = AcpDriver::new(Harness::Opencode, cfg);
     let perm = d
         .options()
         .iter()
         .find(|o| o.id == OptionId::Permission)
         .expect("permission");
     assert_eq!(perm.current.as_deref(), Some("auto"));
-    assert_eq!(d.launch(None).args, ["--auto", "acp"]);
+    assert_eq!(perm.apply, Apply::Live);
+    // `opencode acp` rejects `--auto` in 2.4.5+; launch args stay `["acp"]`.
+    assert_eq!(d.launch(None).args, ["acp"]);
     let names: Vec<_> = d.commands().iter().map(|c| c.name.as_str()).collect();
     assert!(names.contains(&"compact") && names.contains(&"undo"), "{names:?}");
+
+    // Open session, then send a permission request: driver auto-approves live.
+    let init = one(&d.handshake());
+    let _ = feed(
+        &mut d,
+        &[result(init["id"].as_str().unwrap(), json!({ "protocolVersion": 1 }))],
+    );
+    let new_req = one(&d.poll_transmit());
+    let _ = feed(
+        &mut d,
+        &[result(new_req["id"].as_str().unwrap(), json!({ "sessionId": "s1" }))],
+    );
+    let _ = d.poll_transmit();
+
+    let perm_req = json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "s1",
+            "toolCall": { "toolCallId": "tc1", "title": "run tests", "kind": "execute" },
+            "options": [
+                { "optionId": "once", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "deny", "name": "Reject", "kind": "reject_once" }
+            ]
+        }
+    });
+    let events = feed(&mut d, &[perm_req]);
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::PermissionRequested { .. })),
+        "auto mode must not block: {events:?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ItemApproval { id, approval }
+            if id == "tc1" && approval.approved_by == ApprovedBy::Policy && approval.mode.as_deref() == Some("auto")
+    )));
+    let reply = one(&d.poll_transmit());
+    assert_eq!(reply["id"], 42);
+    assert_eq!(reply["result"]["outcome"]["outcome"], "selected");
+    assert_eq!(reply["result"]["outcome"]["optionId"], "once");
+
+    // Switching back to `default` live restores interactive prompting.
+    d.command(Command::SetOption {
+        id: OptionId::Permission,
+        value: "default".into(),
+    })
+    .expect("set default");
+    let perm_req_2 = json!({
+        "jsonrpc": "2.0",
+        "id": 43,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "s1",
+            "toolCall": { "toolCallId": "tc2", "title": "rm file", "kind": "execute" },
+            "options": [
+                { "optionId": "once", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "deny", "name": "Reject", "kind": "reject_once" }
+            ]
+        }
+    });
+    let events2 = feed(&mut d, &[perm_req_2]);
+    assert!(events2.iter().any(|e| matches!(e, Event::PermissionRequested { .. })));
+    assert!(d.poll_transmit().is_empty());
 }
 
 #[test]
@@ -2920,6 +3090,11 @@ fn system_prompt_rides_on_fork_and_antigravity_meta_counts() {
         fork["params"]["_meta"]["antigravity"]["systemPrompt"]["append"],
         "Be brief."
     );
+    feed(
+        &mut d,
+        &[result(fork["id"].clone(), antigravity_session("s2", "default"))],
+    );
+    let _ = d.poll_transmit();
     // The prompt itself carries nothing extra.
     let prompt = one(&d.command(Command::prompt("hi")).expect("prompt"));
     assert_eq!(prompt["params"]["prompt"][0]["text"], "hi");
@@ -3000,6 +3175,32 @@ fn system_prompt_goes_in_the_first_prompt_when_the_agent_cant_take_it() {
     assert_eq!(
         again["params"]["prompt"][0]["text"],
         "<system-prompt>\nBe brief.\n</system-prompt>\n\nx"
+    );
+}
+
+#[test]
+fn a_first_slash_command_stays_a_command_and_the_system_prompt_waits() {
+    let mut cfg = AcpConfig::new("/tmp", Start::New);
+    cfg.system_prompt = Some("Be brief.".into());
+    let mut d = AcpDriver::new(Harness::Opencode, cfg);
+    let init = one(&d.handshake());
+    feed(&mut d, &[result(init["id"].clone(), init_result(json!({})))]);
+    let new = one(&d.poll_transmit());
+    feed(
+        &mut d,
+        &[result(new["id"].clone(), opencode_session("s1", "mock/mock-1"))],
+    );
+    let _ = d.poll_transmit();
+    let c = one(&d.command(Command::Compact { hint: None }).expect("compact"));
+    assert_eq!(c["params"]["prompt"][0]["text"], "/compact");
+    feed(
+        &mut d,
+        &[result(c["id"].clone(), json!({ "stopReason": "end_turn" }))],
+    );
+    let first = one(&d.command(Command::prompt("hi")).expect("prompt"));
+    assert_eq!(
+        first["params"]["prompt"][0]["text"],
+        "<system-prompt>\nBe brief.\n</system-prompt>\n\nhi"
     );
 }
 
@@ -3776,4 +3977,170 @@ fn a_session_lost_while_open_is_reported_as_not_found() {
         }]
     );
     assert_eq!(d.failure(), None);
+}
+
+#[test]
+fn a_prompt_to_the_session_new_just_closed_does_not_lose_the_new_one() {
+    let caps = json!({ "sessionCapabilities": { "close": {} } });
+    let mut d = ready_opencode(caps);
+    // In-flight prompt on s1 before `/new` closes s1.
+    let prompt = one(&d.command(Command::prompt("go")).expect("prompt"));
+    assert_eq!(prompt["params"]["sessionId"], "s1");
+    let msgs = sent(&d.command(Command::New).expect("new"));
+    assert_eq!(msgs[0]["method"], "session/close");
+    feed(
+        &mut d,
+        &[
+            result(msgs[0]["id"].clone(), json!({})),
+            error_reply(prompt["id"].clone(), -32002, "Resource not found: s1"),
+            result(msgs[1]["id"].clone(), opencode_session("s2", "mock/mock-1")),
+        ],
+    );
+    assert_eq!(d.failure(), None);
+    let next = one(&d.command(Command::prompt("again")).expect("prompt"));
+    assert_eq!(next["params"]["sessionId"], "s2");
+    // Once s2 is open, -32002 for it is a lost session again.
+    let events = feed(
+        &mut d,
+        &[error_reply(next["id"].clone(), -32002, "Resource not found: s2")],
+    );
+    assert!(states(&events).contains(&RunState::Error));
+    assert_eq!(d.failure(), Some(DriverError::SessionNotFound("s2".into())));
+}
+
+#[test]
+fn vibe_applies_startup_permission_and_agent_config_options() {
+    let mut cfg = AcpConfig::new("/proj", Start::New);
+    cfg.permission = Some("yolo".into());
+    cfg.agent = Some("reviewer".into());
+    let mut d = AcpDriver::new(Harness::Vibe, cfg);
+    let init = one(&d.handshake());
+    let _ = feed(
+        &mut d,
+        &[result(
+            init["id"].as_str().unwrap(),
+            json!({
+                "protocolVersion": 1,
+                "agentCapabilities": { "loadSession": true, "sessionCapabilities": { "fork": {} } },
+                "agentInfo": { "name": "@mistralai/mistral-vibe", "version": "3.2.7" }
+            }),
+        )],
+    );
+    let new_req = one(&d.poll_transmit());
+    let _ = feed(
+        &mut d,
+        &[result(
+            new_req["id"].as_str().unwrap(),
+            json!({
+                "sessionId": "v1",
+                "configOptions": [
+                    {
+                        "id": "mode", "name": "Session Mode", "category": "mode", "type": "select",
+                        "currentValue": "accept-edits",
+                        "options": [
+                            { "value": "ask", "name": "Ask" },
+                            { "value": "accept-edits", "name": "Accept Edits" },
+                            { "value": "auto-approve", "name": "Auto Approve" }
+                        ]
+                    },
+                    {
+                        "id": "agent", "name": "Agent", "type": "select",
+                        "currentValue": "default",
+                        "options": [
+                            { "value": "default", "name": "Default" },
+                            { "value": "reviewer", "name": "Reviewer" }
+                        ]
+                    }
+                ]
+            }),
+        )],
+    );
+    let msgs = sent(&d.poll_transmit());
+    assert_eq!(msgs.len(), 2, "{msgs:#?}");
+    assert_eq!(msgs[0]["method"], "session/set_config_option");
+    assert_eq!(msgs[0]["params"]["configId"], "mode");
+    assert_eq!(msgs[0]["params"]["value"], "auto-approve");
+    assert_eq!(msgs[1]["method"], "session/set_config_option");
+    assert_eq!(msgs[1]["params"]["configId"], "agent");
+    assert_eq!(msgs[1]["params"]["value"], "reviewer");
+}
+
+#[test]
+fn vibe_does_not_resend_launch_model_via_set_config_option() {
+    let mut cfg = AcpConfig::new("/proj", Start::New);
+    cfg.model = Some("mistral-5-nano".into());
+    let mut d = AcpDriver::new(Harness::Vibe, cfg);
+    let init = one(&d.handshake());
+    let _ = feed(
+        &mut d,
+        &[result(
+            init["id"].as_str().unwrap(),
+            json!({
+                "protocolVersion": 1,
+                "agentInfo": { "name": "@mistralai/mistral-vibe", "version": "3.2.7" }
+            }),
+        )],
+    );
+    let new_req = one(&d.poll_transmit());
+    let _ = feed(
+        &mut d,
+        &[result(
+            new_req["id"].as_str().unwrap(),
+            json!({
+                "sessionId": "v1",
+                "configOptions": [
+                    {
+                        "id": "model", "name": "Model", "category": "model", "type": "select",
+                        "currentValue": "mistral-5-0-nano",
+                        "options": [
+                            { "value": "mistral-5-0-nano", "name": "Mistral 5 Nano" }
+                        ]
+                    }
+                ]
+            }),
+        )],
+    );
+    assert!(sent(&d.poll_transmit()).is_empty());
+}
+
+#[test]
+fn prompt_while_fork_is_in_flight_waits_for_the_forked_session() {
+    let mut d = AcpDriver::new(Harness::Vibe, AcpConfig::new("/proj", Start::New));
+    let init = one(&d.handshake());
+    let _ = feed(
+        &mut d,
+        &[result(
+            init["id"].as_str().unwrap(),
+            json!({
+                "protocolVersion": 1,
+                "agentCapabilities": { "sessionCapabilities": { "fork": {} } }
+            }),
+        )],
+    );
+    let new_req = one(&d.poll_transmit());
+    let _ = feed(
+        &mut d,
+        &[result(
+            new_req["id"].as_str().unwrap(),
+            json!({ "sessionId": "s1" }),
+        )],
+    );
+    let _ = d.poll_transmit();
+
+    let fork_req = one(&d.command(Command::Fork).unwrap());
+    assert_eq!(fork_req["method"], "session/fork");
+    // A prompt sent before `session/fork` replies is queued, not sent to `s1`.
+    let immediate = d.command(Command::prompt("after fork")).unwrap();
+    assert!(immediate.is_empty(), "must queue until fork opens");
+
+    let _ = feed(
+        &mut d,
+        &[result(
+            fork_req["id"].as_str().unwrap(),
+            json!({ "sessionId": "s2" }),
+        )],
+    );
+    let flushed = one(&d.poll_transmit());
+    assert_eq!(flushed["method"], "session/prompt");
+    assert_eq!(flushed["params"]["sessionId"], "s2");
 }

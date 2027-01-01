@@ -301,7 +301,7 @@ fn settings_path(harness: Harness, cwd: &str) -> Option<String> {
         Harness::Opencode => Some(format!("{dir}/opencode.json")),
         // agy documents no per-project settings file for the CLI.
         Harness::Antigravity => Some("\"$HOME\"/.gemini/antigravity-cli/settings.json".to_owned()),
-        Harness::Copilot | Harness::Pi => None,
+        Harness::Copilot | Harness::Pi | Harness::Vibe => None,
     }
 }
 
@@ -464,7 +464,7 @@ pub fn merge_settings(
             }
             Ok((out, skipped))
         }
-        h @ (Harness::Copilot | Harness::Pi) => Err(SettingsError::Unsupported(h)),
+        h @ (Harness::Copilot | Harness::Pi | Harness::Vibe) => Err(SettingsError::Unsupported(h)),
     }
 }
 

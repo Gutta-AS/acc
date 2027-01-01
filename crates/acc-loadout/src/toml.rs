@@ -99,28 +99,129 @@ impl Document {
 
     /// Every table, sub-tables included, in file order.
     pub fn tables(&self) -> Vec<Table> {
+        self.sections().into_iter().map(|s| s.table).collect()
+    }
+
+    fn sections(&self) -> Vec<Section> {
         let mut out = Vec::new();
-        let mut open: Option<(String, usize)> = None;
-        let close = |out: &mut Vec<Table>, open: &Option<(String, usize)>, boundary: usize| {
-            let Some((name, start)) = open else { return };
+        let mut open: Option<(String, bool, usize)> = None;
+        let close = |out: &mut Vec<Section>, open: &Option<(String, bool, usize)>, boundary: usize| {
+            let Some((name, is_array, start)) = open else {
+                return;
+            };
             let mut end = boundary;
             while end > start + 1 && self.lines[end - 1].trim().is_empty() {
                 end -= 1;
             }
-            out.push(Table {
-                name: name.clone(),
-                entries: parse_entries(&self.lines[start + 1..end]),
-                lines: *start..end,
+            out.push(Section {
+                is_array: *is_array,
+                table: Table {
+                    name: name.clone(),
+                    entries: parse_entries(&self.lines[start + 1..end]),
+                    lines: *start..end,
+                },
             });
         };
         for (number, line) in self.lines.iter().enumerate() {
-            if let Some(name) = table_header(line) {
+            if let Some((name, is_array)) = table_header_info(line) {
                 close(&mut out, &open, number);
-                open = Some((name, number));
+                open = Some((name, is_array, number));
             }
         }
         close(&mut out, &open, self.lines.len());
         out
+    }
+
+    /// Every `[[array_name]]` element in file order, with its following
+    /// `[array_name.*]` sub-tables folded into nested [`Toml::Table`]s.
+    pub fn array_tables(&self, array_name: &str) -> Vec<Table> {
+        let prefix = format!("{array_name}.");
+        let sections = self.sections();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < sections.len() {
+            if sections[i].is_array && sections[i].table.name == array_name {
+                let start = sections[i].table.lines.start;
+                let mut end = sections[i].table.lines.end;
+                let mut entries = sections[i].table.entries.clone();
+                i += 1;
+                while i < sections.len() && !sections[i].is_array {
+                    let Some(rel) = sections[i].table.name.strip_prefix(&prefix) else {
+                        break;
+                    };
+                    insert_nested(&mut entries, rel, sections[i].table.entries.clone());
+                    end = sections[i].table.lines.end;
+                    i += 1;
+                }
+                out.push(Table {
+                    name: array_name.to_owned(),
+                    entries,
+                    lines: start..end,
+                });
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Replaces the `[[array_name]]` element whose `key_field` equals
+    /// `key_value` (or appends one after the last sibling) with `entries`.
+    pub fn set_array_table(
+        &mut self,
+        array_name: &str,
+        key_field: &str,
+        key_value: &str,
+        entries: &[(String, Toml)],
+    ) {
+        let mut block = vec![format!("[[{}]]", header_key(array_name))];
+        render_entries(array_name, entries, &mut block);
+        let items = self.array_tables(array_name);
+        let existing = items
+            .iter()
+            .find(|t| t.get(key_field).and_then(Toml::as_str) == Some(key_value));
+        if let Some(target) = existing {
+            let range = target.lines.clone();
+            self.lines.splice(range, block);
+        } else {
+            let at = match items.last() {
+                Some(last) => last.lines.end,
+                None => {
+                    let mut at = self.lines.len();
+                    while at > 0 && self.lines[at - 1].trim().is_empty() {
+                        at -= 1;
+                    }
+                    at
+                }
+            };
+            if at > 0 {
+                block.insert(0, String::new());
+            }
+            let tail = self.lines.split_off(at);
+            self.lines.extend(block);
+            self.lines.extend(tail);
+        }
+        if self.lines.last().is_none_or(|l| !l.is_empty()) {
+            self.lines.push(String::new());
+        }
+    }
+
+    /// Removes the `[[array_name]]` element whose `key_field` equals
+    /// `key_value`, together with its sub-tables and one preceding blank line.
+    pub fn remove_array_table(&mut self, array_name: &str, key_field: &str, key_value: &str) {
+        let Some(target) = self
+            .array_tables(array_name)
+            .into_iter()
+            .find(|t| t.get(key_field).and_then(Toml::as_str) == Some(key_value))
+        else {
+            return;
+        };
+        let mut start = target.lines.start;
+        let end = target.lines.end;
+        if start > 0 && self.lines[start - 1].trim().is_empty() {
+            start -= 1;
+        }
+        self.lines.drain(start..end);
     }
 
     /// `[name]` with its direct sub-tables folded in (`[a.b.env]` → `env`).
@@ -272,16 +373,59 @@ impl Document {
     }
 }
 
-/// The dotted name of a `[table]` or `[[array]]` header line.
-fn table_header(line: &str) -> Option<String> {
+struct Section {
+    is_array: bool,
+    table: Table,
+}
+
+fn insert_nested(entries: &mut Vec<(String, Toml)>, dotted: &str, sub: Vec<(String, Toml)>) {
+    match dotted.split_once('.') {
+        None => {
+            if let Some((_, Toml::Table(existing))) = entries.iter_mut().find(|(k, _)| k == dotted) {
+                existing.extend(sub);
+            } else {
+                entries.push((dotted.to_owned(), Toml::Table(sub)));
+            }
+        }
+        Some((head, rest)) => {
+            if let Some((_, Toml::Table(existing))) = entries.iter_mut().find(|(k, _)| k == head) {
+                insert_nested(existing, rest, sub);
+            } else {
+                let mut child = Vec::new();
+                insert_nested(&mut child, rest, sub);
+                entries.push((head.to_owned(), Toml::Table(child)));
+            }
+        }
+    }
+}
+
+fn render_entries(prefix: &str, entries: &[(String, Toml)], block: &mut Vec<String>) {
+    let mut subtables = Vec::new();
+    for (key, value) in entries {
+        match value {
+            Toml::Table(pairs) => subtables.push((key, pairs)),
+            v => block.push(format!("{} = {}", bare_key(key), render(v))),
+        }
+    }
+    for (key, pairs) in subtables {
+        let sub_prefix = format!("{}.{key}", prefix);
+        block.push(String::new());
+        block.push(format!("[{}.{}]", header_key(prefix), bare_key(key)));
+        render_entries(&sub_prefix, pairs, block);
+    }
+}
+
+/// The dotted name of a `[table]` or `[[array]]` header line, and whether it
+/// is an array-of-tables header (`[[...]]`).
+fn table_header_info(line: &str) -> Option<(String, bool)> {
     let trimmed = line.trim();
-    let (inner, close) = match (trimmed.strip_prefix("[["), trimmed.strip_prefix('[')) {
-        (Some(rest), _) => (rest, "]]"),
-        (None, Some(rest)) => (rest, "]"),
+    let (inner, close, is_array) = match (trimmed.strip_prefix("[["), trimmed.strip_prefix('[')) {
+        (Some(rest), _) => (rest, "]]", true),
+        (None, Some(rest)) => (rest, "]", false),
         (None, None) => return None,
     };
     let end = inner.find(close)?;
-    Some(dotted_key(&inner[..end]))
+    Some((dotted_key(&inner[..end]), is_array))
 }
 
 /// `a."b c".d` → `a.b c.d`
