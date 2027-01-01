@@ -4030,6 +4030,209 @@ fn a_session_lost_while_open_is_reported_as_not_found() {
     assert_eq!(d.failure(), None);
 }
 
+/// An opencode session whose background subagent (child session
+/// `ses_child`) runs on after the prompt that launched it.
+fn opencode_with_background_child() -> AcpDriver {
+    let mut d = driver(Harness::Opencode, Start::New);
+    d.handshake();
+    feed(&mut d, &[result("acc-0", init_result(json!({})))]);
+    let new = one(&d.poll_transmit());
+    feed(&mut d, &[result(new["id"].clone(), json!({ "sessionId": "s1" }))]);
+    d.poll_transmit();
+    let prompt = one(&d.command(Command::prompt("launch")).expect("prompt"));
+    let events = feed(
+        &mut d,
+        &[
+            update(
+                "s1",
+                json!({ "sessionUpdate": "tool_call", "toolCallId": "sub1", "name": "subagent",
+                        "title": "subagent", "kind": "think", "status": "in_progress",
+                        "rawInput": { "agent": "general", "description": "Look", "prompt": "Look" } }),
+            ),
+            update(
+                "s1",
+                json!({ "sessionUpdate": "tool_call_update", "toolCallId": "sub1", "status": "completed",
+                        "rawOutput": { "metadata": { "sessionID": "ses_child", "status": "running" } } }),
+            ),
+            result(prompt["id"].clone(), json!({ "stopReason": "end_turn" })),
+        ],
+    );
+    assert_eq!(states(&events).last(), Some(&RunState::Waiting));
+    d.take_events();
+    d
+}
+
+fn opencode_asks(id: u64, tool: &str, child: Option<&str>) -> Value {
+    let mut call = json!({ "toolCallId": tool, "name": "shell", "title": tool, "kind": "execute",
+                           "status": "pending", "rawInput": { "command": "ls" } });
+    if let Some(child) = child {
+        call["_meta"] = json!({ "opencode/child-session": { "id": child, "parentID": "s1", "depth": 1 } });
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": {
+        "sessionId": "s1", "toolCall": call,
+        "options": [{ "optionId": "once", "name": "Allow once", "kind": "allow_once" }] } })
+}
+
+fn withdrawn(id: u64) -> Value {
+    json!({ "jsonrpc": "2.0", "method": "$/cancel_request", "params": { "requestId": id } })
+}
+
+fn resolved(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::PermissionResolved { request_id } => Some(request_id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+const PERMISSION: RunState = RunState::Blocked {
+    kind: BlockKind::Permission,
+};
+const QUESTION: RunState = RunState::Blocked {
+    kind: BlockKind::Question,
+};
+
+#[test]
+fn interrupt_cancels_the_turns_requests_and_keeps_background_ones() {
+    let mut d = opencode_with_background_child();
+    let prompt = one(&d.command(Command::prompt("next")).expect("prompt"));
+    feed(
+        &mut d,
+        &[
+            opencode_asks(5, "call_2", None),
+            opencode_asks(4, "ses_child:call_1", Some("ses_child")),
+        ],
+    );
+    d.take_events();
+
+    let msgs = sent(&d.command(Command::Interrupt).expect("interrupt"));
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
+    assert_eq!(msgs[0]["id"], 5);
+    assert_eq!(msgs[0]["result"]["outcome"]["outcome"], "cancelled");
+    assert_eq!(msgs[1]["method"], "session/cancel");
+    assert_eq!(resolved(&d.take_events()), ["5"]);
+
+    let events = feed(
+        &mut d,
+        &[result(prompt["id"].clone(), json!({ "stopReason": "cancelled" }))],
+    );
+    assert!(resolved(&events).is_empty());
+    assert!(states(&events).is_empty(), "still blocked: {events:?}");
+    assert_eq!(d.state.as_ref().map(|s| &s.0), Some(&PERMISSION));
+    assert_eq!(d.quiet_after_ms(), None, "a pending permission isn't silence");
+
+    // The agent withdraws it: nothing is left to answer.
+    let events = feed(&mut d, &[withdrawn(4)]);
+    assert_eq!(resolved(&events), ["4"]);
+    assert_eq!(states(&events), [RunState::Waiting]);
+    assert!(
+        d.command(Command::AnswerPermission {
+            request_id: "4".into(),
+            option_id: "once".into()
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn a_background_childs_form_outlives_the_turn() {
+    let mut d = opencode_with_background_child();
+    let prompt = one(&d.command(Command::prompt("next")).expect("prompt"));
+    // opencode names neither the child nor its tool call here.
+    feed(
+        &mut d,
+        &[
+            json!({ "jsonrpc": "2.0", "id": 6, "method": "elicitation/create", "params": {
+            "mode": "form", "sessionId": "s1", "message": "Look: Which runtime?",
+            "requestedSchema": { "type": "object", "properties": { "q0": { "type": "string" } } } } }),
+        ],
+    );
+    let events = feed(
+        &mut d,
+        &[
+            update("s1", text_chunk("agent_message_chunk", "next")),
+            result(prompt["id"].clone(), json!({ "stopReason": "end_turn" })),
+        ],
+    );
+    assert!(resolved(&events).is_empty());
+    assert!(states(&events).is_empty(), "still blocked: {events:?}");
+    assert_eq!(d.state.as_ref().map(|s| &s.0), Some(&QUESTION));
+    d.take_events();
+    let answer = one(&d
+        .command(Command::AnswerPermission {
+            request_id: "6".into(),
+            option_id: "decline".into(),
+        })
+        .expect("still open"));
+    assert_eq!(answer["result"]["action"], "decline");
+    assert_eq!(states(&d.take_events()), [RunState::Waiting]);
+}
+
+#[test]
+fn a_job_keeps_its_permission_after_its_call_returned() {
+    // The call moves to the background while its permission waits.
+    let mut d = opencode_with_background_child();
+    let prompt = one(&d.command(Command::prompt("script")).expect("prompt"));
+    let events = feed(
+        &mut d,
+        &[
+            opencode_asks(7, "call_script", None),
+            update(
+                "s1",
+                json!({ "sessionUpdate": "tool_call_update", "toolCallId": "call_script", "status": "completed",
+                        "rawOutput": { "metadata": { "jobID": "cm_1" } } }),
+            ),
+            result(prompt["id"].clone(), json!({ "stopReason": "end_turn" })),
+        ],
+    );
+    assert!(resolved(&events).is_empty(), "{events:?}");
+    assert_eq!(states(&events).last(), Some(&PERMISSION));
+
+    // It asks again once the call is long done. opencode asks one request
+    // at a time, so the first was answered by another client.
+    let events = feed(&mut d, &[opencode_asks(8, "call_script", None)]);
+    assert_eq!(resolved(&events), ["7"]);
+    assert!(!events.iter().any(|e| matches!(e, Event::ItemStarted { .. })));
+    let msgs = sent(&d.command(Command::Interrupt).expect("interrupt"));
+    assert_eq!(msgs.len(), 1, "only session/cancel: {msgs:?}");
+}
+
+#[test]
+fn a_foreground_request_still_ends_with_its_turn() {
+    let mut d = opencode_with_background_child();
+    let prompt = one(&d.command(Command::prompt("next")).expect("prompt"));
+    let events = feed(
+        &mut d,
+        &[
+            opencode_asks(9, "call_2", None),
+            result(prompt["id"].clone(), json!({ "stopReason": "end_turn" })),
+        ],
+    );
+    assert_eq!(resolved(&events), ["9"]);
+    assert_eq!(states(&events).last(), Some(&RunState::Waiting));
+}
+
+#[test]
+fn a_background_childs_running_tool_isnt_silence_while_its_updates_are_reported() {
+    let mut d = opencode_with_background_child();
+    let prompt = one(&d.command(Command::prompt("next")).expect("prompt"));
+    feed(&mut d, &[opencode_asks(4, "ses_child:call_1", Some("ses_child"))]);
+    d.command(Command::AnswerPermission {
+        request_id: "4".into(),
+        option_id: "once".into(),
+    })
+    .expect("answer");
+    feed(&mut d, &[update("s1", text_chunk("agent_message_chunk", "next"))]);
+    assert_eq!(d.quiet_after_ms(), None, "a prompt runs and so does the tool");
+    feed(
+        &mut d,
+        &[result(prompt["id"].clone(), json!({ "stopReason": "end_turn" }))],
+    );
+    assert_eq!(d.quiet_after_ms(), Some(WOKEN_TURN_QUIET_MS));
+}
+
 #[test]
 fn a_prompt_to_the_session_new_just_closed_does_not_lose_the_new_one() {
     let caps = json!({ "sessionCapabilities": { "close": {} } });
