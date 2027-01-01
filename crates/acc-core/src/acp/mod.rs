@@ -2885,12 +2885,15 @@ impl AcpDriver {
         }
     }
 
-    /// `cfg.model` for a session just opened. Cursor and Copilot already got
-    /// it as a launch flag (see [`launch_spec`]); for agents that only take
-    /// the model as a config option or legacy field (opencode), nothing
-    /// applies it otherwise, so every new session falls back to the agent's
-    /// own default instead of what the caller asked for.
+    /// `cfg.model` for a session just opened. Cursor, Copilot and Vibe already
+    /// got it at launch (see [`launch_spec`]); for agents that only take the
+    /// model as a config option or legacy field (opencode), nothing applies it
+    /// otherwise, so every new session falls back to the agent's own default
+    /// instead of what the caller asked for.
     fn apply_startup_model(&mut self) -> Vec<u8> {
+        if self.harness == Harness::Vibe {
+            return Vec::new();
+        }
         let Some(model) = self.cfg.model.clone() else {
             return Vec::new();
         };
