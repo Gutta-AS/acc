@@ -19,7 +19,7 @@ let fixture = try! Data(contentsOf: root.appendingPathComponent(
     "crates/acc-core/tests/fixtures/claude/permission-deny.ndjson"))
 
 check(!accVersion().isEmpty, "version")
-check(harnesses().count == 7, "seven harnesses")
+check(harnesses().count == 8, "eight harnesses")
 
 let session = try! Session(config: SessionConfig(harness: .claude, cwd: "/home/v/proj", opening: .new))
 check(session.launchSpec().program == "claude", "launch program")
@@ -38,7 +38,7 @@ while offset < fixture.count {
     offset = end
     for event in got.events {
         switch event {
-        case let .permissionRequested(requestId, _, options, _, _, _, _, _) where !answered:
+        case let .permissionRequested(requestId, _, options, _, _, _, _, _, _) where !answered:
             let deny = options.first { $0.id.lowercased().contains("deny") || $0.id.lowercased().contains("reject") }!
             let bytes = try! session.send(command: .answerPermission(requestId: requestId, optionId: deny.id))
             check(String(decoding: bytes, as: UTF8.self).contains(requestId), "answer carries request id")
