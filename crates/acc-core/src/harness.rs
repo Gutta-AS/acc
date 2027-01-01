@@ -144,6 +144,36 @@ impl Harness {
         }
     }
 
+    /// Short canonical lowercase slug (`claude`, `codex`, `cursor`, `copilot`,
+    /// `pi`, `opencode`, `antigravity`, `vibe`), matching serde serialization.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Harness::Claude => "claude",
+            Harness::Codex => "codex",
+            Harness::Cursor => "cursor",
+            Harness::Copilot => "copilot",
+            Harness::Pi => "pi",
+            Harness::Opencode => "opencode",
+            Harness::Antigravity => "antigravity",
+            Harness::Vibe => "vibe",
+        }
+    }
+
+    /// Parses a harness from its [`Harness::slug`], [`Harness::id`] (`claude-code`,
+    /// `cursor-agent`), or any executable in [`Harness::programs`] (`agent`,
+    /// `agy`, `grok`, `vibe-acp`), case-insensitively.
+    pub fn parse(s: &str) -> Option<Self> {
+        let norm = s.trim();
+        if norm.is_empty() {
+            return None;
+        }
+        Harness::ALL.into_iter().find(|h| {
+            h.slug().eq_ignore_ascii_case(norm)
+                || h.id().eq_ignore_ascii_case(norm)
+                || h.programs().iter().any(|p| p.eq_ignore_ascii_case(norm))
+        })
+    }
+
     /// Stable id, matching the `app=` value used in OSC 7501 where one exists.
     pub fn id(self) -> &'static str {
         match self {
@@ -574,9 +604,52 @@ pub fn opencode_auto(permission: Option<&str>) -> bool {
     )
 }
 
+/// Error returned by [`Harness::from_str`](std::str::FromStr::from_str).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseHarnessError(pub String);
+
+impl std::fmt::Display for ParseHarnessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<_> = Harness::ALL.iter().map(|h| h.slug()).collect();
+        write!(
+            f,
+            "unknown harness {:?} (expected one of: {})",
+            self.0,
+            names.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for ParseHarnessError {}
+
+impl std::str::FromStr for Harness {
+    type Err = ParseHarnessError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Harness::parse(s).ok_or_else(|| ParseHarnessError(s.to_owned()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slug_and_parse_cover_all_harnesses_and_aliases() {
+        for h in Harness::ALL {
+            assert_eq!(Harness::parse(h.slug()), Some(h));
+            assert_eq!(Harness::parse(h.id()), Some(h));
+            for p in h.programs() {
+                assert_eq!(Harness::parse(p), Some(h));
+            }
+            assert_eq!(h.slug().parse::<Harness>(), Ok(h));
+        }
+        assert_eq!(Harness::parse(" CLAUDE-CODE "), Some(Harness::Claude));
+        assert_eq!(Harness::parse("agy"), Some(Harness::Antigravity));
+        assert_eq!(Harness::parse("grok"), Some(Harness::Cursor));
+        assert_eq!(Harness::parse(""), None);
+        assert!("not-a-harness".parse::<Harness>().is_err());
+    }
 
     #[test]
     fn ids_are_unique() {

@@ -44,10 +44,14 @@
 //!                     .expect_json()
 //!                     .build(),
 //!             ),
-//!             Node::map("swarm", "steps.subtasks.json.subtasks", worker)
-//!                 .max_concurrency(4)
-//!                 .merge(MergeStrategy::Squash)
-//!                 .build(),
+//!             Node::merge(
+//!                 "integrate",
+//!                 Node::map("swarm", "steps.subtasks.json.subtasks", worker)
+//!                     .max_concurrency(4)
+//!                     .build(),
+//!             )
+//!             .strategy(MergeStrategy::Squash)
+//!             .build(),
 //!         ],
 //!     ));
 //!
@@ -65,7 +69,7 @@ use acc_core::session::SpendCap;
 use serde_json::Value;
 
 use crate::spec::{
-    AgentDefaults, AgentSpec, ConflictPolicy, GateSpec, InputSpec, MapSpec, MergeStrategy, Node,
+    AgentDefaults, AgentSpec, ConflictPolicy, GateSpec, InputSpec, MapSpec, MergeSpec, MergeStrategy, Node,
     OutputFormat, ParallelSpec, RetrySpec, SCHEMA_VERSION, SequenceSpec, ShellSpec, Workflow, WorktreeSpec,
 };
 
@@ -262,6 +266,18 @@ impl Node {
         })
     }
 
+    /// Wraps any `body` node and merges all isolated git worktrees it produces.
+    pub fn merge(id: impl Into<String>, body: Node) -> MergeBuilder {
+        MergeBuilder {
+            spec: MergeSpec {
+                id: id.into(),
+                strategy: MergeStrategy::Merge,
+                on_conflict: ConflictPolicy::Fail,
+                body: Box::new(body),
+            },
+        }
+    }
+
     /// Sequential composition: runs `steps` in order.
     pub fn sequence(id: impl Into<String>, steps: Vec<Node>) -> Node {
         Node::Sequence(SequenceSpec { id: id.into(), steps })
@@ -275,8 +291,6 @@ impl Node {
                 branches,
                 max_concurrency: None,
                 fail_fast: false,
-                merge: MergeStrategy::None,
-                on_conflict: ConflictPolicy::Fail,
             },
         }
     }
@@ -291,8 +305,6 @@ impl Node {
                 max_concurrency: None,
                 fail_fast: false,
                 body: Box::new(body),
-                merge: MergeStrategy::None,
-                on_conflict: ConflictPolicy::Fail,
             },
         }
     }
@@ -487,6 +499,30 @@ impl WorktreeBuilder {
     }
 }
 
+/// Fluent builder for [`Node::Merge`].
+#[derive(Debug, Clone)]
+pub struct MergeBuilder {
+    spec: MergeSpec,
+}
+
+impl MergeBuilder {
+    #[must_use]
+    pub fn strategy(mut self, strategy: MergeStrategy) -> Self {
+        self.spec.strategy = strategy;
+        self
+    }
+
+    #[must_use]
+    pub fn on_conflict(mut self, policy: ConflictPolicy) -> Self {
+        self.spec.on_conflict = policy;
+        self
+    }
+
+    pub fn build(self) -> Node {
+        Node::Merge(self.spec)
+    }
+}
+
 /// Fluent builder for [`Node::Parallel`].
 #[derive(Debug, Clone)]
 pub struct ParallelBuilder {
@@ -503,18 +539,6 @@ impl ParallelBuilder {
     #[must_use]
     pub fn fail_fast(mut self, fail_fast: bool) -> Self {
         self.spec.fail_fast = fail_fast;
-        self
-    }
-
-    #[must_use]
-    pub fn merge(mut self, strategy: MergeStrategy) -> Self {
-        self.spec.merge = strategy;
-        self
-    }
-
-    #[must_use]
-    pub fn on_conflict(mut self, policy: ConflictPolicy) -> Self {
-        self.spec.on_conflict = policy;
         self
     }
 
@@ -545,18 +569,6 @@ impl MapBuilder {
     #[must_use]
     pub fn fail_fast(mut self, fail_fast: bool) -> Self {
         self.spec.fail_fast = fail_fast;
-        self
-    }
-
-    #[must_use]
-    pub fn merge(mut self, strategy: MergeStrategy) -> Self {
-        self.spec.merge = strategy;
-        self
-    }
-
-    #[must_use]
-    pub fn on_conflict(mut self, policy: ConflictPolicy) -> Self {
-        self.spec.on_conflict = policy;
         self
     }
 

@@ -328,6 +328,13 @@ fn print_node_tree(node: &Node, depth: usize) {
             println!("{indent}- retry {} (max_retries={})", s.id, s.max_retries);
             print_node_tree(&s.body, depth + 1);
         }
+        Node::Merge(s) => {
+            println!(
+                "{indent}- merge {} ({:?}, on_conflict={:?})",
+                s.id, s.strategy, s.on_conflict
+            );
+            print_node_tree(&s.body, depth + 1);
+        }
         Node::Gate(s) => {
             println!("{indent}- gate {}", s.id);
         }
@@ -342,7 +349,7 @@ fn print_node_tree(node: &Node, depth: usize) {
                 .max_concurrency
                 .map(|n| format!(" concurrency={n}"))
                 .unwrap_or_default();
-            println!("{indent}- parallel {}{conc} merge={:?}", s.id, s.merge);
+            println!("{indent}- parallel {}{conc}", s.id);
             for branch in &s.branches {
                 print_node_tree(branch, depth + 1);
             }
@@ -352,10 +359,7 @@ fn print_node_tree(node: &Node, depth: usize) {
                 .max_concurrency
                 .map(|n| format!(" concurrency={n}"))
                 .unwrap_or_default();
-            println!(
-                "{indent}- map {} over {}{conc} merge={:?}",
-                s.id, s.items_from, s.merge
-            );
+            println!("{indent}- map {} over {}{conc}", s.id, s.items_from);
             print_node_tree(&s.body, depth + 1);
         }
     }

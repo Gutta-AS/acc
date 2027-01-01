@@ -948,19 +948,9 @@ pub(crate) fn arg<T: for<'de> Deserialize<'de>>(value: JsValue, what: &str) -> R
         .map_err(|e| error("InvalidArgument", &format!("invalid {what}: {e}")))
 }
 
-/// A harness by the name records use (`claude`) or its id (`claude-code`).
+/// A harness by slug (`claude`), id (`claude-code`), or program (`agy`).
 pub(crate) fn harness(name: &str) -> Result<Harness, JsValue> {
-    Harness::ALL
-        .into_iter()
-        .find(|h| {
-            serde_json::to_value(h)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .as_deref()
-                == Some(name)
-                || h.id() == name
-        })
-        .ok_or_else(|| error("InvalidArgument", &format!("unknown harness {name:?}")))
+    Harness::parse(name).ok_or_else(|| error("InvalidArgument", &format!("unknown harness {name:?}")))
 }
 
 /// Byte offsets as JS numbers (exact up to 2^53).

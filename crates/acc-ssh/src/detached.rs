@@ -152,18 +152,9 @@ impl Detached {
             });
         }
         let offset = before.size();
-        let out = host.exec(&exec.script, &exec.stdin).await?;
-        if out.code == Some(EXIT_NO_SANDBOX) {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let reason = match scripts::parse_sandbox(&out.stdout_str()) {
-                Some(Sandboxed::None { reason }) => reason,
-                _ => stderr.trim().to_owned(),
-            };
-            return Err(Error::SandboxUnavailable(reason));
-        }
-        let out = out.ok()?;
+        let stdout = run_launch_exec(&host, exec).await?;
         let mut me = Self::attach(host, id, offset)?;
-        me.sandbox = scripts::parse_sandbox(&out.stdout_str());
+        me.sandbox = scripts::parse_sandbox(&stdout);
         Ok(me)
     }
 
@@ -343,6 +334,18 @@ impl Detached {
         inspect_one(&self.host, &self.dir).await
     }
 
+    /// Reads the harness's captured stderr file (`~/.acc/s/<id>/err`), if present.
+    pub async fn read_stderr(&self) -> String {
+        let err_path = format!("\"$HOME\"/{}/{}/err", acc_core::detached::ROOT, self.dir.id());
+        let script = format!("f={err_path}; [ -f \"$f\" ] && cat \"$f\"; true\n");
+        self.host
+            .exec(&script, b"")
+            .await
+            .ok()
+            .map(|o| o.stdout_str())
+            .unwrap_or_default()
+    }
+
     /// Asks the harness to exit (SIGTERM). Readers then drain the log and
     /// return [`Read::Exited`].
     pub async fn stop(&self) -> Result<()> {
@@ -361,6 +364,35 @@ impl Detached {
             .ok()
             .map(drop)
     }
+}
+
+/// Runs a detached launch [`acc_core::exec::Exec`], translating
+/// [`EXIT_NO_SANDBOX`] into [`Error::SandboxUnavailable`], and returns stdout.
+pub(crate) async fn run_launch_exec(host: &Host, exec: &acc_core::exec::Exec) -> Result<String> {
+    let out = host.exec(&exec.script, &exec.stdin).await?;
+    if out.code == Some(EXIT_NO_SANDBOX) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let reason = match scripts::parse_sandbox(&out.stdout_str()) {
+            Some(Sandboxed::None { reason }) => reason,
+            _ => stderr.trim().to_owned(),
+        };
+        return Err(Error::SandboxUnavailable(reason));
+    }
+    Ok(out.ok()?.stdout_str())
+}
+
+/// Inspects a single session on `host` and parses its `spec.json`.
+#[cfg(feature = "drivers")]
+pub(crate) async fn load_spec(host: &Host, id: &str) -> Result<acc_core::session::SessionSpec> {
+    let dir = SessionDir::new(id).ok_or_else(|| Error::InvalidId(id.to_owned()))?;
+    let (status, spec_json) = inspect_one(host, &dir).await?;
+    if status == Status::Missing {
+        return Err(Error::NotResumable(id.to_owned()));
+    }
+    spec_json
+        .as_deref()
+        .and_then(acc_core::session::SessionSpec::from_json)
+        .ok_or_else(|| Error::NotResumable(id.to_owned()))
 }
 
 /// A tag that keeps write ids unique across clients and app restarts.
