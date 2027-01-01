@@ -20,6 +20,20 @@ pub(super) struct EngineEnv<'a> {
     pub run_id: &'a str,
     pub defaults: &'a AgentDefaults,
     pub inputs: &'a BTreeMap<String, Value>,
+    pub trace_context: &'a BTreeMap<String, String>,
+    pub now_ms: Option<u64>,
+}
+
+fn stamp_timing(node: &mut ExecNode, now_ms: Option<u64>) {
+    let Some(now) = now_ms else {
+        return;
+    };
+    if node.status != NodeStatus::Pending && node.started_at_ms.is_none() {
+        node.started_at_ms = Some(now);
+    }
+    if node.status.is_terminal() && node.finished_at_ms.is_none() {
+        node.finished_at_ms = Some(now);
+    }
 }
 
 pub(super) fn instantiate_node(
@@ -148,6 +162,8 @@ pub(super) fn instantiate_node(
         instance_id,
         logical_id,
         status: NodeStatus::Pending,
+        started_at_ms: None,
+        finished_at_ms: None,
         local_bindings,
         inherited_worktree,
         inherited_steps,
@@ -212,6 +228,11 @@ fn make_worktree_name(run_id: &str, seq: u64, step_id: &str) -> String {
 }
 
 pub(super) fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &mut Vec<Action>) {
+    poll_node_inner(node, env, seq, actions);
+    stamp_timing(node, env.now_ms);
+}
+
+fn poll_node_inner(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &mut Vec<Action>) {
     if node.status.is_terminal() {
         return;
     }
@@ -269,9 +290,11 @@ pub(super) fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64,
             };
 
             let task_id = next_id(seq, "agent");
-            let mut labels = spec.labels.clone();
+            let mut labels = env.trace_context.clone();
+            labels.extend(spec.labels.clone());
             labels.insert("acc.flow.run".to_owned(), env.run_id.to_owned());
             labels.insert("acc.flow.step".to_owned(), instance_id.clone());
+            labels.insert("acc.flow.task".to_owned(), task_id.clone());
 
             let task = AgentTask {
                 task_id: task_id.clone(),
@@ -840,7 +863,25 @@ fn poll_fanout(
     }
 }
 
-pub(super) fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOutcome) -> bool {
+pub(super) fn complete_node(
+    node: &mut ExecNode,
+    task_id: &str,
+    outcome: &TaskOutcome,
+    now_ms: Option<u64>,
+) -> bool {
+    let handled = complete_node_inner(node, task_id, outcome, now_ms);
+    if handled {
+        stamp_timing(node, now_ms);
+    }
+    handled
+}
+
+fn complete_node_inner(
+    node: &mut ExecNode,
+    task_id: &str,
+    outcome: &TaskOutcome,
+    now_ms: Option<u64>,
+) -> bool {
     match &mut node.kind {
         ExecKind::Agent {
             spec,
@@ -1041,10 +1082,10 @@ pub(super) fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOu
                 }
                 return true;
             }
-            complete_node(child, task_id, outcome)
+            complete_node(child, task_id, outcome, now_ms)
         }
 
-        ExecKind::Retry { child, .. } => complete_node(child, task_id, outcome),
+        ExecKind::Retry { child, .. } => complete_node(child, task_id, outcome, now_ms),
 
         ExecKind::Merge {
             spec,
@@ -1086,7 +1127,7 @@ pub(super) fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOu
                     }
                 };
             }
-            complete_node(child, task_id, outcome)
+            complete_node(child, task_id, outcome, now_ms)
         }
 
         ExecKind::Gate { active_task_id, .. } => {
@@ -1127,7 +1168,7 @@ pub(super) fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOu
         | ExecKind::Parallel { children, .. }
         | ExecKind::Map { children, .. } => {
             for child in children.iter_mut() {
-                if complete_node(child, task_id, outcome) {
+                if complete_node(child, task_id, outcome, now_ms) {
                     return true;
                 }
             }
@@ -1273,7 +1314,7 @@ pub(super) fn has_waiting_gate(node: &ExecNode) -> bool {
     }
 }
 
-pub(super) fn collect_traces(node: &ExecNode, out: &mut Vec<NodeTrace>) {
+pub(super) fn collect_traces(node: &ExecNode, parent_instance_id: Option<&str>, out: &mut Vec<NodeTrace>) {
     let (kind, attempts, failure_kind) = match &node.kind {
         ExecKind::Agent { failure_kind, .. } => ("agent", 1, *failure_kind),
         ExecKind::Shell { .. } => ("shell", 1, None),
@@ -1287,22 +1328,26 @@ pub(super) fn collect_traces(node: &ExecNode, out: &mut Vec<NodeTrace>) {
     };
     out.push(NodeTrace {
         instance_id: node.instance_id.clone(),
+        parent_instance_id: parent_instance_id.map(str::to_owned),
         logical_id: node.logical_id.clone(),
         kind: kind.to_owned(),
         status: node.status.clone(),
         failure_kind,
         attempts,
+        started_at_ms: node.started_at_ms,
+        finished_at_ms: node.finished_at_ms,
         output: node.output.clone(),
     });
+    let parent = Some(node.instance_id.as_str());
     match &node.kind {
         ExecKind::Worktree { child, .. } | ExecKind::Retry { child, .. } | ExecKind::Merge { child, .. } => {
-            collect_traces(child, out);
+            collect_traces(child, parent, out);
         }
         ExecKind::Sequence { children, .. }
         | ExecKind::Parallel { children, .. }
         | ExecKind::Map { children, .. } => {
             for child in children {
-                collect_traces(child, out);
+                collect_traces(child, parent, out);
             }
         }
         ExecKind::Agent { .. } | ExecKind::Shell { .. } | ExecKind::Gate { .. } => {}

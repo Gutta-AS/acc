@@ -844,7 +844,10 @@ fn execute_batch(
                     }
                     let _ = write_manifest(out_dir, &manifest);
                 }
-                RunnerEvent::MergeWorktree { .. } | RunnerEvent::FlowFinished { .. } => {}
+                RunnerEvent::FlowStarted { .. }
+                | RunnerEvent::StepSessionUpdate { .. }
+                | RunnerEvent::MergeWorktree { .. }
+                | RunnerEvent::FlowFinished { .. } => {}
             },
             |_| GateDecision {
                 approved: true,

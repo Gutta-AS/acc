@@ -292,24 +292,32 @@ impl FlowManager {
                     let traces_c = traces_ev.clone();
 
                     let status_and_err = match &ev {
+                        RunnerEvent::FlowStarted { .. } | RunnerEvent::StepSessionUpdate { .. } => return,
                         RunnerEvent::ActionDispatched {
                             instance_id,
                             step_id,
                             kind,
+                            at_ms,
                             ..
                         } => {
                             if let Ok(mut list) = traces_c.lock() {
                                 if let Some(t) = list.iter_mut().find(|t| t.instance_id == *instance_id) {
                                     t.status = acc_flow::NodeStatus::Running;
                                     t.attempts += 1;
+                                    t.finished_at_ms = None;
                                 } else {
                                     list.push(NodeTrace {
                                         instance_id: instance_id.clone(),
+                                        parent_instance_id: instance_id
+                                            .rsplit_once('/')
+                                            .map(|(p, _)| p.to_owned()),
                                         logical_id: step_id.clone(),
                                         kind: kind.clone(),
                                         status: acc_flow::NodeStatus::Running,
                                         failure_kind: None,
                                         attempts: 1,
+                                        started_at_ms: Some(*at_ms),
+                                        finished_at_ms: None,
                                         output: None,
                                     });
                                 }
@@ -322,6 +330,7 @@ impl FlowManager {
                             ok,
                             failure_kind,
                             error,
+                            at_ms,
                             ..
                         } => {
                             if let Ok(mut list) = traces_c.lock() {
@@ -335,14 +344,20 @@ impl FlowManager {
                                 if let Some(t) = list.iter_mut().find(|t| t.instance_id == *instance_id) {
                                     t.status = new_status;
                                     t.failure_kind = *failure_kind;
+                                    t.finished_at_ms = Some(*at_ms);
                                 } else {
                                     list.push(NodeTrace {
                                         instance_id: instance_id.clone(),
+                                        parent_instance_id: instance_id
+                                            .rsplit_once('/')
+                                            .map(|(p, _)| p.to_owned()),
                                         logical_id: step_id.clone(),
                                         kind: "step".into(),
                                         status: new_status,
                                         failure_kind: *failure_kind,
                                         attempts: 1,
+                                        started_at_ms: None,
+                                        finished_at_ms: Some(*at_ms),
                                         output: None,
                                     });
                                 }

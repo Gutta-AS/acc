@@ -23,6 +23,7 @@ use acc_core::state::{BlockKind, RunState};
 use acc_core::worktree::{self, EXIT_CONFLICT};
 use acc_ssh::{Host, ManagedSession, PollResult, WireRecorder};
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::engine::{
@@ -56,6 +57,12 @@ pub struct RunnerConfig {
     pub default_timeout_secs: u64,
     /// Automatically approve [`Action::AwaitGate`] steps without calling a gate handler.
     pub auto_approve_gates: bool,
+    /// Emit live [`RunnerEvent::StepSessionUpdate`] hooks while agent steps are running
+    /// (tool calls, turns, permissions, state changes, usage updates; default `true`).
+    pub emit_step_events: bool,
+    /// Also emit high-frequency `Event::ItemDelta` text chunks inside
+    /// [`RunnerEvent::StepSessionUpdate`] (default `false`).
+    pub emit_step_deltas: bool,
 }
 
 impl RunnerConfig {
@@ -69,6 +76,8 @@ impl RunnerConfig {
             keep_sessions: false,
             default_timeout_secs: 600,
             auto_approve_gates: false,
+            emit_step_events: true,
+            emit_step_deltas: false,
         }
     }
 }
@@ -84,12 +93,31 @@ pub struct GateDecision {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum RunnerEvent {
+    /// Emitted once when [`FlowRunner::run`] begins executing a workflow.
+    FlowStarted {
+        run_id: String,
+        workflow_name: String,
+        at_ms: u64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        trace_context: BTreeMap<String, String>,
+    },
     ActionDispatched {
         task_id: String,
         instance_id: String,
         step_id: String,
         kind: String,
         detail: String,
+        at_ms: u64,
+    },
+    /// Live mid-step session event emitted while an agent step is executing
+    /// (controlled by [`RunnerConfig::emit_step_events`] / `emit_step_deltas`).
+    StepSessionUpdate {
+        task_id: String,
+        instance_id: String,
+        step_id: String,
+        session_id: String,
+        at_ms: u64,
+        session_event: Box<Event>,
     },
     TaskFinished {
         task_id: String,
@@ -100,6 +128,7 @@ pub enum RunnerEvent {
         failure_kind: Option<AgentFailureKind>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        at_ms: u64,
         wall_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcome: Option<Box<TaskOutcome>>,
@@ -109,6 +138,7 @@ pub enum RunnerEvent {
         worktree: String,
         branch: String,
         merged: bool,
+        at_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
@@ -117,7 +147,23 @@ pub enum RunnerEvent {
         status: FlowStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        at_ms: u64,
+        wall_ms: u64,
     },
+}
+
+impl RunnerEvent {
+    /// Wall-clock timestamp (ms since Unix epoch) when this event was emitted.
+    pub fn at_ms(&self) -> u64 {
+        match self {
+            RunnerEvent::FlowStarted { at_ms, .. }
+            | RunnerEvent::ActionDispatched { at_ms, .. }
+            | RunnerEvent::StepSessionUpdate { at_ms, .. }
+            | RunnerEvent::TaskFinished { at_ms, .. }
+            | RunnerEvent::MergeWorktree { at_ms, .. }
+            | RunnerEvent::FlowFinished { at_ms, .. } => *at_ms,
+        }
+    }
 }
 
 /// Portable run report written to `flow-run.json` and returned by [`FlowRunner::run`].
@@ -129,7 +175,13 @@ pub struct FlowRunReport {
     pub status: FlowStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub finished_at_ms: u64,
     pub wall_ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trace_context: BTreeMap<String, String>,
     pub total_cost_usd: f64,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
@@ -165,12 +217,22 @@ impl FlowRunner {
                 .map_err(|e| FlowError::Execution(format!("create out dir {}: {e}", dir.display())))?;
         }
 
+        let started_at_ms = now_ms();
         let started = Instant::now();
         let config = Arc::new(config);
         let mut join_set: JoinSet<(String, String, String, u64, TaskOutcome)> = JoinSet::new();
+        let (step_ev_tx, mut step_ev_rx) = mpsc::unbounded_channel::<RunnerEvent>();
+
+        on_event(RunnerEvent::FlowStarted {
+            run_id: engine.run_id().to_owned(),
+            workflow_name: engine.workflow().name.clone(),
+            at_ms: started_at_ms,
+            trace_context: engine.trace_context().clone(),
+        });
 
         loop {
-            let actions = engine.poll();
+            let poll_ts = now_ms();
+            let actions = engine.poll_at(poll_ts);
             let mut did_sync_progress = false;
             for action in actions {
                 let (kind, detail) = describe_action(&action);
@@ -181,6 +243,7 @@ impl FlowRunner {
                     step_id,
                     kind: kind.to_owned(),
                     detail,
+                    at_ms: poll_ts,
                 });
 
                 match action {
@@ -195,15 +258,19 @@ impl FlowRunner {
                             on_gate(&gate)
                         };
                         let wall_ms = elapsed_ms(t0);
+                        let done_ms = now_ms();
                         let outcome = TaskOutcome::GateResolved {
                             approved: decision.approved,
                             feedback: decision.feedback,
                         };
                         let (ok, failure_kind, err) = outcome_summary(&outcome);
-                        engine.complete(TaskResult {
-                            task_id: gate.task_id.clone(),
-                            outcome: outcome.clone(),
-                        })?;
+                        engine.complete_at(
+                            TaskResult {
+                                task_id: gate.task_id.clone(),
+                                outcome: outcome.clone(),
+                            },
+                            done_ms,
+                        )?;
                         on_event(RunnerEvent::TaskFinished {
                             task_id: gate.task_id,
                             instance_id: gate.instance_id,
@@ -211,10 +278,11 @@ impl FlowRunner {
                             ok,
                             failure_kind,
                             error: err,
+                            at_ms: done_ms,
                             wall_ms,
                             outcome: Some(Box::new(outcome)),
                         });
-                        persist_report(&engine, &config, started);
+                        persist_report(&engine, &config, started_at_ms, started);
                         did_sync_progress = true;
                     }
                     Action::PrepareWorktree(task) => {
@@ -244,12 +312,13 @@ impl FlowRunner {
                     Action::RunAgent(task) => {
                         let h = host.clone();
                         let cfg = config.clone();
+                        let ev_tx = step_ev_tx.clone();
                         let tid = task.task_id.clone();
                         let inst = task.instance_id.clone();
                         let sid = task.step_id.clone();
                         join_set.spawn(async move {
                             let t0 = Instant::now();
-                            let outcome = execute_agent_task(h, cfg, *task).await;
+                            let outcome = execute_agent_task(h, cfg, *task, ev_tx).await;
                             (tid, inst, sid, elapsed_ms(t0), outcome)
                         });
                     }
@@ -276,11 +345,15 @@ impl FlowRunner {
                             on_event(ev);
                         }
                         let wall_ms = elapsed_ms(t0);
+                        let done_ms = now_ms();
                         let (ok, failure_kind, err) = outcome_summary(&outcome);
-                        engine.complete(TaskResult {
-                            task_id: tid.clone(),
-                            outcome: outcome.clone(),
-                        })?;
+                        engine.complete_at(
+                            TaskResult {
+                                task_id: tid.clone(),
+                                outcome: outcome.clone(),
+                            },
+                            done_ms,
+                        )?;
                         on_event(RunnerEvent::TaskFinished {
                             task_id: tid,
                             instance_id: inst,
@@ -288,13 +361,18 @@ impl FlowRunner {
                             ok,
                             failure_kind,
                             error: err,
+                            at_ms: done_ms,
                             wall_ms,
                             outcome: Some(Box::new(outcome)),
                         });
-                        persist_report(&engine, &config, started);
+                        persist_report(&engine, &config, started_at_ms, started);
                         did_sync_progress = true;
                     }
                 }
+            }
+
+            while let Ok(ev) = step_ev_rx.try_recv() {
+                on_event(ev);
             }
 
             if engine.is_finished() && join_set.is_empty() {
@@ -310,14 +388,34 @@ impl FlowRunner {
                 ));
             }
 
-            if let Some(joined) = join_set.join_next().await {
+            let joined = loop {
+                tokio::select! {
+                    biased;
+                    Some(ev) = step_ev_rx.recv() => {
+                        on_event(ev);
+                    }
+                    next = join_set.join_next() => {
+                        break next;
+                    }
+                }
+            };
+
+            while let Ok(ev) = step_ev_rx.try_recv() {
+                on_event(ev);
+            }
+
+            if let Some(joined) = joined {
                 let (task_id, instance_id, step_id, wall_ms, outcome) =
                     joined.map_err(|e| FlowError::Execution(format!("worker task failed: {e}")))?;
+                let done_ms = now_ms();
                 let (ok, failure_kind, err) = outcome_summary(&outcome);
-                engine.complete(TaskResult {
-                    task_id: task_id.clone(),
-                    outcome: outcome.clone(),
-                })?;
+                engine.complete_at(
+                    TaskResult {
+                        task_id: task_id.clone(),
+                        outcome: outcome.clone(),
+                    },
+                    done_ms,
+                )?;
                 on_event(RunnerEvent::TaskFinished {
                     task_id,
                     instance_id,
@@ -325,14 +423,15 @@ impl FlowRunner {
                     ok,
                     failure_kind,
                     error: err,
+                    at_ms: done_ms,
                     wall_ms,
                     outcome: Some(Box::new(outcome)),
                 });
-                persist_report(&engine, &config, started);
+                persist_report(&engine, &config, started_at_ms, started);
             }
         }
 
-        let report = build_report(&engine, &config, started);
+        let report = build_report(&engine, &config, started_at_ms, started);
         if config.write_report
             && let Some(dir) = &config.out_dir
         {
@@ -342,6 +441,8 @@ impl FlowRunner {
             run_id: report.run_id.clone(),
             status: report.status.clone(),
             error: report.error.clone(),
+            at_ms: report.finished_at_ms,
+            wall_ms: report.wall_ms,
         });
         Ok(report)
     }
@@ -412,7 +513,12 @@ async fn execute_diff_task(host: Arc<Host>, config: Arc<RunnerConfig>, task: Dif
     TaskOutcome::DiffCaptured { diff }
 }
 
-async fn execute_agent_task(host: Arc<Host>, config: Arc<RunnerConfig>, task: AgentTask) -> TaskOutcome {
+async fn execute_agent_task(
+    host: Arc<Host>,
+    config: Arc<RunnerConfig>,
+    task: AgentTask,
+    ev_tx: mpsc::UnboundedSender<RunnerEvent>,
+) -> TaskOutcome {
     let started = Instant::now();
     let (artifact_dir, is_explicit) = resolve_artifact_dir(&config, &task.step_id, &task.task_id);
     if let Some(dir) = &artifact_dir {
@@ -510,6 +616,7 @@ async fn execute_agent_task(host: Arc<Host>, config: Arc<RunnerConfig>, task: Ag
         let rem = deadline.saturating_duration_since(now);
         match managed.next(Some(rem)).await {
             Ok(PollResult::Updates(updates)) => {
+                forward_step_updates(&config, &task, &session_id, &updates, &ev_tx);
                 if check_updates(
                     &updates,
                     &mut saw_turn_completed,
@@ -521,6 +628,7 @@ async fn execute_agent_task(host: Arc<Host>, config: Arc<RunnerConfig>, task: Ag
                 }
             }
             Ok(PollResult::Exited(code, updates)) => {
+                forward_step_updates(&config, &task, &session_id, &updates, &ev_tx);
                 check_updates(
                     &updates,
                     &mut saw_turn_completed,
@@ -745,6 +853,7 @@ async fn execute_merge_task(host: Arc<Host>, task: MergeTask) -> (TaskOutcome, V
                     worktree: wt.name.clone(),
                     branch: wt.branch.clone(),
                     merged: true,
+                    at_ms: now_ms(),
                     error: None,
                 });
             }
@@ -755,6 +864,7 @@ async fn execute_merge_task(host: Arc<Host>, task: MergeTask) -> (TaskOutcome, V
                     worktree: wt.name.clone(),
                     branch: wt.branch.clone(),
                     merged: false,
+                    at_ms: now_ms(),
                     error: Some(err.clone()),
                 });
                 skipped.push(wt.branch.clone());
@@ -780,6 +890,7 @@ async fn execute_merge_task(host: Arc<Host>, task: MergeTask) -> (TaskOutcome, V
                     worktree: wt.name.clone(),
                     branch: wt.branch.clone(),
                     merged: false,
+                    at_ms: now_ms(),
                     error: Some(err.clone()),
                 });
                 skipped.push(wt.branch.clone());
@@ -801,6 +912,7 @@ async fn execute_merge_task(host: Arc<Host>, task: MergeTask) -> (TaskOutcome, V
                     worktree: wt.name.clone(),
                     branch: wt.branch.clone(),
                     merged: false,
+                    at_ms: now_ms(),
                     error: Some(err.clone()),
                 });
                 return (
@@ -823,6 +935,32 @@ async fn execute_merge_task(host: Arc<Host>, task: MergeTask) -> (TaskOutcome, V
         },
         events,
     )
+}
+
+fn forward_step_updates(
+    config: &RunnerConfig,
+    task: &AgentTask,
+    session_id: &str,
+    updates: &[Update],
+    ev_tx: &mpsc::UnboundedSender<RunnerEvent>,
+) {
+    if !config.emit_step_events {
+        return;
+    }
+    let at_ms = now_ms();
+    for update in updates {
+        if !config.emit_step_deltas && matches!(update.event, Event::ItemDelta { .. }) {
+            continue;
+        }
+        let _ = ev_tx.send(RunnerEvent::StepSessionUpdate {
+            task_id: task.task_id.clone(),
+            instance_id: task.instance_id.clone(),
+            step_id: task.step_id.clone(),
+            session_id: session_id.to_owned(),
+            at_ms,
+            session_event: Box::new(update.event.clone()),
+        });
+    }
 }
 
 fn check_updates(
@@ -947,7 +1085,13 @@ fn outcome_summary(outcome: &TaskOutcome) -> (bool, Option<AgentFailureKind>, Op
     }
 }
 
-fn build_report(engine: &FlowEngine, config: &RunnerConfig, started: Instant) -> FlowRunReport {
+fn build_report(
+    engine: &FlowEngine,
+    config: &RunnerConfig,
+    started_at_ms: u64,
+    started: Instant,
+) -> FlowRunReport {
+    let finished_at_ms = now_ms();
     let traces = engine.traces();
     let mut total_cost_usd = 0.0_f64;
     let mut total_input_tokens = 0_u64;
@@ -971,7 +1115,10 @@ fn build_report(engine: &FlowEngine, config: &RunnerConfig, started: Instant) ->
         cwd: config.cwd.clone(),
         status: engine.status(),
         error: engine.error().map(str::to_owned),
+        started_at_ms,
+        finished_at_ms,
         wall_ms: elapsed_ms(started),
+        trace_context: engine.trace_context().clone(),
         total_cost_usd,
         total_input_tokens,
         total_output_tokens,
@@ -981,11 +1128,11 @@ fn build_report(engine: &FlowEngine, config: &RunnerConfig, started: Instant) ->
     }
 }
 
-fn persist_report(engine: &FlowEngine, config: &RunnerConfig, started: Instant) {
+fn persist_report(engine: &FlowEngine, config: &RunnerConfig, started_at_ms: u64, started: Instant) {
     if config.write_report
         && let Some(dir) = &config.out_dir
     {
-        let report = build_report(engine, config, started);
+        let report = build_report(engine, config, started_at_ms, started);
         let _ = write_report(dir, &report);
     }
 }
