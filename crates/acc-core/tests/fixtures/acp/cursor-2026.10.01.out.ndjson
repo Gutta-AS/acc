@@ -24,4 +24,4 @@
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"563ebe19-55b5-4a6b-8333-2ed455cd42ce","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"-"}}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"563ebe19-55b5-4a6b-8333-2ed455cd42ce","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"test"}}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"563ebe19-55b5-4a6b-8333-2ed455cd42ce","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"`"}}}}
-{"jsonrpc":"2.0","id":"acc-2","result":{"stopReason":"end_turn"}}
+{"jsonrpc":"2.0","id":"acc-2-prompt","result":{"stopReason":"end_turn"}}

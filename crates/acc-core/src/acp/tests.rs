@@ -1514,7 +1514,7 @@ fn attach_follows_another_clients_session() {
     assert_eq!(events.last(), Some(&Event::TurnCompleted));
 
     let p = one(&d.command(Command::prompt("next")).expect("prompt"));
-    assert_eq!(p["id"], "phone-3f2a-0");
+    assert_eq!(p["id"], "phone-3f2a-0-prompt");
 }
 
 #[test]
