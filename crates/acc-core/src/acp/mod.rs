@@ -82,6 +82,10 @@ const AUTH_REQUIRED: i64 = -32000;
 /// `session/set_mode` and `session/set_config_option` from 1.5.23
 /// (earlier: -32602).
 const RESOURCE_NOT_FOUND: i64 = -32002;
+/// ACP "quota exceeded" (unstable, the quotas-and-limits RFD): a plan or
+/// usage limit is reached, not a passing rate limit. opencode sends it for
+/// `session/prompt` from 2.6.7 (earlier: -32603).
+const QUOTA_EXCEEDED: i64 = -32003;
 /// How opencode titles a session it hasn't named yet (`New session - <ISO time>`).
 const PLACEHOLDER_TITLE: &str = "New session - ";
 /// How long the agent has to stay silent before a turn it started on its
@@ -967,6 +971,13 @@ impl AcpDriver {
             .and_then(Value::as_str)
             .unwrap_or("error")
             .to_owned();
+        let message = if code == Some(QUOTA_EXCEEDED) {
+            with_provider_detail(quota_reached(message), err.get("data"))
+        } else if matches!(kind, Pending::Prompt) {
+            with_provider_detail(message, err.get("data"))
+        } else {
+            message
+        };
         match kind {
             Pending::NewSession | Pending::Load { .. } | Pending::Resume { .. }
                 if code == Some(AUTH_REQUIRED) =>
@@ -1046,7 +1057,6 @@ impl AcpDriver {
                 self.echoed_turns = self.echoed_turns.saturating_sub(1);
                 self.turn_open = false;
                 self.close_turn_items(out);
-                let message = with_provider_detail(message, err.get("data"));
                 self.set_state(RunState::Error, Some(message), out);
                 out.push(Event::TurnCompleted);
             }
@@ -3416,24 +3426,80 @@ fn parse_commands(list: Option<&Value>) -> Vec<CommandEntry> {
         .collect()
 }
 
-/// Appends the provider's HTTP status and retry delay, when a failed prompt's
-/// error `data` carries them (opencode: `status`, `retryAfterMs`), so a
-/// rate-limited turn reads "Rate limit reached (429), retry in 60 s".
+/// Says that a quota is reached, unless the agent's own text already names
+/// the quota: "Quota reached: Weekly limit reached".
+fn quota_reached(message: String) -> String {
+    if message.to_lowercase().contains("quota") {
+        message
+    } else {
+        format!("Quota reached: {message}")
+    }
+}
+
+/// Appends the provider's HTTP status and when to try again, when an error's
+/// `data` carries them, so a rate-limited turn reads "Rate limit reached
+/// (429), retry in 60 s". opencode sends `status` and `retryAfterMs`, the
+/// quotas-and-limits RFD `resetsAt`; the reset time wins if both are there.
 fn with_provider_detail(mut message: String, data: Option<&Value>) -> String {
     let Some(data) = data else { return message };
     if let Some(status) = data.get("status").and_then(Value::as_u64) {
         message.push_str(&format!(" ({status})"));
     }
-    if let Some(ms) = data
+    if let Some(at) = str_at(data, "resetsAt").and_then(reset_time) {
+        message.push_str(&format!(", resets {at}"));
+    } else if let Some(ms) = data
         .get("retryAfterMs")
         .and_then(Value::as_f64)
         .filter(|ms| *ms > 0.0)
     {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let secs = (ms / 1000.0).ceil() as u64;
-        message.push_str(&format!(", retry in {secs} s"));
+        message.push_str(&format!(", retry in {}", delay(secs)));
     }
     message
+}
+
+/// A delay to read: seconds below two minutes, then hours and minutes,
+/// rounded up so a retry is never early.
+fn delay(secs: u64) -> String {
+    if secs < 120 {
+        return format!("{secs} s");
+    }
+    let mins = secs.div_ceil(60);
+    match (mins / 60, mins % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// An RFC 3339 time to the minute, in the offset it was sent with
+/// (`2026-10-06 18:00 UTC`); `None` for anything else. Absolute, since
+/// drivers have no clock to count down from.
+fn reset_time(s: &str) -> Option<String> {
+    let shaped = |part: &str, shape: &str| {
+        part.len() == shape.len()
+            && part.bytes().zip(shape.bytes()).all(|(b, want)| match want {
+                b'0' => b.is_ascii_digit(),
+                _ => b == want,
+            })
+    };
+    let (date, time, rest) = (s.get(..10)?, s.get(11..19)?, s.get(19..)?);
+    if !shaped(date, "0000-00-00")
+        || !matches!(s.as_bytes()[10], b'T' | b't' | b' ')
+        || !shaped(time, "00:00:00")
+    {
+        return None;
+    }
+    let offset = rest
+        .strip_prefix('.')
+        .map_or(rest, |r| r.trim_start_matches(|c: char| c.is_ascii_digit()));
+    let zone = match offset {
+        "Z" | "z" | "+00:00" | "-00:00" => "UTC".to_owned(),
+        o if shaped(o, "+00:00") || shaped(o, "-00:00") => format!("UTC{o}"),
+        _ => return None,
+    };
+    Some(format!("{date} {} {zone}", &time[..5]))
 }
 
 #[cfg(test)]

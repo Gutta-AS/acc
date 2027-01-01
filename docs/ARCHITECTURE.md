@@ -797,6 +797,11 @@ terminal on the host if there is one, then sends `Command::Authenticate { method
 agent accepts, the session opens. A failed `authenticate` leaves the session blocked with another
 `AuthRequired`. The other drivers return `Unsupported`.
 
+**Quota.** When an ACP agent answers with "quota exceeded" (-32003, still unstable in ACP; opencode
+from 2.6.7), the message says "Quota reached" and when to try again: the time in `data.resetsAt`
+(absolute, since drivers have no clock), or else the delay in opencode's `data.retryAfterMs`. On
+`session/prompt` the turn ends in `Error` and the session stays usable.
+
 **Labels.** `LaunchRequest::labels` are the embedder's notes on a session (where it came from,
 say). ACC stores them in `spec.json`, carries them over to relaunches, and never reads them.
 
