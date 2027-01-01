@@ -301,23 +301,32 @@ fn print_node_tree(node: &Node, depth: usize) {
     match node {
         Node::Agent(s) => {
             let model = s.model.as_deref().map(|m| format!(":{m}")).unwrap_or_default();
-            let wt = match &s.worktree {
-                acc_flow::WorktreeMode::Inherit => "",
-                acc_flow::WorktreeMode::Isolated { .. } => " [isolated-worktree]",
-            };
             let out = if s.output == acc_flow::OutputFormat::Json {
                 " -> json"
             } else {
                 ""
             };
             println!(
-                "{indent}- agent {} ({}{model}{wt}{out})",
+                "{indent}- agent {} ({}{model}{out})",
                 s.id,
                 s.harness.display_name()
             );
         }
         Node::Shell(s) => {
             println!("{indent}- shell {}: {}", s.id, s.command);
+        }
+        Node::Worktree(s) => {
+            let name = s
+                .name
+                .as_deref()
+                .map(|n| format!(" name={n}"))
+                .unwrap_or_default();
+            println!("{indent}- worktree {}{name}", s.id);
+            print_node_tree(&s.body, depth + 1);
+        }
+        Node::Retry(s) => {
+            println!("{indent}- retry {} (max_retries={})", s.id, s.max_retries);
+            print_node_tree(&s.body, depth + 1);
         }
         Node::Gate(s) => {
             println!("{indent}- gate {}", s.id);

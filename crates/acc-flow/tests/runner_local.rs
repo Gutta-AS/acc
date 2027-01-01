@@ -11,7 +11,7 @@ use acc_ssh::Host;
 use serde_json::json;
 
 #[tokio::test]
-async fn runs_sequence_map_gate_shell_locally() {
+async fn runs_sequence_map_gate_retry_shell_locally() {
     let wf = Workflow::builder("local-shell-swarm")
         .required_input("prefix", "Greeting prefix")
         .root(Node::sequence(
@@ -21,6 +21,15 @@ async fn runs_sequence_map_gate_shell_locally() {
                     .expect_json()
                     .build(),
                 Node::gate("confirm", "Items: {{steps.produce.json}}"),
+                Node::retry(
+                    "flaky_retry",
+                    1,
+                    Node::shell(
+                        "flaky",
+                        r#"if [ "{{retry.attempt}}" = "1" ]; then echo "boom" >&2; exit 1; else printf "recovered"; fi"#,
+                    )
+                    .build(),
+                ),
                 Node::map(
                     "fanout",
                     "steps.produce.json",
@@ -28,7 +37,7 @@ async fn runs_sequence_map_gate_shell_locally() {
                 )
                 .max_concurrency(2)
                 .build(),
-                Node::shell("summary", "printf 'done'").build(),
+                Node::shell("summary", "printf '{{steps.flaky_retry.text}}'").build(),
             ],
         ));
 
@@ -66,7 +75,7 @@ async fn runs_sequence_map_gate_shell_locally() {
 
     assert!(gate_seen);
     assert_eq!(report.status, FlowStatus::Completed);
-    assert_eq!(report.output.as_ref().map(|o| o.text.as_str()), Some("done"));
+    assert_eq!(report.output.as_ref().map(|o| o.text.as_str()), Some("recovered"));
     assert!(out_dir.join("flow-run.json").exists());
     assert!(
         events

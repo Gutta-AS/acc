@@ -1,18 +1,14 @@
 //! Sans-IO composable workflow state machine.
 //!
-//! [`FlowEngine`] owns zero sockets, processes, or async runtimes. Callers
-//! (such as [`crate::runner::FlowRunner`] or any custom embedder) drive it in a
-//! simple pull/push loop:
+//! [`FlowEngine`] owns zero sockets, processes, or async runtimes. Every node
+//! in the recursive [`Node`] tree does one job and yields a [`NodeOutput`]:
 //!
 //! 1. Call [`FlowEngine::poll`] to obtain all ready [`Action`]s respecting
 //!    sequence order, data dependencies, and `Parallel`/`Map` concurrency caps.
-//! 2. Execute each action (launch an ACC session, run a shell command, merge
-//!    worktrees, or ask a human at a gate).
+//! 2. Execute each action (prepare a worktree, run an ACC agent, run a shell
+//!    command, capture a worktree diff, merge worktrees, or ask at a gate).
 //! 3. Feed each outcome back via [`FlowEngine::complete`].
 //! 4. Repeat until [`FlowEngine::is_finished`] is `true`.
-//!
-//! The full engine state serializes cleanly via [`FlowEngine::snapshot`] and
-//! [`FlowEngine::restore`].
 
 use std::collections::BTreeMap;
 
@@ -30,12 +26,12 @@ use crate::error::{FlowError, Result};
 use crate::extract::extract_json;
 use crate::spec::{
     AgentDefaults, AgentSpec, ConflictPolicy, GateSpec, MapSpec, MergeStrategy, Node, OutputFormat,
-    ShellSpec, Workflow, WorktreeMode,
+    RetrySpec, ShellSpec, Workflow, WorktreeSpec,
 };
 use crate::template;
 
 /// Version of [`FlowSnapshot`].
-pub const SNAPSHOT_VERSION: u32 = 1;
+pub const SNAPSHOT_VERSION: u32 = 2;
 
 /// High-level workflow status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,34 +72,29 @@ impl NodeStatus {
     }
 }
 
-/// A git worktree allocated for a step.
+/// Classification of an agent step failure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentFailureKind {
+    AuthRequired,
+    TimedOut,
+    #[default]
+    Error,
+}
+
+/// A git worktree allocated for a [`Node::Worktree`] block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeRef {
     /// ACC worktree name under `~/.acc/w/<name>`.
     pub name: String,
     /// Git branch checked out in the worktree.
     pub branch: String,
-    /// Absolute directory on the host (populated once created by the runner).
+    /// Absolute directory on the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
 }
 
-/// Classification of an agent step failure.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentFailureKind {
-    /// Harness blocked waiting for authentication.
-    AuthRequired,
-    /// Agent exceeded its configured runtime timeout.
-    TimedOut,
-    /// Post-turn `verify` command failed or timed out.
-    VerifyFailed,
-    /// Generic launch, protocol, JSON extraction, or runtime error.
-    #[default]
-    Error,
-}
-
-/// Summary of git changes made inside an isolated worktree.
+/// Summary of git changes captured from a [`Node::Worktree`] block.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffStats {
     pub files: usize,
@@ -113,60 +104,54 @@ pub struct DiffStats {
     pub path: Option<String>,
 }
 
-/// Result of running a step's post-turn `verify` shell command.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VerifyReport {
-    pub command: String,
-    pub passed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    #[serde(default)]
-    pub timed_out: bool,
-    #[serde(default)]
-    pub duration_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stdout_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stderr_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-}
-
-/// Standardized output produced by any completed (or partially executed) [`Node`].
+/// Standardized output produced by every [`Node`] brick.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeOutput {
-    /// Text output (agent's final response, shell stdout, or fan-out summary).
+    /// Text output (agent response, shell stdout, or composite summary).
     pub text: String,
-    /// Structured JSON output (when `OutputFormat::Json` or composite aggregation).
+    /// Structured JSON output (from `OutputFormat::Json` or composite aggregation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json: Option<Value>,
-    /// Isolated worktree produced or inherited by this node, if any.
+    /// Isolated worktree owned or inherited by this node, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeRef>,
-    /// Exit code (for shell steps or verify commands).
+    /// Unified diff stats captured by a [`Node::Worktree`] block, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<DiffStats>,
+    /// Exit code (for shell steps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// Whether the step timed out (for shell steps).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
+    /// Wall-clock duration in milliseconds (populated by runner).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub duration_ms: u64,
+    /// Optional path where stdout was saved (for shell steps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_path: Option<String>,
+    /// Optional path where stderr was saved (for shell steps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_path: Option<String>,
     /// ACC session id (for agent steps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
-    /// Model actually reported by the harness (if different from requested).
+    /// Resolved model name reported by the harness (for agent steps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_model: Option<String>,
-    /// Number of assistant message turns recorded in the session.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    /// Assistant turn count (for agent steps).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub turns: usize,
-    /// Unified diff summary captured from the step's isolated worktree, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diff: Option<DiffStats>,
-    /// Post-turn verification command result, if configured.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verify: Option<VerifyReport>,
-    /// Harness-reported usage for this step.
+    /// Harness-reported usage (for agent steps).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
 }
 
-fn is_zero(n: &usize) -> bool {
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
@@ -186,21 +171,16 @@ impl NodeOutput {
                 map.insert("cwd".to_owned(), Value::String(cwd.clone()));
             }
         }
-        if let Some(code) = self.exit_code {
-            map.insert("exit_code".to_owned(), Value::from(code));
-        }
-        if let Some(sid) = &self.session_id {
-            map.insert("session_id".to_owned(), Value::String(sid.clone()));
-        }
         if let Some(diff) = &self.diff
             && let Ok(v) = serde_json::to_value(diff)
         {
             map.insert("diff".to_owned(), v);
         }
-        if let Some(verify) = &self.verify
-            && let Ok(v) = serde_json::to_value(verify)
-        {
-            map.insert("verify".to_owned(), v);
+        if let Some(code) = self.exit_code {
+            map.insert("exit_code".to_owned(), Value::from(code));
+        }
+        if let Some(sid) = &self.session_id {
+            map.insert("session_id".to_owned(), Value::String(sid.clone()));
         }
         Value::Object(map)
     }
@@ -210,6 +190,10 @@ impl NodeOutput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Action {
+    /// Create (or reuse) an isolated git worktree for a [`Node::Worktree`] block.
+    PrepareWorktree(WorktreeTask),
+    /// Capture unified git diff stats for a [`Node::Worktree`] block.
+    CaptureDiff(DiffTask),
     /// Launch and run an ACC agent session.
     RunAgent(Box<AgentTask>),
     /// Execute a POSIX shell command on the target host.
@@ -223,6 +207,8 @@ pub enum Action {
 impl Action {
     pub fn task_id(&self) -> &str {
         match self {
+            Action::PrepareWorktree(t) => &t.task_id,
+            Action::CaptureDiff(t) => &t.task_id,
             Action::RunAgent(t) => &t.task_id,
             Action::RunShell(t) => &t.task_id,
             Action::MergeWorktrees(t) => &t.task_id,
@@ -232,21 +218,54 @@ impl Action {
 
     pub fn instance_id(&self) -> &str {
         match self {
+            Action::PrepareWorktree(t) => &t.instance_id,
+            Action::CaptureDiff(t) => &t.instance_id,
             Action::RunAgent(t) => &t.instance_id,
             Action::RunShell(t) => &t.instance_id,
             Action::MergeWorktrees(t) => &t.instance_id,
             Action::AwaitGate(t) => &t.instance_id,
         }
     }
+
+    pub fn step_id(&self) -> &str {
+        match self {
+            Action::PrepareWorktree(t) => &t.step_id,
+            Action::CaptureDiff(t) => &t.step_id,
+            Action::RunAgent(t) => &t.step_id,
+            Action::RunShell(t) => &t.step_id,
+            Action::MergeWorktrees(t) => &t.step_id,
+            Action::AwaitGate(t) => &t.step_id,
+        }
+    }
 }
 
-/// Fully rendered, ready-to-launch agent task.
+/// Request to create (or reuse) an isolated git worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeTask {
+    pub task_id: String,
+    pub instance_id: String,
+    pub step_id: String,
+    pub name: String,
+    pub base: Option<String>,
+    pub branch: Option<String>,
+    pub fetch: bool,
+}
+
+/// Request to capture a worktree's unified git diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffTask {
+    pub task_id: String,
+    pub instance_id: String,
+    pub step_id: String,
+    pub worktree: WorktreeRef,
+}
+
+/// Fully rendered, ready-to-launch agent task (single responsibility: run agent).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentTask {
     pub task_id: String,
     pub instance_id: String,
     pub step_id: String,
-    pub attempt: u32,
     pub harness: Harness,
     pub model: Option<String>,
     pub prompt: String,
@@ -263,36 +282,10 @@ pub struct AgentTask {
     pub spend_cap: Option<SpendCap>,
     pub ask_for_plan: bool,
     pub output: OutputFormat,
-    pub verify: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verify_timeout_secs: Option<u64>,
-    #[serde(default)]
-    pub verify_fatal: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub verify_env: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artifact_dir: Option<String>,
     pub timeout_secs: Option<u64>,
     pub labels: BTreeMap<String, String>,
-    /// If set, run in this isolated worktree (creating it on first attempt).
-    pub isolated_worktree: Option<IsolatedWorktreePlan>,
-    /// If `isolated_worktree` is `None` and an enclosing/previous step ran in a
-    /// worktree, run in that inherited worktree.
-    pub inherited_worktree: Option<WorktreeRef>,
-}
-
-/// Plan for creating (or reusing on retry) an isolated git worktree.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IsolatedWorktreePlan {
-    /// Validated ACC worktree name (`[A-Za-z0-9_-]{1,64}`).
-    pub name: String,
-    /// Optional git commit-ish base (`None` = `HEAD` or repo default).
-    pub base: Option<String>,
-    /// Optional branch name (`None` = `acc/<name>`).
-    pub branch: Option<String>,
-    /// Fetch remote before creating the worktree.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub fetch: bool,
+    /// Inherited worktree context from an enclosing [`Node::Worktree`] or prior step.
+    pub worktree: Option<WorktreeRef>,
 }
 
 /// Fully rendered host shell task.
@@ -302,6 +295,8 @@ pub struct ShellTask {
     pub instance_id: String,
     pub step_id: String,
     pub command: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     pub output: OutputFormat,
     pub timeout_secs: Option<u64>,
     pub allow_failure: bool,
@@ -339,7 +334,16 @@ pub struct TaskResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum TaskOutcome {
-    /// Agent finished a turn (and passed `verify`, or `verify_fatal` is `false`).
+    /// Isolated git worktree was created (or reused).
+    WorktreePrepared { worktree: WorktreeRef },
+    /// Creating the isolated git worktree failed.
+    WorktreeFailed { error: String },
+    /// Unified diff stats captured for a worktree.
+    DiffCaptured {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff: Option<DiffStats>,
+    },
+    /// Agent finished a turn.
     AgentCompleted {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -348,16 +352,12 @@ pub enum TaskOutcome {
         resolved_model: Option<String>,
         #[serde(default)]
         turns: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        worktree: Option<WorktreeRef>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        diff: Option<DiffStats>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        verify: Option<VerifyReport>,
+        #[serde(default)]
+        duration_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
     },
-    /// Agent failed, timed out, was auth-blocked, or failed a fatal `verify`.
+    /// Agent failed, timed out, or was auth-blocked.
     AgentFailed {
         error: String,
         #[serde(default)]
@@ -368,12 +368,8 @@ pub enum TaskOutcome {
         resolved_model: Option<String>,
         #[serde(default)]
         turns: usize,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        worktree: Option<WorktreeRef>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        diff: Option<DiffStats>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        verify: Option<VerifyReport>,
+        #[serde(default)]
+        duration_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
     },
@@ -381,7 +377,15 @@ pub enum TaskOutcome {
     ShellCompleted {
         stdout: String,
         stderr: String,
-        exit_code: i32,
+        exit_code: Option<i32>,
+        #[serde(default)]
+        timed_out: bool,
+        #[serde(default)]
+        duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdout_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr_path: Option<String>,
     },
     /// Worktree merge step finished.
     MergeCompleted {
@@ -439,10 +443,10 @@ pub struct ExecNode {
     pub instance_id: String,
     pub logical_id: String,
     pub status: NodeStatus,
-    /// Local template bindings inherited from enclosing `Map` nodes.
+    /// Local template bindings inherited from enclosing `Map` / `Retry` nodes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub local_bindings: BTreeMap<String, Value>,
-    /// Inherited worktree context from an enclosing or preceding step.
+    /// Inherited worktree context from an enclosing [`Node::Worktree`] or prior step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_worktree: Option<WorktreeRef>,
     /// Step outputs visible in this node's enclosing scopes.
@@ -451,7 +455,7 @@ pub struct ExecNode {
     /// Output of the immediate predecessor in the enclosing `Sequence`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_output: Option<NodeOutput>,
-    /// Final output of this node once completed.
+    /// Final (or partial) output of this node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<NodeOutput>,
     pub kind: ExecKind,
@@ -462,17 +466,28 @@ pub struct ExecNode {
 pub enum ExecKind {
     Agent {
         spec: Box<AgentSpec>,
-        attempt: u32,
-        last_error: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure_kind: Option<AgentFailureKind>,
         active_task_id: Option<String>,
-        allocated_worktree: Option<IsolatedWorktreePlan>,
-        reused_worktree: Option<WorktreeRef>,
     },
     Shell {
         spec: ShellSpec,
         active_task_id: Option<String>,
+    },
+    Worktree {
+        spec: Box<WorktreeSpec>,
+        worktree: Option<WorktreeRef>,
+        active_prepare_task_id: Option<String>,
+        active_diff_task_id: Option<String>,
+        diff_done: bool,
+        diff: Option<DiffStats>,
+        child: Box<ExecNode>,
+    },
+    Retry {
+        spec: Box<RetrySpec>,
+        attempt: u32,
+        last_error: Option<String>,
+        child: Box<ExecNode>,
     },
     Gate {
         spec: GateSpec,
@@ -628,9 +643,6 @@ impl FlowEngine {
     }
 
     /// Advances the state machine and returns all newly ready [`Action`]s.
-    ///
-    /// Calling `poll()` repeatedly without completing in-flight tasks returns
-    /// an empty vector (each action is emitted exactly once).
     pub fn poll(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();
         let ctx_env = EngineEnv {
@@ -670,17 +682,48 @@ fn instantiate_node(
     let kind = match node {
         Node::Agent(spec) => ExecKind::Agent {
             spec: spec.clone(),
-            attempt: 0,
-            last_error: None,
             failure_kind: None,
             active_task_id: None,
-            allocated_worktree: None,
-            reused_worktree: None,
         },
         Node::Shell(spec) => ExecKind::Shell {
             spec: spec.clone(),
             active_task_id: None,
         },
+        Node::Worktree(spec) => {
+            let child = instantiate_node(
+                &spec.body,
+                format!("{instance_id}/{}", spec.body.id()),
+                local_bindings.clone(),
+                inherited_worktree.clone(),
+                inherited_steps.clone(),
+                prev_output.clone(),
+            );
+            ExecKind::Worktree {
+                spec: Box::new(spec.clone()),
+                worktree: None,
+                active_prepare_task_id: None,
+                active_diff_task_id: None,
+                diff_done: false,
+                diff: None,
+                child: Box::new(child),
+            }
+        }
+        Node::Retry(spec) => {
+            let child = instantiate_node(
+                &spec.body,
+                format!("{instance_id}/{}", spec.body.id()),
+                local_bindings.clone(),
+                inherited_worktree.clone(),
+                inherited_steps.clone(),
+                prev_output.clone(),
+            );
+            ExecKind::Retry {
+                spec: Box::new(spec.clone()),
+                attempt: 1,
+                last_error: None,
+                child: Box::new(child),
+            }
+        }
         Node::Gate(spec) => ExecKind::Gate {
             spec: spec.clone(),
             active_task_id: None,
@@ -756,7 +799,6 @@ fn build_context(
     steps: &BTreeMap<String, NodeOutput>,
     prev: Option<&NodeOutput>,
     local_bindings: &BTreeMap<String, Value>,
-    retry: Option<(u32, &str)>,
 ) -> Value {
     let mut root = JsonMap::new();
 
@@ -777,16 +819,6 @@ fn build_context(
 
     for (k, v) in local_bindings {
         root.insert(k.clone(), v.clone());
-    }
-
-    if let Some((attempt, error)) = retry {
-        root.insert(
-            "retry".to_owned(),
-            json!({
-                "attempt": attempt,
-                "error": error,
-            }),
-        );
     }
 
     Value::Object(root)
@@ -830,34 +862,28 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
 
     match &mut node.kind {
         ExecKind::Agent {
-            spec,
-            attempt,
-            last_error,
-            active_task_id,
-            allocated_worktree,
-            reused_worktree,
-            ..
+            spec, active_task_id, ..
         } => {
             if active_task_id.is_some() {
                 return;
             }
-            *attempt += 1;
-            let retry_ctx = last_error.as_deref().map(|e| (*attempt, e));
             let ctx = build_context(
                 env.inputs,
                 &inherited_steps,
                 prev_output.as_ref(),
                 &local_bindings,
-                retry_ctx,
             );
 
             let rendered_prompt = match template::render(&spec.prompt, &ctx, &instance_id) {
                 Ok(mut p) => {
-                    if let Some(err) = last_error.as_deref()
+                    if let Some(retry_err) = local_bindings
+                        .get("retry")
+                        .and_then(|v| v.get("error"))
+                        .and_then(Value::as_str)
                         && !spec.prompt.contains("retry.error")
                     {
                         p.push_str("\n\nThe previous attempt failed with:\n");
-                        p.push_str(err);
+                        p.push_str(retry_err);
                         p.push_str("\n\nPlease address this issue and try again.");
                     }
                     p
@@ -879,79 +905,15 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
                 None => None,
             };
 
-            let rendered_verify = match &spec.verify {
-                Some(v) => match template::render(v, &ctx, &instance_id) {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        node.status = NodeStatus::Failed { error: e.to_string() };
-                        return;
-                    }
-                },
-                None => None,
-            };
-
             let task_id = next_id(seq, "agent");
-
-            let isolated_worktree = match &spec.worktree {
-                WorktreeMode::Inherit => None,
-                WorktreeMode::Isolated {
-                    name,
-                    base,
-                    branch,
-                    fetch,
-                } => {
-                    if let Some(existing) = allocated_worktree.clone() {
-                        Some(existing)
-                    } else {
-                        let rendered_branch = match branch {
-                            Some(b) => match template::render(b, &ctx, &instance_id) {
-                                Ok(s) => Some(s),
-                                Err(e) => {
-                                    node.status = NodeStatus::Failed { error: e.to_string() };
-                                    return;
-                                }
-                            },
-                            None => None,
-                        };
-                        let resolved_base = base
-                            .clone()
-                            .or_else(|| inherited_worktree.as_ref().map(|w| w.branch.clone()))
-                            .or_else(|| env.defaults.worktree_base.clone());
-                        let wt_name = match name {
-                            Some(explicit) => explicit.clone(),
-                            None => {
-                                let generated = make_worktree_name(env.run_id, *seq, &logical_id);
-                                *seq += 1;
-                                generated
-                            }
-                        };
-                        let plan = IsolatedWorktreePlan {
-                            name: wt_name,
-                            base: resolved_base,
-                            branch: rendered_branch,
-                            fetch: *fetch || env.defaults.worktree_fetch,
-                        };
-                        *allocated_worktree = Some(plan.clone());
-                        Some(plan)
-                    }
-                }
-            };
-
             let mut labels = spec.labels.clone();
             labels.insert("acc.flow.run".to_owned(), env.run_id.to_owned());
             labels.insert("acc.flow.step".to_owned(), instance_id.clone());
-
-            let effective_inherited = if isolated_worktree.is_some() {
-                reused_worktree.clone()
-            } else {
-                inherited_worktree
-            };
 
             let task = AgentTask {
                 task_id: task_id.clone(),
                 instance_id,
                 step_id: logical_id,
-                attempt: *attempt,
                 harness: spec.harness,
                 model: spec.model.clone(),
                 prompt: rendered_prompt,
@@ -970,15 +932,9 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
                 spend_cap: spec.spend_cap.or(env.defaults.spend_cap),
                 ask_for_plan: spec.ask_for_plan,
                 output: spec.output,
-                verify: rendered_verify,
-                verify_timeout_secs: spec.verify_timeout_secs.or(env.defaults.verify_timeout_secs),
-                verify_fatal: spec.verify_fatal,
-                verify_env: spec.verify_env.clone(),
-                artifact_dir: spec.artifact_dir.clone(),
                 timeout_secs: spec.timeout_secs.or(env.defaults.timeout_secs),
                 labels,
-                isolated_worktree,
-                inherited_worktree: effective_inherited,
+                worktree: inherited_worktree,
             };
 
             *active_task_id = Some(task_id);
@@ -995,7 +951,6 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
                 &inherited_steps,
                 prev_output.as_ref(),
                 &local_bindings,
-                None,
             );
             let command = match template::render(&spec.command, &ctx, &instance_id) {
                 Ok(c) => c,
@@ -1004,6 +959,18 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
                     return;
                 }
             };
+            let mut env_rendered = BTreeMap::new();
+            for (k, v) in &spec.env {
+                match template::render(v, &ctx, &instance_id) {
+                    Ok(rendered) => {
+                        env_rendered.insert(k.clone(), rendered);
+                    }
+                    Err(e) => {
+                        node.status = NodeStatus::Failed { error: e.to_string() };
+                        return;
+                    }
+                }
+            }
             let task_id = next_id(seq, "shell");
             *active_task_id = Some(task_id.clone());
             node.status = NodeStatus::Running;
@@ -1012,11 +979,195 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
                 instance_id,
                 step_id: logical_id,
                 command,
+                env: env_rendered,
                 output: spec.output,
                 timeout_secs: spec.timeout_secs.or(env.defaults.timeout_secs),
                 allow_failure: spec.allow_failure,
                 worktree: inherited_worktree,
             }));
+        }
+
+        ExecKind::Worktree {
+            spec,
+            worktree,
+            active_prepare_task_id,
+            active_diff_task_id,
+            diff_done,
+            diff,
+            child,
+        } => {
+            if active_prepare_task_id.is_some() || active_diff_task_id.is_some() {
+                return;
+            }
+
+            // Phase 1: Prepare the isolated worktree once.
+            if worktree.is_none() {
+                let ctx = build_context(
+                    env.inputs,
+                    &inherited_steps,
+                    prev_output.as_ref(),
+                    &local_bindings,
+                );
+                let rendered_branch = match &spec.branch {
+                    Some(b) => match template::render(b, &ctx, &instance_id) {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            node.status = NodeStatus::Failed { error: e.to_string() };
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                let resolved_base = spec
+                    .base
+                    .clone()
+                    .or_else(|| inherited_worktree.as_ref().map(|w| w.branch.clone()))
+                    .or_else(|| env.defaults.worktree_base.clone());
+                let wt_name = match &spec.name {
+                    Some(explicit) => explicit.clone(),
+                    None => {
+                        let generated = make_worktree_name(env.run_id, *seq, &logical_id);
+                        *seq += 1;
+                        generated
+                    }
+                };
+                let task_id = next_id(seq, "worktree");
+                *active_prepare_task_id = Some(task_id.clone());
+                node.status = NodeStatus::Running;
+                actions.push(Action::PrepareWorktree(WorktreeTask {
+                    task_id,
+                    instance_id,
+                    step_id: logical_id,
+                    name: wt_name,
+                    base: resolved_base,
+                    branch: rendered_branch,
+                    fetch: spec.fetch || env.defaults.worktree_fetch,
+                }));
+                return;
+            }
+
+            // Phase 2: Drive child inside the prepared worktree.
+            if !child.status.is_terminal() {
+                if child.status == NodeStatus::Pending {
+                    propagate_context(
+                        child,
+                        &inherited_steps,
+                        prev_output.as_ref(),
+                        worktree.as_ref(),
+                        &local_bindings,
+                    );
+                }
+                poll_node(child, env, seq, actions);
+                if child.status == NodeStatus::WaitingGate {
+                    node.status = NodeStatus::WaitingGate;
+                    return;
+                }
+                if !child.status.is_terminal() {
+                    node.status = NodeStatus::Running;
+                    return;
+                }
+            }
+
+            // Phase 3: Child is terminal — capture unified diff once (even on failure,
+            // since partial edits may exist).
+            if !*diff_done {
+                if let Some(wt) = worktree.clone() {
+                    let task_id = next_id(seq, "diff");
+                    *active_diff_task_id = Some(task_id.clone());
+                    node.status = NodeStatus::Running;
+                    actions.push(Action::CaptureDiff(DiffTask {
+                        task_id,
+                        instance_id,
+                        step_id: logical_id,
+                        worktree: wt,
+                    }));
+                    return;
+                }
+                *diff_done = true;
+            }
+
+            // Phase 4: Finalize output with worktree + diff attached.
+            let mut out = child.output.clone().unwrap_or_default();
+            out.worktree = worktree.clone();
+            out.diff = diff.clone();
+            node.output = Some(out);
+            match &child.status {
+                NodeStatus::Failed { error } => {
+                    node.status = NodeStatus::Failed { error: error.clone() };
+                }
+                _ => {
+                    node.status = NodeStatus::Completed;
+                }
+            }
+        }
+
+        ExecKind::Retry {
+            spec,
+            attempt,
+            last_error,
+            child,
+        } => {
+            node.status = NodeStatus::Running;
+            loop {
+                if child.status == NodeStatus::Pending {
+                    let mut bindings = local_bindings.clone();
+                    let mut retry_obj = JsonMap::new();
+                    retry_obj.insert("attempt".to_owned(), json!(*attempt));
+                    if let Some(err) = last_error.as_deref() {
+                        retry_obj.insert("error".to_owned(), Value::String(err.to_owned()));
+                    }
+                    bindings.insert("retry".to_owned(), Value::Object(retry_obj));
+                    propagate_context(
+                        child,
+                        &inherited_steps,
+                        prev_output.as_ref(),
+                        inherited_worktree.as_ref(),
+                        &bindings,
+                    );
+                }
+
+                poll_node(child, env, seq, actions);
+
+                match &child.status {
+                    NodeStatus::Completed => {
+                        node.output = child.output.clone();
+                        node.status = NodeStatus::Completed;
+                        return;
+                    }
+                    NodeStatus::Failed { error } => {
+                        let err = error.clone();
+                        if *attempt <= spec.max_retries {
+                            *last_error = Some(err);
+                            *attempt += 1;
+                            let mut bindings = local_bindings.clone();
+                            bindings.insert(
+                                "retry".to_owned(),
+                                json!({
+                                    "attempt": *attempt,
+                                    "error": last_error.as_deref().unwrap_or_default(),
+                                }),
+                            );
+                            **child = instantiate_node(
+                                &spec.body,
+                                format!("{instance_id}/{}", spec.body.id()),
+                                bindings,
+                                inherited_worktree.clone(),
+                                inherited_steps.clone(),
+                                prev_output.clone(),
+                            );
+                            continue;
+                        }
+                        node.output = child.output.clone();
+                        node.status = NodeStatus::Failed { error: err };
+                        return;
+                    }
+                    NodeStatus::WaitingGate => {
+                        node.status = NodeStatus::WaitingGate;
+                        return;
+                    }
+                    _ => return,
+                }
+            }
         }
 
         ExecKind::Gate { spec, active_task_id } => {
@@ -1028,7 +1179,6 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
                 &inherited_steps,
                 prev_output.as_ref(),
                 &local_bindings,
-                None,
             );
             let prompt = match template::render(&spec.prompt, &ctx, &instance_id) {
                 Ok(p) => p,
@@ -1062,7 +1212,6 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
                     return;
                 }
 
-                // Propagate accumulated outputs/worktree to the current child before polling.
                 let prev = if *current == 0 {
                     prev_output.clone()
                 } else {
@@ -1075,7 +1224,13 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
 
                 let child = &mut children[*current];
                 if child.status == NodeStatus::Pending {
-                    propagate_context(child, local_steps, prev.as_ref(), cur_wt.as_ref());
+                    propagate_context(
+                        child,
+                        local_steps,
+                        prev.as_ref(),
+                        cur_wt.as_ref(),
+                        &local_bindings,
+                    );
                 }
 
                 poll_node(child, env, seq, actions);
@@ -1085,12 +1240,12 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
                         if let Some(out) = child.output.clone() {
                             local_steps.insert(child.logical_id.clone(), out);
                         }
-                        // Also bubble up named outputs of nested sequences/parallels if present.
                         collect_named_outputs(child, local_steps);
                         *current += 1;
                     }
                     NodeStatus::Failed { error } => {
                         let err = error.clone();
+                        node.output = child.output.clone();
                         for remaining in children.iter_mut().skip(*current + 1) {
                             remaining.status = NodeStatus::Skipped;
                         }
@@ -1101,9 +1256,7 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
                         node.status = NodeStatus::WaitingGate;
                         return;
                     }
-                    _ => {
-                        return;
-                    }
+                    _ => return,
                 }
             }
         }
@@ -1121,8 +1274,6 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
             }
             node.status = NodeStatus::Running;
 
-            // First advance already-active children so completed nested nodes
-            // release concurrency slots before pending children are considered.
             for child in children.iter_mut() {
                 if child.status.is_active() {
                     poll_node(child, env, seq, actions);
@@ -1159,6 +1310,7 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
 
             if children.iter().all(|c| c.status.is_terminal()) {
                 if let Some(err) = first_failure(children) {
+                    node.output = Some(aggregate_parallel_output(children));
                     node.status = NodeStatus::Failed { error: err };
                     return;
                 }
@@ -1201,7 +1353,6 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
                     &inherited_steps,
                     prev_output.as_ref(),
                     &local_bindings,
-                    None,
                 );
                 let items = match template::resolve_path(&ctx, &spec.items_from) {
                     Some(Value::Array(arr)) => arr.clone(),
@@ -1258,8 +1409,6 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
                 return;
             }
 
-            // First advance already-active children so completed nested nodes
-            // release concurrency slots before pending children are considered.
             for child in children.iter_mut() {
                 if child.status.is_active() {
                     poll_node(child, env, seq, actions);
@@ -1296,6 +1445,7 @@ fn poll_node(node: &mut ExecNode, env: &EngineEnv<'_>, seq: &mut u64, actions: &
 
             if children.iter().all(|c| c.status.is_terminal()) {
                 if let Some(err) = first_failure(children) {
+                    node.output = Some(aggregate_map_output(children));
                     node.status = NodeStatus::Failed { error: err };
                     return;
                 }
@@ -1327,12 +1477,8 @@ fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOutcome) -> b
     match &mut node.kind {
         ExecKind::Agent {
             spec,
-            attempt,
-            last_error,
             failure_kind,
             active_task_id,
-            reused_worktree,
-            ..
         } => {
             if active_task_id.as_deref() != Some(task_id) {
                 return false;
@@ -1344,14 +1490,9 @@ fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOutcome) -> b
                     session_id,
                     resolved_model,
                     turns,
-                    worktree,
-                    diff,
-                    verify,
+                    duration_ms,
                     usage,
                 } => {
-                    if worktree.is_some() {
-                        *reused_worktree = worktree.clone();
-                    }
                     let parsed_json = match spec.output {
                         OutputFormat::Text => None,
                         OutputFormat::Json => match extract_json(text) {
@@ -1362,13 +1503,18 @@ fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOutcome) -> b
                                     message: msg,
                                 }
                                 .to_string();
-                                if *attempt <= spec.max_retries {
-                                    *last_error = Some(err);
-                                    node.status = NodeStatus::Pending;
-                                } else {
-                                    *failure_kind = Some(AgentFailureKind::Error);
-                                    node.status = NodeStatus::Failed { error: err };
-                                }
+                                *failure_kind = Some(AgentFailureKind::Error);
+                                node.output = Some(NodeOutput {
+                                    text: text.clone(),
+                                    worktree: node.inherited_worktree.clone(),
+                                    session_id: session_id.clone(),
+                                    resolved_model: resolved_model.clone(),
+                                    turns: *turns,
+                                    duration_ms: *duration_ms,
+                                    usage: usage.clone(),
+                                    ..NodeOutput::default()
+                                });
+                                node.status = NodeStatus::Failed { error: err };
                                 return true;
                             }
                         },
@@ -1377,14 +1523,14 @@ fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOutcome) -> b
                     node.output = Some(NodeOutput {
                         text: text.clone(),
                         json: parsed_json,
-                        worktree: worktree.clone().or_else(|| node.inherited_worktree.clone()),
+                        worktree: node.inherited_worktree.clone(),
                         exit_code: Some(0),
                         session_id: session_id.clone(),
                         resolved_model: resolved_model.clone(),
                         turns: *turns,
-                        diff: diff.clone(),
-                        verify: verify.clone(),
+                        duration_ms: *duration_ms,
                         usage: usage.clone(),
+                        ..NodeOutput::default()
                     });
                     node.status = NodeStatus::Completed;
                     true
@@ -1395,33 +1541,20 @@ fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOutcome) -> b
                     session_id,
                     resolved_model,
                     turns,
-                    worktree,
-                    diff,
-                    verify,
+                    duration_ms,
                     usage,
                 } => {
-                    if worktree.is_some() {
-                        *reused_worktree = worktree.clone();
-                    }
+                    *failure_kind = Some(*kind);
                     node.output = Some(NodeOutput {
-                        text: String::new(),
-                        json: None,
-                        worktree: worktree.clone().or_else(|| node.inherited_worktree.clone()),
-                        exit_code: None,
+                        worktree: node.inherited_worktree.clone(),
                         session_id: session_id.clone(),
                         resolved_model: resolved_model.clone(),
                         turns: *turns,
-                        diff: diff.clone(),
-                        verify: verify.clone(),
+                        duration_ms: *duration_ms,
                         usage: usage.clone(),
+                        ..NodeOutput::default()
                     });
-                    if *attempt <= spec.max_retries {
-                        *last_error = Some(error.clone());
-                        node.status = NodeStatus::Pending;
-                    } else {
-                        *failure_kind = Some(*kind);
-                        node.status = NodeStatus::Failed { error: error.clone() };
-                    }
+                    node.status = NodeStatus::Failed { error: error.clone() };
                     true
                 }
                 _ => {
@@ -1444,16 +1577,35 @@ fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOutcome) -> b
                     stdout,
                     stderr,
                     exit_code,
+                    timed_out,
+                    duration_ms,
+                    stdout_path,
+                    stderr_path,
                 } => {
-                    if *exit_code != 0 && !spec.allow_failure {
+                    let ok_code = *exit_code == Some(0) && !*timed_out;
+                    let base_out = NodeOutput {
+                        text: stdout.clone(),
+                        worktree: node.inherited_worktree.clone(),
+                        exit_code: *exit_code,
+                        timed_out: *timed_out,
+                        duration_ms: *duration_ms,
+                        stdout_path: stdout_path.clone(),
+                        stderr_path: stderr_path.clone(),
+                        ..NodeOutput::default()
+                    };
+                    if !ok_code && !spec.allow_failure {
                         let detail = if stderr.trim().is_empty() {
                             stdout.trim()
                         } else {
                             stderr.trim()
                         };
-                        node.status = NodeStatus::Failed {
-                            error: format!("shell exited {exit_code}: {detail}"),
+                        let err = if *timed_out {
+                            format!("shell timed out: {detail}")
+                        } else {
+                            format!("shell exited {:?}: {detail}", exit_code)
                         };
+                        node.output = Some(base_out);
+                        node.status = NodeStatus::Failed { error: err };
                         return true;
                     }
                     let parsed_json = match spec.output {
@@ -1461,6 +1613,7 @@ fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOutcome) -> b
                         OutputFormat::Json => match extract_json(stdout) {
                             Ok(v) => Some(v),
                             Err(msg) => {
+                                node.output = Some(base_out);
                                 node.status = NodeStatus::Failed {
                                     error: FlowError::InvalidJsonOutput {
                                         step_id: node.logical_id.clone(),
@@ -1472,13 +1625,9 @@ fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOutcome) -> b
                             }
                         },
                     };
-                    node.output = Some(NodeOutput {
-                        text: stdout.clone(),
-                        json: parsed_json,
-                        worktree: node.inherited_worktree.clone(),
-                        exit_code: Some(*exit_code),
-                        ..NodeOutput::default()
-                    });
+                    let mut out = base_out;
+                    out.json = parsed_json;
+                    node.output = Some(out);
                     node.status = NodeStatus::Completed;
                     true
                 }
@@ -1490,6 +1639,45 @@ fn complete_node(node: &mut ExecNode, task_id: &str, outcome: &TaskOutcome) -> b
                 }
             }
         }
+
+        ExecKind::Worktree {
+            worktree,
+            active_prepare_task_id,
+            active_diff_task_id,
+            diff_done,
+            diff,
+            child,
+            ..
+        } => {
+            if active_prepare_task_id.as_deref() == Some(task_id) {
+                *active_prepare_task_id = None;
+                match outcome {
+                    TaskOutcome::WorktreePrepared { worktree: wt } => {
+                        *worktree = Some(wt.clone());
+                    }
+                    TaskOutcome::WorktreeFailed { error } => {
+                        node.status = NodeStatus::Failed { error: error.clone() };
+                    }
+                    _ => {
+                        node.status = NodeStatus::Failed {
+                            error: "mismatched task outcome for worktree prepare".to_owned(),
+                        };
+                    }
+                }
+                return true;
+            }
+            if active_diff_task_id.as_deref() == Some(task_id) {
+                *active_diff_task_id = None;
+                *diff_done = true;
+                if let TaskOutcome::DiffCaptured { diff: d } = outcome {
+                    *diff = d.clone();
+                }
+                return true;
+            }
+            complete_node(child, task_id, outcome)
+        }
+
+        ExecKind::Retry { child, .. } => complete_node(child, task_id, outcome),
 
         ExecKind::Gate { active_task_id, .. } => {
             if active_task_id.as_deref() != Some(task_id) {
@@ -1638,11 +1826,20 @@ fn propagate_context(
     steps: &BTreeMap<String, NodeOutput>,
     prev: Option<&NodeOutput>,
     worktree: Option<&WorktreeRef>,
+    bindings: &BTreeMap<String, Value>,
 ) {
     node.inherited_steps = steps.clone();
     node.prev_output = prev.cloned();
     node.inherited_worktree = worktree.cloned();
+    for (k, v) in bindings {
+        node.local_bindings.insert(k.clone(), v.clone());
+    }
     match &mut node.kind {
+        ExecKind::Worktree { child, .. } | ExecKind::Retry { child, .. } => {
+            if child.status == NodeStatus::Pending {
+                propagate_context(child, steps, prev, worktree, bindings);
+            }
+        }
         ExecKind::Sequence {
             children,
             local_steps,
@@ -1651,14 +1848,14 @@ fn propagate_context(
             *local_steps = steps.clone();
             for child in children.iter_mut() {
                 if child.status == NodeStatus::Pending {
-                    propagate_context(child, steps, prev, worktree);
+                    propagate_context(child, steps, prev, worktree, bindings);
                 }
             }
         }
         ExecKind::Parallel { children, .. } => {
             for child in children.iter_mut() {
                 if child.status == NodeStatus::Pending {
-                    propagate_context(child, steps, prev, worktree);
+                    propagate_context(child, steps, prev, worktree, bindings);
                 }
             }
         }
@@ -1668,6 +1865,12 @@ fn propagate_context(
 
 fn collect_named_outputs(node: &ExecNode, target: &mut BTreeMap<String, NodeOutput>) {
     match &node.kind {
+        ExecKind::Worktree { child, .. } | ExecKind::Retry { child, .. } => {
+            if let Some(out) = &child.output {
+                target.insert(child.logical_id.clone(), out.clone());
+            }
+            collect_named_outputs(child, target);
+        }
         ExecKind::Sequence { children, .. } | ExecKind::Parallel { children, .. } => {
             for child in children {
                 if let Some(out) = &child.output {
@@ -1741,6 +1944,7 @@ fn has_waiting_gate(node: &ExecNode) -> bool {
         return true;
     }
     match &node.kind {
+        ExecKind::Worktree { child, .. } | ExecKind::Retry { child, .. } => has_waiting_gate(child),
         ExecKind::Sequence { children, .. }
         | ExecKind::Parallel { children, .. }
         | ExecKind::Map { children, .. } => children.iter().any(has_waiting_gate),
@@ -1750,12 +1954,10 @@ fn has_waiting_gate(node: &ExecNode) -> bool {
 
 fn collect_traces(node: &ExecNode, out: &mut Vec<NodeTrace>) {
     let (kind, attempts, failure_kind) = match &node.kind {
-        ExecKind::Agent {
-            attempt,
-            failure_kind,
-            ..
-        } => ("agent", *attempt, *failure_kind),
+        ExecKind::Agent { failure_kind, .. } => ("agent", 1, *failure_kind),
         ExecKind::Shell { .. } => ("shell", 1, None),
+        ExecKind::Worktree { .. } => ("worktree", 1, None),
+        ExecKind::Retry { attempt, .. } => ("retry", *attempt, None),
         ExecKind::Gate { .. } => ("gate", 1, None),
         ExecKind::Sequence { .. } => ("sequence", 1, None),
         ExecKind::Parallel { .. } => ("parallel", 1, None),
@@ -1771,6 +1973,9 @@ fn collect_traces(node: &ExecNode, out: &mut Vec<NodeTrace>) {
         output: node.output.clone(),
     });
     match &node.kind {
+        ExecKind::Worktree { child, .. } | ExecKind::Retry { child, .. } => {
+            collect_traces(child, out);
+        }
         ExecKind::Sequence { children, .. }
         | ExecKind::Parallel { children, .. }
         | ExecKind::Map { children, .. } => {

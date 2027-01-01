@@ -12,7 +12,7 @@ use acc_ssh::{Detached, Read};
 use clap::{Args, Subcommand};
 
 use crate::host::{HostArgs, Target, now_ms, tui_command};
-use crate::session_rt::ManagedSession;
+use acc_ssh::ManagedSession;
 
 #[derive(Debug, Clone, Args)]
 pub struct SessionsArgs {

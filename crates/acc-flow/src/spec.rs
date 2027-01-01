@@ -1,18 +1,19 @@
-//! Declarative, composable workflow specification.
+//! Declarative, composable workflow specification following the LEGO rule.
 //!
-//! A [`Workflow`] is a tree of [`Node`] values. Every node produces a
-//! [`crate::engine::NodeOutput`] and can be composed inside any combinator:
+//! Every [`Node`] does one job, uses the same connector (`Node` → `NodeOutput`),
+//! and stays independent of caller layout:
 //!
-//! - [`Node::Agent`]: run one agent via an ACC harness (`claude`, `codex`,
-//!   `agy`/`antigravity`, `opencode`, `pi`, `cursor`, `copilot`, `vibe`).
-//! - [`Node::Shell`]: run a POSIX shell command on the host.
-//! - [`Node::Sequence`]: run child nodes in order, threading outputs and git
-//!   branches downstream.
+//! - [`Node::Agent`]: run one agent session through an ACC harness.
+//! - [`Node::Shell`]: run one POSIX shell command on the host.
+//! - [`Node::Worktree`]: provision an isolated git worktree, run any `body`
+//!   [`Node`] inside it, and capture its unified diff.
+//! - [`Node::Retry`]: retry any `body` [`Node`] on failure, injecting
+//!   `{{retry.attempt}}` and `{{retry.error}}` into context.
+//! - [`Node::Sequence`]: run child nodes in order, threading outputs and
+//!   inherited worktrees downstream.
 //! - [`Node::Parallel`]: static fan-out over a fixed list of child nodes.
-//! - [`Node::Map`]: dynamic fan-out (swarm) over a JSON array produced by an
-//!   upstream step or input, running any child [`Node`] per item with optional
-//!   worktree merging.
-//! - [`Node::Gate`]: pause for human/embedder approval before continuing.
+//! - [`Node::Map`]: dynamic fan-out (swarm) over a JSON array from context.
+//! - [`Node::Gate`]: pause for human/embedder approval.
 //!
 //! Specs serialize cleanly to and from JSON (and YAML with the `yaml` feature).
 
@@ -66,7 +67,8 @@ pub struct Workflow {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Shared defaults inherited by every [`AgentSpec`] unless overridden.
+    /// Shared defaults inherited by [`AgentSpec`] and [`WorktreeSpec`] nodes
+    /// unless overridden per-step.
     #[serde(default)]
     pub defaults: AgentDefaults,
     /// Declared workflow inputs (optional defaults and descriptions).
@@ -147,7 +149,7 @@ pub struct InputSpec {
     pub required: bool,
 }
 
-/// Defaults inherited by [`AgentSpec`] nodes unless overridden per-step.
+/// Defaults inherited by [`AgentSpec`] and [`WorktreeSpec`] nodes unless overridden.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentDefaults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,8 +164,6 @@ pub struct AgentDefaults {
     pub spend_cap: Option<SpendCap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verify_timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_base: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -182,7 +182,11 @@ pub enum Node {
     Agent(Box<AgentSpec>),
     /// Run a POSIX shell command on the target host.
     Shell(ShellSpec),
-    /// Run child nodes sequentially, passing outputs downstream.
+    /// Provision an isolated git worktree, run `body` inside it, and capture its diff.
+    Worktree(WorktreeSpec),
+    /// Retry any `body` node on failure, exposing `{{retry.attempt}}` and `{{retry.error}}`.
+    Retry(RetrySpec),
+    /// Run child nodes sequentially, passing outputs and worktree context downstream.
     Sequence(SequenceSpec),
     /// Static fan-out: run a fixed set of child nodes concurrently.
     Parallel(ParallelSpec),
@@ -199,6 +203,8 @@ impl Node {
         match self {
             Node::Agent(s) => &s.id,
             Node::Shell(s) => &s.id,
+            Node::Worktree(s) => &s.id,
+            Node::Retry(s) => &s.id,
             Node::Sequence(s) => &s.id,
             Node::Parallel(s) => &s.id,
             Node::Map(s) => &s.id,
@@ -211,6 +217,8 @@ impl Node {
         match self {
             Node::Agent(_) => "agent",
             Node::Shell(_) => "shell",
+            Node::Worktree(_) => "worktree",
+            Node::Retry(_) => "retry",
             Node::Sequence(_) => "sequence",
             Node::Parallel(_) => "parallel",
             Node::Map(_) => "map",
@@ -228,31 +236,6 @@ pub enum OutputFormat {
     Text,
     /// Structured JSON extracted from the response (raw, fenced, or balanced).
     Json,
-}
-
-/// How an agent step handles its git working directory.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum WorktreeMode {
-    /// Run in the workflow's base working directory (or enclosing worktree).
-    /// Best for read-only planning, decomposition, and review steps.
-    #[default]
-    Inherit,
-    /// Provision an isolated git worktree (`~/.acc/w/<name>`) for this step.
-    Isolated {
-        /// Optional explicit worktree name (`[A-Za-z0-9_-]{1,64}`). Auto-generated when `None`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-        /// Optional git commit-ish to branch from (defaults to workflow base or `HEAD`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        base: Option<String>,
-        /// Optional branch name template (defaults to `acc/<worktree_name>`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        branch: Option<String>,
-        /// Fetch the repository remote before creating the worktree.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        fetch: bool,
-    },
 }
 
 /// How a `Parallel` or `Map` node integrates isolated worktrees created by its
@@ -280,11 +263,11 @@ pub enum ConflictPolicy {
     Skip,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 /// Specification for a single ACC agent invocation.
+///
+/// Does one job: drives one harness session. Compose with [`Node::Worktree`],
+/// [`Node::Retry`], and [`Node::Sequence`] + [`Node::Shell`] for worktrees,
+/// retries, and verification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentSpec {
     pub id: String,
@@ -319,33 +302,7 @@ pub struct AgentSpec {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ask_for_plan: bool,
     #[serde(default)]
-    pub worktree: WorktreeMode,
-    #[serde(default)]
     pub output: OutputFormat,
-    /// Optional shell verification command run after the agent finishes
-    /// (for example `cargo test`). When `verify_fatal` is `true` (default), a
-    /// non-zero exit fails the attempt and triggers a retry if `max_retries > 0`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verify: Option<String>,
-    /// Separate timeout in seconds for `verify` (falls back to `timeout_secs`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verify_timeout_secs: Option<u64>,
-    /// Whether a failing `verify` command fails the step (default `true`).
-    /// Set to `false` to record [`crate::engine::VerifyReport`] on
-    /// [`crate::engine::NodeOutput::verify`] and let downstream steps inspect it.
-    #[serde(default = "default_true")]
-    pub verify_fatal: bool,
-    /// Extra environment variables exported to the `verify` shell script.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub verify_env: BTreeMap<String, String>,
-    /// Optional directory where per-step artifacts (`diff.patch`,
-    /// `verify.stdout.log`, `verify.stderr.log`, and `acc/` wire recordings)
-    /// are written by [`crate::runner::FlowRunner`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artifact_dir: Option<String>,
-    /// Number of retries after an initial failure or verification failure.
-    #[serde(default)]
-    pub max_retries: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -358,12 +315,45 @@ pub struct ShellSpec {
     pub id: String,
     /// POSIX shell command template rendered against the workflow context.
     pub command: String,
+    /// Extra environment variables exported to the command (values support templates).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub output: OutputFormat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_failure: bool,
+}
+
+/// Isolated git worktree wrapper around any child [`Node`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorktreeSpec {
+    pub id: String,
+    /// Optional explicit worktree name (`[A-Za-z0-9_-]{1,64}`). Auto-generated when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional git commit-ish to branch from (defaults to inherited branch, workflow base, or `HEAD`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Optional branch name template (defaults to `acc/<worktree_name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Fetch the repository remote before creating the worktree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fetch: bool,
+    /// Any composable node executed inside this worktree.
+    pub body: Box<Node>,
+}
+
+/// Retry wrapper around any child [`Node`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetrySpec {
+    pub id: String,
+    /// Maximum number of retry attempts after the initial attempt fails.
+    pub max_retries: u32,
+    /// Any composable node to execute and retry on failure.
+    pub body: Box<Node>,
 }
 
 /// Sequential composition (`A -> B -> C`).
@@ -453,26 +443,6 @@ fn validate_node(node: &Node, seen: &mut HashSet<String>) -> Result<()> {
             if let Some(sys) = &spec.system_prompt {
                 template::referenced_paths(sys)?;
             }
-            if let Some(verify) = &spec.verify {
-                if verify.trim().is_empty() {
-                    return Err(FlowError::Validation(format!(
-                        "agent node {id:?} has an empty verify command"
-                    )));
-                }
-                template::referenced_paths(verify)?;
-            }
-            if let WorktreeMode::Isolated { name, branch, .. } = &spec.worktree {
-                if let Some(n) = name
-                    && !acc_core::worktree::valid_name(n)
-                {
-                    return Err(FlowError::Validation(format!(
-                        "agent node {id:?} has invalid worktree name {n:?}"
-                    )));
-                }
-                if let Some(br) = branch {
-                    template::referenced_paths(br)?;
-                }
-            }
         }
         Node::Shell(spec) => {
             if spec.command.trim().is_empty() {
@@ -481,6 +451,25 @@ fn validate_node(node: &Node, seen: &mut HashSet<String>) -> Result<()> {
                 )));
             }
             template::referenced_paths(&spec.command)?;
+            for v in spec.env.values() {
+                template::referenced_paths(v)?;
+            }
+        }
+        Node::Worktree(spec) => {
+            if let Some(n) = &spec.name
+                && !acc_core::worktree::valid_name(n)
+            {
+                return Err(FlowError::Validation(format!(
+                    "worktree node {id:?} has invalid worktree name {n:?}"
+                )));
+            }
+            if let Some(br) = &spec.branch {
+                template::referenced_paths(br)?;
+            }
+            validate_node(&spec.body, seen)?;
+        }
+        Node::Retry(spec) => {
+            validate_node(&spec.body, seen)?;
         }
         Node::Sequence(spec) => {
             if spec.steps.is_empty() {

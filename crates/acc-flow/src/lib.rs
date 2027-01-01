@@ -1,27 +1,20 @@
 //! Composable multi-agent workflow orchestration on top of `acc-core`.
 //!
-//! `acc-flow` has a single responsibility: compose heterogeneous ACC agent
-//! runs, host shell steps, worktree fan-out/fan-in, and approval gates into
-//! deterministic, serializable, resumable workflows.
+//! `acc-flow` follows the LEGO rule: every [`Node`] brick does one job, uses
+//! the same connector (`Node` → `NodeOutput`), and stays independent of caller
+//! filesystem/UI layout.
 //!
-//! # Architecture
-//!
-//! Like `acc-core`, the core workflow engine is **sans-IO** by default:
-//!
-//! - [`spec`] & [`builder`]: recursive, composable [`Node`] algebra
-//!   (`Agent`, `Shell`, `Sequence`, `Parallel`, `Map`, `Gate`) that serializes
-//!   to JSON and YAML (feature `yaml`, on by default).
+//! - [`spec`] & [`builder`]: recursive [`Node`] algebra (`Agent`, `Shell`,
+//!   `Worktree`, `Retry`, `Sequence`, `Parallel`, `Map`, `Gate`) serializing to
+//!   JSON and YAML (feature `yaml`, on by default).
 //! - [`template`] & [`extract`]: Mustache-style `{{path}}` interpolation and
 //!   resilient JSON extraction (raw, fenced markdown, or balanced container).
-//! - [`engine`]: [`FlowEngine`], a pure state machine (`poll()` → [`Action`]s,
-//!   `complete()` ← [`TaskResult`], `snapshot()` / `restore()`). Zero sockets,
-//!   processes, or async runtime required.
-//! - [`presets`]: ready-made composable workflows (including
-//!   [`presets::plan_decompose_swarm`]).
+//! - [`engine`]: sans-IO [`FlowEngine`] (`poll()` → [`Action`]s, `complete()` ←
+//!   [`TaskResult`], `snapshot()` / `restore()`).
+//! - [`presets`]: composable workflows (`plan_decompose_swarm`,
+//!   `parallel_review_synthesize`, `race`) built purely from `Node` bricks.
 //! - [`runner`] (optional feature `runner`): async [`runner::FlowRunner`] built
-//!   on `acc-ssh` + `tokio` that executes any [`FlowEngine`] locally or over
-//!   SSH with isolated git worktrees, sandboxing, permission policies, verify
-//!   commands, and sequential merge/squash integration.
+//!   on [`acc_ssh::ManagedSession`] + `tokio`.
 
 pub mod builder;
 pub mod engine;
@@ -33,14 +26,16 @@ pub mod runner;
 pub mod spec;
 pub mod template;
 
-pub use builder::{AgentBuilder, MapBuilder, ParallelBuilder, ShellBuilder, WorkflowBuilder};
+pub use builder::{
+    AgentBuilder, MapBuilder, ParallelBuilder, ShellBuilder, WorkflowBuilder, WorktreeBuilder,
+};
 pub use engine::{
-    Action, AgentFailureKind, AgentTask, DiffStats, FlowEngine, FlowSnapshot, FlowStatus, GateTask,
-    IsolatedWorktreePlan, MergeTask, NodeOutput, NodeStatus, NodeTrace, SNAPSHOT_VERSION, ShellTask,
-    TaskOutcome, TaskResult, VerifyReport, WorktreeRef,
+    Action, AgentFailureKind, AgentTask, DiffStats, DiffTask, FlowEngine, FlowSnapshot, FlowStatus, GateTask,
+    MergeTask, NodeOutput, NodeStatus, NodeTrace, SNAPSHOT_VERSION, ShellTask, TaskOutcome, TaskResult,
+    WorktreeRef, WorktreeTask,
 };
 pub use error::{FlowError, Result};
 pub use spec::{
     AgentDefaults, AgentSpec, ConflictPolicy, GateSpec, InputSpec, MapSpec, MergeStrategy, Node,
-    OutputFormat, ParallelSpec, SCHEMA_VERSION, SequenceSpec, ShellSpec, Workflow, WorktreeMode,
+    OutputFormat, ParallelSpec, RetrySpec, SCHEMA_VERSION, SequenceSpec, ShellSpec, Workflow, WorktreeSpec,
 };

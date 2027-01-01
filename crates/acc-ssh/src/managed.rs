@@ -1,25 +1,43 @@
-//! Managed runtime around `acc_core::session::Session` + `acc_ssh::Host` + `Detached`.
+//! Managed runtime around `acc_core::session::Session` + `Host` + `Detached`.
 //!
 //! Exercises the exact same `acc_core::session::Session` state machine that
-//! Swift, Kotlin, WASM, and Node clients use, with optional wire recording
-//! (`--record DIR`) to capture raw `in.ndjson`, `out.ndjson`, `err.txt`,
-//! `events.ndjson`, `unrecognized.ndjson`, `spec.json`, and `transcript.json`.
+//! Swift, Kotlin, WASM, and Node clients use (full `LaunchRequest`, `Policy`,
+//! `Transcript`, `Progress`, snapshots, and `Outbound::Relaunch`), with
+//! optional wire recording (`WireRecorder`) to capture `in.ndjson`,
+//! `out.ndjson`, `err.txt`, `events.ndjson`, `unrecognized.ndjson`,
+//! `spec.json`, and `transcript.json`.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acc_core::Event;
 use acc_core::command::Command;
-use acc_core::detached::{EXIT_NO_SANDBOX, EXIT_NOT_RUNNING, SessionDir, parse_sandbox};
+use acc_core::detached::{EXIT_NO_SANDBOX, EXIT_NOT_RUNNING, SessionDir, Status, parse_sandbox};
 use acc_core::exec::Exec;
 use acc_core::sandbox::Applied;
 use acc_core::session::{LaunchRequest, Outbound, Session, SessionSpec, Update};
-use acc_ssh::{Detached, Host, Read};
 
-use crate::host::{new_session_id, now_ms};
+use crate::detached::{Detached, Read, inspect_one};
+use crate::host::{Host, Output};
+
+static RELAUNCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn new_relaunch_id() -> String {
+    let seq = RELAUNCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = now_ms() % 1_000_000_000;
+    format!("s-{ts:x}-{seq}")
+}
 
 /// Captures exact wire traffic and decoded events to a directory for
 /// debugging and turning failing runs into regression fixtures.
@@ -53,7 +71,6 @@ impl WireRecorder {
         })
     }
 
-    #[allow(dead_code)]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -104,7 +121,7 @@ impl WireRecorder {
     }
 }
 
-/// What a single poll of `ManagedSession::next` returned.
+/// What a single poll of [`ManagedSession::next`] returned.
 #[derive(Debug)]
 pub enum PollResult {
     Updates(Vec<Update>),
@@ -122,7 +139,7 @@ pub enum Ready {
     TimedOut,
 }
 
-/// Live driver around `acc_core::session::Session` on a `Host` (local or SSH).
+/// Live driver around [`acc_core::session::Session`] on a [`Host`] (local or SSH).
 #[derive(Debug)]
 pub struct ManagedSession {
     host: Arc<Host>,
@@ -146,7 +163,7 @@ struct Earlier {
 }
 
 impl ManagedSession {
-    /// Launches a new detached session from a full `LaunchRequest`.
+    /// Launches a new detached session from a full [`LaunchRequest`].
     pub async fn launch(
         host: Arc<Host>,
         id: &str,
@@ -202,13 +219,14 @@ impl ManagedSession {
         client_tag: &str,
         mut recorder: Option<WireRecorder>,
     ) -> Result<Self, String> {
-        let listed = acc_ssh::list(&host).await.map_err(|e| e.to_string())?;
-        let entry = listed
-            .into_iter()
-            .find(|l| l.id == id)
-            .ok_or_else(|| format!("no session {id:?} on the host"))?;
-        let spec = entry
-            .spec_json
+        let dir = SessionDir::new(id).ok_or_else(|| format!("invalid session id {id:?}"))?;
+        let (status, spec_json) = inspect_one(&host, &dir)
+            .await
+            .map_err(|e| format!("inspect session {id:?}: {e}"))?;
+        if status == Status::Missing {
+            return Err(format!("no session {id:?} on the host"));
+        }
+        let spec = spec_json
             .as_deref()
             .and_then(SessionSpec::from_json)
             .ok_or_else(|| format!("session {id:?} has no valid spec.json"))?;
@@ -220,7 +238,7 @@ impl ManagedSession {
         let status_out = host
             .exec(&status_exec.script, &status_exec.stdin)
             .await
-            .and_then(acc_ssh::Output::ok)
+            .and_then(Output::ok)
             .map_err(|e| format!("session status: {e}"))?;
         let pending_updates = session.on_status(&status_out.stdout_str(), now_ms());
         if let Some(rec) = recorder.as_mut() {
@@ -252,13 +270,14 @@ impl ManagedSession {
         client_tag: &str,
         mut recorder: Option<WireRecorder>,
     ) -> Result<Self, String> {
-        let listed = acc_ssh::list(&host).await.map_err(|e| e.to_string())?;
-        let entry = listed
-            .into_iter()
-            .find(|l| l.id == id)
-            .ok_or_else(|| format!("no session {id:?} on the host"))?;
-        let spec = entry
-            .spec_json
+        let dir = SessionDir::new(id).ok_or_else(|| format!("invalid session id {id:?}"))?;
+        let (status, spec_json) = inspect_one(&host, &dir)
+            .await
+            .map_err(|e| format!("inspect session {id:?}: {e}"))?;
+        if status == Status::Missing {
+            return Err(format!("no session {id:?} on the host"));
+        }
+        let spec = spec_json
             .as_deref()
             .and_then(SessionSpec::from_json)
             .ok_or_else(|| format!("session {id:?} has no valid spec.json"))?;
@@ -383,7 +402,7 @@ impl ManagedSession {
                 if replaces {
                     let _ = self.stop().await;
                 }
-                let new_id = new_session_id("s");
+                let new_id = new_relaunch_id();
                 let (mut next, exec) =
                     Session::launch(req, &new_id, &self.client_tag, now_ms()).map_err(|e| e.to_string())?;
                 if let Some(policy) = self.session.policy().cloned() {
@@ -393,7 +412,7 @@ impl ManagedSession {
                     .host
                     .exec(&exec.script, &exec.stdin)
                     .await
-                    .and_then(acc_ssh::Output::ok)
+                    .and_then(Output::ok)
                     .map_err(|e| format!("relaunch on host: {e}"))?;
                 let mut updates = next.on_launched(&out.stdout_str());
                 let pipe =
@@ -422,7 +441,7 @@ impl ManagedSession {
     /// Cancel-safe: dropping the future loses nothing, so it can sit in a
     /// `select!`. Pass what it returns to [`Self::handle`], which is not, and
     /// so must run to completion.
-    pub async fn wait(&self, max_wait: Option<Duration>) -> Result<Ready, String> {
+    pub async fn wait(&mut self, max_wait: Option<Duration>) -> Result<Ready, String> {
         if !self.pending_updates.is_empty() {
             return Ok(Ready::Pending);
         }
@@ -496,7 +515,7 @@ impl ManagedSession {
         }
     }
 
-    pub async fn read_stderr(&self) -> String {
+    pub async fn read_stderr(&mut self) -> String {
         let Some(dir) = SessionDir::new(self.id()) else {
             return String::new();
         };
@@ -522,7 +541,7 @@ impl ManagedSession {
         }
     }
 
-    pub async fn stop(&self) -> Result<(), String> {
+    pub async fn stop(&mut self) -> Result<(), String> {
         let exec = self.session.kill_exec();
         self.host
             .exec(&exec.script, &exec.stdin)
@@ -531,7 +550,7 @@ impl ManagedSession {
             .map_err(|e| format!("stop session: {e}"))
     }
 
-    pub async fn remove(&self) -> Result<(), String> {
+    pub async fn remove(&mut self) -> Result<(), String> {
         let exec = self.session.remove_exec();
         self.host
             .exec(&exec.script, &exec.stdin)
@@ -542,31 +561,32 @@ impl ManagedSession {
 
     /// Stops the session and those it was relaunched from: a fork leaves its
     /// original running. Tries them all; returns the first error.
-    pub async fn stop_all(&self) -> Result<(), String> {
+    pub async fn stop_all(&mut self) -> Result<(), String> {
         let mut result = if self.exited { Ok(()) } else { self.stop().await };
+        let host = self.host.clone();
         for e in &self.earlier {
-            result = result.and(self.run_earlier(&e.stop, "stop").await);
+            result = result.and(run_earlier(&host, &e.stop, "stop").await);
         }
         result
     }
 
     /// Removes the session and those it was relaunched from, stopping what
     /// still runs. Tries them all; returns the first error.
-    pub async fn remove_all(&self) -> Result<(), String> {
+    pub async fn remove_all(&mut self) -> Result<(), String> {
         let mut result = self.remove().await;
+        let host = self.host.clone();
         for e in &self.earlier {
-            result = result.and(self.run_earlier(&e.remove, "remove").await);
+            result = result.and(run_earlier(&host, &e.remove, "remove").await);
         }
         result
     }
+}
 
-    async fn run_earlier(&self, exec: &Exec, what: &str) -> Result<(), String> {
-        self.host
-            .exec(&exec.script, &exec.stdin)
-            .await
-            .map(drop)
-            .map_err(|e| format!("{what} earlier session: {e}"))
-    }
+async fn run_earlier(host: &Host, exec: &Exec, what: &str) -> Result<(), String> {
+    host.exec(&exec.script, &exec.stdin)
+        .await
+        .map(drop)
+        .map_err(|e| format!("{what} earlier session: {e}"))
 }
 
 #[cfg(test)]
@@ -575,7 +595,8 @@ mod tests {
 
     #[test]
     fn recorder_splits_the_wire_and_flags_unrecognized_events() {
-        let dir = std::env::temp_dir().join(new_session_id("acc-cli-rec"));
+        let dir = std::env::temp_dir().join(format!("acc-ssh-rec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap();
         let update = |event| Update {
             event,
@@ -605,6 +626,6 @@ mod tests {
         WireRecorder::create(&dir).unwrap();
         assert_eq!(read("in.ndjson"), "");
         assert_eq!(read("events.ndjson"), "");
-        fs::remove_dir_all(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
