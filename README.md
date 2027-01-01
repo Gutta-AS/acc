@@ -141,6 +141,22 @@ acc test --all --tier quick --strict                    # smoke test every insta
 acc test codex pi opencode agy --tier full --record-dir ./failures
 ```
 
+**Race harnesses head-to-head (`acc race`).** Run multiple `(harness, model)` entries concurrently
+on the same task in isolated git worktrees, optionally verify each worktree with `--verify`, capture
+diffs + full wire recordings into a portable bundle (`race.json`), retry failures, and merge the
+winner. Add `--blind` to shuffle slot labels (`A..Z`) and redact model/harness/cost until `reveal`
+or `pick`.
+
+```sh
+acc race run . -e claude:opus -e codex:gpt-6.3-astra -e vibe:mistral-large-4 \
+  --sandbox --blind --verify "cargo test" --out ./race-out \
+  --prompt "Refactor the retry loop and add tests"
+acc race retry ./race-out                              # re-run only failed/timed-out entries
+acc race status ./race-out                             # blind summary (or --json)
+acc race reveal ./race-out                             # reveal models, timing and cost
+acc race pick ./race-out A --squash --discard-others   # merge winner & clean up the rest
+```
+
 **On another machine, over SSH.** Add `--ssh [user@]host[:port]` and the harness runs detached
 on that host, with nothing installed there. Ending input (Ctrl-D) or losing the connection leaves
 it running; `--attach` rejoins it from any machine and replays what you missed. Keys come from
