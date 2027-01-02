@@ -19,7 +19,7 @@ path = "uniffi-bindgen.rs"
 required-features = ["bindgen"]
 
 [features]
-default = ["loadout", "accounts", "sync"]
+default = ["loadout", "accounts", "sync", "flow"]
 bindgen = ["uniffi/cli"]
 # Skills and MCP servers. Off leaves them out of the library.
 loadout = ["dep:acc-loadout"]
@@ -27,11 +27,14 @@ loadout = ["dep:acc-loadout"]
 accounts = ["dep:acc-accounts"]
 # Local-first reactive sync store, patches, and outbox. Off leaves it out.
 sync = ["dep:acc-sync"]
+# Composable multi-agent workflow engine (`FlowEngine`, YAML/JSON validation).
+flow = ["dep:acc-flow"]
 
 [dependencies]
 acc-core = { workspace = true, features = ["drivers"] }
 acc-loadout = { workspace = true, optional = true }
 acc-accounts = { workspace = true, optional = true, features = ["drivers"] }
+acc-flow = { workspace = true, features = ["yaml"], optional = true }
 acc-sync = { workspace = true, optional = true }
 acc-ssh.workspace = true
 serde.workspace = true

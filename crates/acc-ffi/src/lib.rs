@@ -24,6 +24,8 @@ use acc_core::live as core_session;
 pub mod acc_types;
 #[cfg(feature = "accounts")]
 pub mod accounts;
+#[cfg(feature = "flow")]
+pub mod flow;
 #[cfg(feature = "loadout")]
 pub mod loadout;
 mod remote;
@@ -35,6 +37,8 @@ mod types;
 pub use acc_types::*;
 #[cfg(feature = "accounts")]
 pub use accounts::*;
+#[cfg(feature = "flow")]
+pub use flow::*;
 #[cfg(feature = "loadout")]
 pub use loadout::*;
 pub use remote::*;
