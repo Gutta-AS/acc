@@ -21,6 +21,7 @@ pub mod engine;
 pub mod error;
 pub mod extract;
 pub mod presets;
+pub mod race;
 #[cfg(feature = "runner")]
 pub mod runner;
 pub mod spec;

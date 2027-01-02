@@ -32,12 +32,16 @@ pub mod accounts;
 #[cfg(feature = "loadout")]
 pub mod loadout;
 pub mod session;
+#[cfg(feature = "sync")]
+pub mod sync;
 
 #[cfg(feature = "accounts")]
 pub use accounts::*;
 #[cfg(feature = "loadout")]
 pub use loadout::*;
 pub use session::*;
+#[cfg(feature = "sync")]
+pub use sync::*;
 
 #[wasm_bindgen(typescript_custom_section)]
 const TS_TYPES: &str = r#"

@@ -5,9 +5,9 @@ use std::fs;
 
 use serde::{Deserialize, Serialize};
 
-use crate::host::{now_ms, parse_harness, short_name};
+use acc_flow::race::sanitize_id;
 
-const SLOT_LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+use crate::host::{now_ms, parse_harness, short_name};
 
 /// One competitor entry loaded from `--entry` or `--roster`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,23 +146,6 @@ fn default_entry_id(harness: &str, model: Option<&str>) -> String {
     }
 }
 
-pub(super) fn sanitize_id(s: &str) -> String {
-    let mut out = String::new();
-    for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-            out.push(ch.to_ascii_lowercase());
-        } else if !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    let trimmed = out.trim_matches('-').to_owned();
-    if trimmed.is_empty() {
-        "entry".to_owned()
-    } else {
-        trimmed.chars().take(40).collect()
-    }
-}
-
 pub(super) fn make_race_id(name: Option<&str>) -> String {
     let ms = now_ms();
     let suffix = format!("{:x}", ms & 0xffff_ffff);
@@ -186,43 +169,6 @@ pub(super) fn make_worktree_name(race_id: &str, cand_id: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(60)
         .collect()
-}
-
-pub(super) fn slot_label(slot: usize) -> String {
-    if slot < SLOT_LETTERS.len() {
-        format!("Candidate {}", SLOT_LETTERS[slot] as char)
-    } else {
-        format!("Candidate {}", slot + 1)
-    }
-}
-
-pub(super) fn shuffled_slots(n: usize) -> Vec<usize> {
-    let mut slots: Vec<usize> = (0..n).collect();
-    let mut seed = os_random_u64();
-    for i in (1..n).rev() {
-        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = seed;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        let j = usize::try_from(z % ((i + 1) as u64)).unwrap_or(0);
-        slots.swap(i, j);
-    }
-    slots
-}
-
-fn os_random_u64() -> u64 {
-    #[cfg(unix)]
-    {
-        use std::io::Read as _;
-        if let Ok(mut f) = fs::File::open("/dev/urandom") {
-            let mut buf = [0u8; 8];
-            if f.read_exact(&mut buf).is_ok() {
-                return u64::from_le_bytes(buf);
-            }
-        }
-    }
-    now_ms() ^ (u64::from(std::process::id()) << 32)
 }
 
 #[cfg(test)]
@@ -262,7 +208,7 @@ mod tests {
 
     #[test]
     fn shuffled_slots_is_a_valid_permutation() {
-        let mut s = shuffled_slots(9);
+        let mut s = acc_flow::race::shuffled_slots(9);
         s.sort_unstable();
         assert_eq!(s, (0..9).collect::<Vec<_>>());
     }

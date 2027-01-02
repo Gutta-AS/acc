@@ -10,14 +10,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use acc_core::Harness;
 use acc_core::event::Usage;
 use acc_flow::presets::{RaceCompetitor, race as race_node};
-use acc_flow::runner::{FlowRunner, GateDecision, RunnerConfig, RunnerEvent};
-use acc_flow::{AgentDefaults, AgentFailureKind, FlowEngine, TaskOutcome, Workflow, template};
+use acc_flow::race::{
+    CandidateStatus, PickWorktreeOptions, RaceStepRole, RaceUpdate, apply_pick_worktrees,
+    interpret_runner_event, resolve_selector, sanitize_id, shuffled_slots, slot_label,
+};
+use acc_flow::runner::{FlowRunner, GateDecision, RunnerConfig};
+use acc_flow::{AgentDefaults, FlowEngine, Workflow, template};
 use acc_sync::host_sync::SyncEngine;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 static RACE_SEQ: AtomicU64 = AtomicU64::new(1);
-const SLOT_LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CompetitorInput {
@@ -195,13 +198,6 @@ pub struct ArenaManager {
     races: Arc<RwLock<BTreeMap<String, ArenaRace>>>,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum StepRole {
-    Worktree(usize),
-    Agent(usize),
-    Verify(usize),
-}
-
 impl ArenaManager {
     pub fn new() -> Self {
         Self::default()
@@ -233,12 +229,15 @@ impl ArenaManager {
             let race = guard
                 .get(race_id)
                 .ok_or_else(|| format!("unknown race {race_id:?}"))?;
-            let q = req.candidate_id.trim();
-            let winner = race
-                .candidates
-                .iter()
-                .find(|c| c.id.eq_ignore_ascii_case(q) || c.blind_label.eq_ignore_ascii_case(q))
-                .ok_or_else(|| format!("candidate {q:?} not found"))?;
+            let winner_idx = resolve_selector(
+                &race.candidates,
+                &req.candidate_id,
+                |c| &c.id,
+                |c| c.blind_slot,
+                |c| &c.blind_label,
+            )
+            .ok_or_else(|| format!("candidate {:?} not found", req.candidate_id.trim()))?;
+            let winner = &race.candidates[winner_idx];
             let others: Vec<String> = race
                 .candidates
                 .iter()
@@ -259,25 +258,16 @@ impl ArenaManager {
                 .host(&host_id)
                 .await
                 .ok_or_else(|| format!("unknown host {host_id:?}"))?;
-            if do_merge {
-                let wt = winner_wt
-                    .as_deref()
-                    .ok_or_else(|| format!("candidate {winner_id:?} has no worktree to merge"))?;
-                let msg = req
-                    .message
-                    .unwrap_or_else(|| format!("acc-deck arena pick: {winner_id} ({race_id})"));
-                let script = acc_core::worktree::merge_script(wt, &msg, req.squash);
-                host.exec(&script, b"")
-                    .await
-                    .and_then(acc_ssh::Output::ok)
-                    .map_err(|e| format!("merge worktree {wt}: {e}"))?;
-            }
-            if req.discard_others {
-                for wt in other_wts {
-                    let script = acc_core::worktree::discard_script(&wt);
-                    let _ = host.exec(&script, b"").await;
-                }
-            }
+            let msg = req
+                .message
+                .unwrap_or_else(|| format!("acc-deck arena pick: {winner_id} ({race_id})"));
+            let opts = PickWorktreeOptions {
+                merge: req.merge,
+                squash: req.squash,
+                discard_others: req.discard_others,
+                message: &msg,
+            };
+            apply_pick_worktrees(&host, winner_wt.as_deref(), &other_wts, &opts).await?;
         }
 
         let mut guard = self.races.write().await;
@@ -321,7 +311,7 @@ impl ArenaManager {
 
         let mut candidates = Vec::with_capacity(req.competitors.len());
         let mut flow_competitors = Vec::with_capacity(req.competitors.len());
-        let mut step_roles: BTreeMap<String, StepRole> = BTreeMap::new();
+        let mut step_roles: BTreeMap<String, RaceStepRole> = BTreeMap::new();
         let mut artifact_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
 
         for (idx, comp) in req.competitors.iter().enumerate() {
@@ -343,9 +333,9 @@ impl ArenaManager {
             let wt_step = format!("{cid}__wt");
             let ver_step = format!("{cid}__verify");
 
-            step_roles.insert(cid.clone(), StepRole::Agent(idx));
-            step_roles.insert(wt_step.clone(), StepRole::Worktree(idx));
-            step_roles.insert(ver_step.clone(), StepRole::Verify(idx));
+            step_roles.insert(cid.clone(), RaceStepRole::Agent(idx));
+            step_roles.insert(wt_step.clone(), RaceStepRole::Worktree(idx));
+            step_roles.insert(ver_step.clone(), RaceStepRole::Verify(idx));
             artifact_dirs.insert(cid.clone(), cand_dir.clone());
             artifact_dirs.insert(wt_step, cand_dir.clone());
             artifact_dirs.insert(ver_step, cand_dir);
@@ -408,6 +398,7 @@ impl ArenaManager {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|cmd| (template::escape_literal(cmd), req.verify_timeout_secs));
+        let has_verify = verify.is_some();
         let root = race_node(
             "arena",
             flow_competitors,
@@ -429,6 +420,7 @@ impl ArenaManager {
         let races_bg = self.races.clone();
         let race_id_bg = race_id.clone();
         let timeout_secs = req.timeout_secs;
+        let use_worktree = req.use_worktree;
 
         tokio::spawn(async move {
             let mut cfg = RunnerConfig::new(&cwd);
@@ -445,147 +437,105 @@ impl ArenaManager {
                 host,
                 cfg,
                 move |ev| {
+                    let Some((idx, update)) =
+                        interpret_runner_event(&step_roles, use_worktree, has_verify, &ev)
+                    else {
+                        return;
+                    };
                     let races_c = races_bg.clone();
                     let rid = race_id_bg.clone();
-                    let roles = step_roles.clone();
-                    match ev {
-                        RunnerEvent::ActionDispatched { step_id, kind, .. } => {
-                            let idx = match roles.get(&step_id) {
-                                Some(StepRole::Worktree(i)) if kind == "worktree" => Some(*i),
-                                Some(StepRole::Agent(i)) => Some(*i),
-                                _ => None,
-                            };
-                            if let Some(i) = idx {
-                                handle.spawn(async move {
-                                    if let Some(r) = races_c.write().await.get_mut(&rid)
-                                        && let Some(c) = r.candidates.get_mut(i)
-                                    {
-                                        c.status = "running".into();
-                                    }
+                    handle.spawn(async move {
+                        let mut guard = races_c.write().await;
+                        let Some(r) = guard.get_mut(&rid) else {
+                            return;
+                        };
+                        let Some(c) = r.candidates.get_mut(idx) else {
+                            return;
+                        };
+                        match update {
+                            RaceUpdate::Started => c.status = CandidateStatus::Running.as_str().into(),
+                            RaceUpdate::WorktreePrepared { name, branch, .. } => {
+                                c.worktree = Some(name);
+                                c.branch = Some(branch);
+                            }
+                            RaceUpdate::WorktreeFailed { error } => {
+                                c.status = CandidateStatus::Failed.as_str().into();
+                                c.error = Some(error);
+                            }
+                            RaceUpdate::DiffCaptured {
+                                files,
+                                added,
+                                removed,
+                                path,
+                            } => {
+                                c.diff_files = files;
+                                c.diff_added = added;
+                                c.diff_removed = removed;
+                                if let Some(p) = path
+                                    && let Ok(text) = fs::read_to_string(&p)
+                                {
+                                    c.diff_text = text;
+                                }
+                            }
+                            RaceUpdate::AgentCompleted {
+                                text,
+                                resolved_model,
+                                turns,
+                                wall_clock_ms,
+                                usage,
+                                ..
+                            } => {
+                                c.status = CandidateStatus::Done.as_str().into();
+                                c.response_text = text;
+                                c.resolved_model = resolved_model;
+                                c.turns = turns;
+                                c.wall_clock_ms = wall_clock_ms;
+                                c.usage = usage;
+                            }
+                            RaceUpdate::AgentFailed {
+                                status,
+                                error,
+                                resolved_model,
+                                turns,
+                                wall_clock_ms,
+                                usage,
+                                ..
+                            } => {
+                                c.status = status.as_str().into();
+                                c.resolved_model = resolved_model;
+                                c.turns = turns;
+                                c.wall_clock_ms = wall_clock_ms;
+                                c.usage = usage;
+                                c.error = Some(error);
+                            }
+                            RaceUpdate::VerifyCompleted {
+                                passed,
+                                exit_code,
+                                timed_out,
+                                duration_ms,
+                                stdout,
+                                stderr,
+                                ..
+                            } => {
+                                let preview = if stderr.trim().is_empty() {
+                                    stdout
+                                } else {
+                                    format!("{stdout}\n{stderr}")
+                                };
+                                c.verify = Some(ArenaVerify {
+                                    passed,
+                                    exit_code,
+                                    timed_out,
+                                    duration_ms,
+                                    output_preview: preview.chars().take(4000).collect(),
                                 });
                             }
+                            RaceUpdate::UnexpectedFailure { error, .. } => {
+                                c.status = CandidateStatus::Failed.as_str().into();
+                                c.error = error;
+                            }
                         }
-                        RunnerEvent::TaskFinished {
-                            step_id,
-                            wall_ms,
-                            failure_kind,
-                            outcome,
-                            ..
-                        } => {
-                            let (Some(&role), Some(out)) = (roles.get(&step_id), outcome) else {
-                                return;
-                            };
-                            handle.spawn(async move {
-                                let mut guard = races_c.write().await;
-                                let Some(r) = guard.get_mut(&rid) else {
-                                    return;
-                                };
-                                match (role, *out) {
-                                    (StepRole::Worktree(i), TaskOutcome::WorktreePrepared { worktree }) => {
-                                        if let Some(c) = r.candidates.get_mut(i) {
-                                            c.worktree = Some(worktree.name);
-                                            c.branch = Some(worktree.branch);
-                                        }
-                                    }
-                                    (StepRole::Worktree(i), TaskOutcome::WorktreeFailed { error }) => {
-                                        if let Some(c) = r.candidates.get_mut(i) {
-                                            c.status = "failed".into();
-                                            c.error = Some(error);
-                                        }
-                                    }
-                                    (StepRole::Worktree(i), TaskOutcome::DiffCaptured { diff }) => {
-                                        if let Some(c) = r.candidates.get_mut(i)
-                                            && let Some(d) = diff
-                                        {
-                                            c.diff_files = d.files;
-                                            c.diff_added = d.added;
-                                            c.diff_removed = d.removed;
-                                            if let Some(p) = d.path
-                                                && let Ok(text) = fs::read_to_string(&p)
-                                            {
-                                                c.diff_text = text;
-                                            }
-                                        }
-                                    }
-                                    (
-                                        StepRole::Agent(i),
-                                        TaskOutcome::AgentCompleted {
-                                            text,
-                                            resolved_model,
-                                            turns,
-                                            duration_ms,
-                                            usage,
-                                            ..
-                                        },
-                                    ) => {
-                                        if let Some(c) = r.candidates.get_mut(i) {
-                                            c.status = "done".into();
-                                            c.response_text = text;
-                                            c.resolved_model = resolved_model;
-                                            c.turns = turns;
-                                            c.wall_clock_ms = duration_ms.max(wall_ms);
-                                            c.usage = usage;
-                                        }
-                                    }
-                                    (
-                                        StepRole::Agent(i),
-                                        TaskOutcome::AgentFailed {
-                                            error,
-                                            kind,
-                                            resolved_model,
-                                            turns,
-                                            duration_ms,
-                                            usage,
-                                            ..
-                                        },
-                                    ) => {
-                                        if let Some(c) = r.candidates.get_mut(i) {
-                                            let eff = failure_kind.unwrap_or(kind);
-                                            c.status = match eff {
-                                                AgentFailureKind::AuthRequired => "auth_required",
-                                                AgentFailureKind::TimedOut => "timed_out",
-                                                AgentFailureKind::Error => "failed",
-                                            }
-                                            .into();
-                                            c.resolved_model = resolved_model;
-                                            c.turns = turns;
-                                            c.wall_clock_ms = duration_ms.max(wall_ms);
-                                            c.usage = usage;
-                                            c.error = Some(error);
-                                        }
-                                    }
-                                    (
-                                        StepRole::Verify(i),
-                                        TaskOutcome::ShellCompleted {
-                                            stdout,
-                                            stderr,
-                                            exit_code,
-                                            timed_out,
-                                            duration_ms,
-                                            ..
-                                        },
-                                    ) => {
-                                        if let Some(c) = r.candidates.get_mut(i) {
-                                            let preview = if stderr.trim().is_empty() {
-                                                stdout
-                                            } else {
-                                                format!("{stdout}\n{stderr}")
-                                            };
-                                            c.verify = Some(ArenaVerify {
-                                                passed: exit_code == Some(0) && !timed_out,
-                                                exit_code,
-                                                timed_out,
-                                                duration_ms,
-                                                output_preview: preview.chars().take(4000).collect(),
-                                            });
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            });
-                        }
-                        _ => {}
-                    }
+                    });
                 },
                 |_| GateDecision {
                     approved: true,
@@ -597,37 +547,6 @@ impl ArenaManager {
 
         Ok(initial_view)
     }
-}
-
-fn sanitize_id(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(32)
-        .collect::<String>()
-        .to_ascii_lowercase()
-}
-
-fn slot_label(slot: usize) -> String {
-    if slot < SLOT_LETTERS.len() {
-        format!("Candidate {}", SLOT_LETTERS[slot] as char)
-    } else {
-        format!("Candidate {}", slot + 1)
-    }
-}
-
-fn shuffled_slots(n: usize) -> Vec<usize> {
-    let mut slots: Vec<usize> = (0..n).collect();
-    let mut seed = now_ms() ^ (u64::from(std::process::id()) << 32);
-    for i in (1..n).rev() {
-        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = seed;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        let j = usize::try_from(z % ((i + 1) as u64)).unwrap_or(0);
-        slots.swap(i, j);
-    }
-    slots
 }
 
 fn now_ms() -> u64 {
