@@ -104,6 +104,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "acc-sync"
+version = "0.9.0"
+dependencies = [
+ "acc-accounts",
+ "acc-core",
+ "acc-flow",
+ "acc-ssh",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "acc-wasm"
 version = "0.9.0"
 dependencies = [
