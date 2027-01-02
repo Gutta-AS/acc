@@ -789,3 +789,109 @@ root:
     ));
     assert!(dup.validate().is_err());
 }
+
+#[test]
+fn poll_at_complete_at_stamps_timing_parent_links_and_trace_context() {
+    let wf = Workflow::builder("telemetry-hooks").root(Node::sequence(
+        "root",
+        vec![
+            Node::agent("plan", Harness::Claude)
+                .prompt("Make a plan")
+                .label("env", "step-override")
+                .build(),
+            Node::shell("check", "echo ok").build(),
+        ],
+    ));
+
+    let mut trace_ctx = BTreeMap::new();
+    trace_ctx.insert(
+        "traceparent".to_owned(),
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned(),
+    );
+    trace_ctx.insert("env".to_owned(), "workflow-default".to_owned());
+
+    let mut engine = FlowEngine::new("trace-run-1", wf, BTreeMap::new())
+        .expect("create engine")
+        .with_trace_context(trace_ctx.clone());
+
+    let actions = engine.poll_at(1_000);
+    assert_eq!(actions.len(), 1);
+    let Action::RunAgent(task) = &actions[0] else {
+        panic!("expected RunAgent");
+    };
+    assert_eq!(
+        task.labels.get("traceparent").map(String::as_str),
+        Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    );
+    // Explicit step label overrides workflow trace_context on collision.
+    assert_eq!(task.labels.get("env").map(String::as_str), Some("step-override"));
+    assert_eq!(
+        task.labels.get("acc.flow.run").map(String::as_str),
+        Some("trace-run-1")
+    );
+    assert_eq!(
+        task.labels.get("acc.flow.step").map(String::as_str),
+        Some("root/plan")
+    );
+    assert_eq!(
+        task.labels.get("acc.flow.task").map(String::as_str),
+        Some(task.task_id.as_str())
+    );
+
+    // Snapshot/restore preserves trace_context and started_at_ms.
+    let snap = engine.snapshot();
+    assert_eq!(snap.trace_context, trace_ctx);
+    let mut engine = FlowEngine::restore(snap).expect("restore");
+    assert_eq!(engine.trace_context(), &trace_ctx);
+
+    engine
+        .complete_at(
+            TaskResult {
+                task_id: task.task_id.clone(),
+                outcome: completed_agent("plan done", None),
+            },
+            1_450,
+        )
+        .expect("complete plan");
+
+    let actions2 = engine.poll_at(1_500);
+    assert_eq!(actions2.len(), 1);
+    let Action::RunShell(sh) = &actions2[0] else {
+        panic!("expected RunShell");
+    };
+    engine
+        .complete_at(
+            TaskResult {
+                task_id: sh.task_id.clone(),
+                outcome: completed_shell("ok", "", 0),
+            },
+            1_620,
+        )
+        .expect("complete check");
+    assert!(engine.poll_at(1_620).is_empty());
+
+    let traces = engine.traces();
+    let root = traces.iter().find(|t| t.instance_id == "root").expect("root");
+    assert_eq!(root.parent_instance_id, None);
+    assert_eq!(root.started_at_ms, Some(1_000));
+    assert_eq!(root.finished_at_ms, Some(1_620));
+    assert_eq!(root.duration_ms(), Some(620));
+
+    let plan = traces
+        .iter()
+        .find(|t| t.instance_id == "root/plan")
+        .expect("plan");
+    assert_eq!(plan.parent_instance_id.as_deref(), Some("root"));
+    assert_eq!(plan.started_at_ms, Some(1_000));
+    assert_eq!(plan.finished_at_ms, Some(1_450));
+    assert_eq!(plan.duration_ms(), Some(450));
+
+    let check = traces
+        .iter()
+        .find(|t| t.instance_id == "root/check")
+        .expect("check");
+    assert_eq!(check.parent_instance_id.as_deref(), Some("root"));
+    assert_eq!(check.started_at_ms, Some(1_500));
+    assert_eq!(check.finished_at_ms, Some(1_620));
+    assert_eq!(check.duration_ms(), Some(120));
+}

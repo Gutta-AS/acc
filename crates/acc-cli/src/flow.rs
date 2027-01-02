@@ -367,6 +367,7 @@ fn print_node_tree(node: &Node, depth: usize) {
 
 fn print_runner_event(ev: &RunnerEvent) {
     match ev {
+        RunnerEvent::FlowStarted { .. } | RunnerEvent::StepSessionUpdate { .. } => {}
         RunnerEvent::ActionDispatched {
             instance_id,
             kind,

@@ -34,6 +34,7 @@ pub struct FlowEngine {
     run_id: String,
     workflow: Workflow,
     inputs: BTreeMap<String, Value>,
+    trace_context: BTreeMap<String, String>,
     next_task_seq: u64,
     root: ExecNode,
 }
@@ -78,9 +79,19 @@ impl FlowEngine {
             run_id,
             workflow,
             inputs,
+            trace_context: BTreeMap::new(),
             next_task_seq: 1,
             root,
         })
+    }
+
+    /// Attaches opaque trace correlation metadata (such as W3C `traceparent`,
+    /// `tracestate`, or user tags) to this workflow run. Entries are persisted
+    /// in [`FlowSnapshot`] and automatically merged into every launched agent
+    /// step's `LaunchRequest.labels`.
+    pub fn with_trace_context(mut self, trace_context: BTreeMap<String, String>) -> Self {
+        self.trace_context = trace_context;
+        self
     }
 
     /// Restores an engine from a previously saved [`FlowSnapshot`].
@@ -96,6 +107,7 @@ impl FlowEngine {
             run_id: snapshot.run_id,
             workflow: snapshot.workflow,
             inputs: snapshot.inputs,
+            trace_context: snapshot.trace_context,
             next_task_seq: snapshot.next_task_seq,
             root: snapshot.root,
         })
@@ -108,6 +120,7 @@ impl FlowEngine {
             run_id: self.run_id.clone(),
             workflow: self.workflow.clone(),
             inputs: self.inputs.clone(),
+            trace_context: self.trace_context.clone(),
             next_task_seq: self.next_task_seq,
             root: self.root.clone(),
         }
@@ -123,6 +136,10 @@ impl FlowEngine {
 
     pub fn inputs(&self) -> &BTreeMap<String, Value> {
         &self.inputs
+    }
+
+    pub fn trace_context(&self) -> &BTreeMap<String, String> {
+        &self.trace_context
     }
 
     /// Current top-level status of the workflow.
@@ -162,17 +179,29 @@ impl FlowEngine {
     /// Flattened trace of every instantiated node (depth-first) for UI/CLI status.
     pub fn traces(&self) -> Vec<NodeTrace> {
         let mut out = Vec::new();
-        collect_traces(&self.root, &mut out);
+        collect_traces(&self.root, None, &mut out);
         out
     }
 
     /// Advances the state machine and returns all newly ready [`Action`]s.
     pub fn poll(&mut self) -> Vec<Action> {
+        self.poll_inner(None)
+    }
+
+    /// Advances the state machine at caller-supplied wall time `now_ms`,
+    /// recording `started_at_ms` / `finished_at_ms` on every node transition.
+    pub fn poll_at(&mut self, now_ms: u64) -> Vec<Action> {
+        self.poll_inner(Some(now_ms))
+    }
+
+    fn poll_inner(&mut self, now_ms: Option<u64>) -> Vec<Action> {
         let mut actions = Vec::new();
         let ctx_env = EngineEnv {
             run_id: &self.run_id,
             defaults: &self.workflow.defaults,
             inputs: &self.inputs,
+            trace_context: &self.trace_context,
+            now_ms,
         };
         poll_node(&mut self.root, &ctx_env, &mut self.next_task_seq, &mut actions);
         actions
@@ -180,7 +209,17 @@ impl FlowEngine {
 
     /// Delivers the outcome of an in-flight [`Action`] back to the state machine.
     pub fn complete(&mut self, result: TaskResult) -> Result<()> {
-        let handled = complete_node(&mut self.root, &result.task_id, &result.outcome);
+        self.complete_inner(result, None)
+    }
+
+    /// Delivers the outcome of an in-flight [`Action`] at caller-supplied wall
+    /// time `now_ms`, stamping `finished_at_ms` on completed/failed nodes.
+    pub fn complete_at(&mut self, result: TaskResult, now_ms: u64) -> Result<()> {
+        self.complete_inner(result, Some(now_ms))
+    }
+
+    fn complete_inner(&mut self, result: TaskResult, now_ms: Option<u64>) -> Result<()> {
+        let handled = complete_node(&mut self.root, &result.task_id, &result.outcome, now_ms);
         if !handled {
             return Err(FlowError::UnknownTask(result.task_id));
         }

@@ -415,6 +415,8 @@ pub enum TaskOutcome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeTrace {
     pub instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_instance_id: Option<String>,
     pub logical_id: String,
     pub kind: String,
     pub status: NodeStatus,
@@ -422,7 +424,25 @@ pub struct NodeTrace {
     pub failure_kind: Option<AgentFailureKind>,
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<NodeOutput>,
+}
+
+impl NodeTrace {
+    /// Wall-clock duration of this node in milliseconds, derived from
+    /// `started_at_ms` / `finished_at_ms` when present, falling back to the
+    /// step output's reported `duration_ms`.
+    pub fn duration_ms(&self) -> Option<u64> {
+        if let (Some(start), Some(end)) = (self.started_at_ms, self.finished_at_ms) {
+            return Some(end.saturating_sub(start));
+        }
+        self.output
+            .as_ref()
+            .and_then(|o| (o.duration_ms > 0).then_some(o.duration_ms))
+    }
 }
 
 /// Serializable snapshot of a [`crate::FlowEngine`].
@@ -432,6 +452,8 @@ pub struct FlowSnapshot {
     pub run_id: String,
     pub workflow: Workflow,
     pub inputs: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trace_context: BTreeMap<String, String>,
     pub next_task_seq: u64,
     pub root: ExecNode,
 }
@@ -442,6 +464,10 @@ pub struct ExecNode {
     pub instance_id: String,
     pub logical_id: String,
     pub status: NodeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
     /// Local template bindings inherited from enclosing `Map` / `Retry` nodes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub local_bindings: BTreeMap<String, Value>,
