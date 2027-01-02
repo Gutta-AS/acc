@@ -17,7 +17,9 @@ doctest = false
 
 [dependencies]
 acc-core = { workspace = true, features = ["drivers"] }
+acc-flow = { workspace = true, features = ["yaml", "runner"] }
 acc-ssh = { workspace = true, features = ["local"] }
+acc-sync = { workspace = true }
 napi = { version = "3", default-features = false, features = ["napi8", "async", "tokio_rt", "serde-json"] }
 napi-derive = "3"
 serde.workspace = true

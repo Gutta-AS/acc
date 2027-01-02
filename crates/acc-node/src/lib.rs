@@ -26,12 +26,18 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+mod flow;
+mod sync;
+
+pub use flow::*;
+pub use sync::*;
+
 /// The kind leads the message as `[Kind] …`; `index.js` moves it to `code`.
-fn fail(kind: &str, reason: impl std::fmt::Display) -> Error {
+pub(crate) fn fail(kind: &str, reason: impl std::fmt::Display) -> Error {
     Error::from_reason(format!("[{kind}] {reason}"))
 }
 
-fn invalid(reason: impl std::fmt::Display) -> Error {
+pub(crate) fn invalid(reason: impl std::fmt::Display) -> Error {
     fail("InvalidArgument", reason)
 }
 
@@ -55,11 +61,11 @@ fn ssh_err(e: ssh::Error) -> Error {
     fail(kind, e)
 }
 
-fn to_js<T: serde::Serialize>(value: &T) -> Result<Value> {
+pub(crate) fn to_js<T: serde::Serialize>(value: &T) -> Result<Value> {
     serde_json::to_value(value).map_err(|e| fail("Internal", e))
 }
 
-fn from_js<T: DeserializeOwned>(value: Value, what: &str) -> Result<T> {
+pub(crate) fn from_js<T: DeserializeOwned>(value: Value, what: &str) -> Result<T> {
     serde_json::from_value(value).map_err(|e| invalid(format!("invalid {what}: {e}")))
 }
 
@@ -459,6 +465,25 @@ impl SshHost {
     pub async fn remove_session(&self, id: String) -> Result<()> {
         let pipe = ssh::Detached::attach(self.host.clone(), &id, 0).map_err(ssh_err)?;
         pipe.remove().await.map_err(ssh_err)
+    }
+
+    /// Runs a declarative `Workflow` (built in JS/TS or parsed from YAML/JSON) on
+    /// this host (local or SSH) and returns the portable `FlowRunReport`.
+    /// Optional `onEvent` receives real-time `RunnerEvent`s as steps execute.
+    #[napi(
+        ts_args_type = "runId: string, workflow: Workflow, options: RunFlowOptions, onEvent?: ((event: RunnerEvent) => void) | null",
+        ts_return_type = "Promise<FlowRunReport>"
+    )]
+    pub async fn run_flow(
+        &self,
+        run_id: String,
+        workflow: Value,
+        options: Value,
+        on_event: Option<
+            napi::threadsafe_function::ThreadsafeFunction<Value, (), Value, napi::Status, false>,
+        >,
+    ) -> Result<Value> {
+        flow::run_flow_on_host(self.host.clone(), run_id, workflow, options, on_event).await
     }
 }
 

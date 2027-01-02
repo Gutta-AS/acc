@@ -100,7 +100,9 @@ name = "acc-node"
 version = "0.10.0"
 dependencies = [
  "acc-core",
+ "acc-flow",
  "acc-ssh",
+ "acc-sync",
  "napi",
  "napi-build",
  "napi-derive",

@@ -738,6 +738,17 @@ export declare class SshHost {
   reviveSession(id: string, clientTag: string): Promise<RemoteSession>;
   /** Deletes an exited session's files. */
   removeSession(id: string): Promise<void>;
+  /**
+   * Runs a declarative `Workflow` (built in TS/JS with `flow.*` or parsed from YAML/JSON)
+   * on this host (local or SSH) and returns the portable `FlowRunReport`.
+   * Optional `onEvent` receives real-time `RunnerEvent`s (including mid-step session updates).
+   */
+  runFlow(
+    runId: string,
+    workflow: Workflow,
+    options: RunFlowOptions,
+    onEvent?: ((event: RunnerEvent) => void) | null,
+  ): Promise<FlowRunReport>;
 }
 
 /** A harness running detached on a host: commands in, events out. */
@@ -768,6 +779,343 @@ export declare class RemoteSession {
   topLevelItems(): Item[];
   /** Where the agent is in its work: its plans, goal and activity. */
   progress(): Progress;
+}
+
+// ---------------------------------------------------------------------------
+// Composable multi-agent workflows (acc-flow)
+
+export type OutputFormat = "text" | "json";
+export type MergeStrategy = "merge" | "squash";
+export type ConflictPolicy = "fail" | "skip";
+export type FlowStatus = "running" | "waiting_for_gate" | "completed" | "failed";
+
+export interface InputSpec {
+  description?: string;
+  required?: boolean;
+  default?: unknown;
+}
+
+export interface AgentDefaults {
+  permission?: string;
+  sandbox?: LaunchRequest["sandbox"];
+  require_sandbox?: boolean;
+  policy?: Policy;
+  spend_cap?: SpendCap;
+  timeout_secs?: number;
+  worktree_base?: string;
+  worktree_fetch?: boolean;
+  account?: string;
+  launcher?: LaunchRequest["launcher"];
+}
+
+export interface AgentNode {
+  kind: "agent";
+  id: string;
+  harness: HarnessId;
+  model?: string;
+  prompt: string;
+  attachments?: Attachment[];
+  system_prompt?: string;
+  permission?: string;
+  agent?: string;
+  account?: string;
+  launcher?: LaunchRequest["launcher"];
+  sandbox?: LaunchRequest["sandbox"];
+  require_sandbox?: boolean;
+  policy?: Policy;
+  spend_cap?: SpendCap;
+  ask_for_plan?: boolean;
+  output?: OutputFormat;
+  timeout_secs?: number;
+  labels?: Record<string, string>;
+}
+
+export interface ShellNode {
+  kind: "shell";
+  id: string;
+  command: string;
+  env?: Record<string, string>;
+  output?: OutputFormat;
+  timeout_secs?: number;
+  allow_failure?: boolean;
+}
+
+export interface WorktreeNode {
+  kind: "worktree";
+  id: string;
+  name?: string;
+  base?: string;
+  branch?: string;
+  fetch?: boolean;
+  body: FlowNode;
+}
+
+export interface RetryNode {
+  kind: "retry";
+  id: string;
+  max_retries: number;
+  body: FlowNode;
+}
+
+export interface MergeNode {
+  kind: "merge";
+  id: string;
+  strategy?: MergeStrategy;
+  on_conflict?: ConflictPolicy;
+  body: FlowNode;
+}
+
+export interface SequenceNode {
+  kind: "sequence";
+  id: string;
+  steps: FlowNode[];
+}
+
+export interface ParallelNode {
+  kind: "parallel";
+  id: string;
+  branches: FlowNode[];
+  max_concurrency?: number;
+  fail_fast?: boolean;
+}
+
+export interface MapNode {
+  kind: "map";
+  id: string;
+  items_from: string;
+  item_var?: string;
+  max_concurrency?: number;
+  fail_fast?: boolean;
+  body: FlowNode;
+}
+
+export interface GateNode {
+  kind: "gate";
+  id: string;
+  prompt: string;
+}
+
+export type FlowNode =
+  | AgentNode
+  | ShellNode
+  | WorktreeNode
+  | RetryNode
+  | MergeNode
+  | SequenceNode
+  | ParallelNode
+  | MapNode
+  | GateNode;
+
+export interface Workflow {
+  schema_version?: number;
+  name: string;
+  description?: string;
+  defaults?: AgentDefaults;
+  inputs?: Record<string, InputSpec>;
+  root: FlowNode;
+}
+
+export interface NodeOutput {
+  text: string;
+  json?: unknown;
+  worktree?: { name: string; branch: string; cwd?: string };
+  worktrees?: { name: string; branch: string; cwd?: string }[];
+  diff?: { files: number; added: number; removed: number; path?: string };
+  exit_code?: number;
+  timed_out?: boolean;
+  duration_ms?: number;
+  stdout_path?: string;
+  stderr_path?: string;
+  session_id?: string;
+  resolved_model?: string;
+  turns?: number;
+  usage?: Usage;
+}
+
+export interface NodeTrace {
+  instance_id: string;
+  parent_instance_id?: string;
+  logical_id: string;
+  kind: string;
+  status:
+    | { state: "pending" }
+    | { state: "running" }
+    | { state: "waiting_gate" }
+    | { state: "merging" }
+    | { state: "completed" }
+    | { state: "failed"; error: string }
+    | { state: "skipped" };
+  failure_kind?: "error" | "timed_out" | "auth_required";
+  attempts: number;
+  started_at_ms?: number;
+  finished_at_ms?: number;
+  output?: NodeOutput;
+}
+
+export type FlowAction =
+  | { action: "prepare_worktree"; task_id: string; instance_id: string; step_id: string; name: string; base: string | null; branch: string | null; fetch: boolean }
+  | { action: "capture_diff"; task_id: string; instance_id: string; step_id: string; worktree: { name: string; branch: string; cwd?: string } }
+  | { action: "run_agent"; task_id: string; instance_id: string; step_id: string; harness: HarnessId; model: string | null; prompt: string; labels: Record<string, string>; [key: string]: unknown }
+  | { action: "run_shell"; task_id: string; instance_id: string; step_id: string; command: string; env?: Record<string, string>; output: OutputFormat; timeout_secs: number | null; allow_failure: boolean; worktree: { name: string; branch: string; cwd?: string } | null }
+  | { action: "merge_worktrees"; task_id: string; instance_id: string; step_id: string; worktrees: { name: string; branch: string; cwd?: string }[]; strategy: MergeStrategy; on_conflict: ConflictPolicy }
+  | { action: "await_gate"; task_id: string; instance_id: string; step_id: string; prompt: string };
+
+export interface TaskResult {
+  task_id: string;
+  outcome:
+    | { outcome: "worktree_prepared"; worktree: { name: string; branch: string; cwd?: string } }
+    | { outcome: "worktree_failed"; error: string }
+    | { outcome: "diff_captured"; diff?: { files: number; added: number; removed: number; path?: string } }
+    | { outcome: "agent_completed"; text: string; session_id?: string; resolved_model?: string; turns?: number; duration_ms?: number; usage?: Usage }
+    | { outcome: "agent_failed"; error: string; kind?: "error" | "timed_out" | "auth_required"; session_id?: string; resolved_model?: string; turns?: number; duration_ms?: number; usage?: Usage }
+    | { outcome: "shell_completed"; stdout: string; stderr: string; exit_code: number | null; timed_out?: boolean; duration_ms?: number; stdout_path?: string; stderr_path?: string }
+    | { outcome: "merge_completed"; merged: string[]; skipped: string[]; error?: string }
+    | { outcome: "gate_resolved"; approved: boolean; feedback?: string };
+}
+
+export interface FlowSnapshot {
+  version: number;
+  run_id: string;
+  workflow: Workflow;
+  inputs: Record<string, unknown>;
+  trace_context?: Record<string, string>;
+  next_task_seq: number;
+  root: unknown;
+}
+
+export type RunnerEvent =
+  | { event: "flow_started"; run_id: string; workflow_name: string; at_ms: number; trace_context?: Record<string, string> }
+  | { event: "action_dispatched"; task_id: string; instance_id: string; step_id: string; kind: string; detail: string; at_ms: number }
+  | { event: "step_session_update"; task_id: string; instance_id: string; step_id: string; session_id: string; at_ms: number; session_event: Event }
+  | { event: "task_finished"; task_id: string; instance_id: string; step_id: string; ok: boolean; failure_kind?: string; error?: string; at_ms: number; wall_ms: number; outcome?: TaskResult["outcome"] }
+  | { event: "merge_worktree"; instance_id: string; worktree: string; branch: string; merged: boolean; at_ms: number; error?: string }
+  | { event: "flow_finished"; run_id: string; status: FlowStatus; error?: string; at_ms: number; wall_ms: number };
+
+export interface GateDecision {
+  approved: boolean;
+  feedback?: string;
+}
+
+export interface RunFlowOptions {
+  cwd: string;
+  inputs?: Record<string, unknown>;
+  traceContext?: Record<string, string>;
+  outDir?: string;
+  writeReport?: boolean;
+  recordWire?: boolean;
+  keepSessions?: boolean;
+  defaultTimeoutSecs?: number;
+  autoApproveGates?: boolean;
+  /** Per-`instance_id` or per-`step_id` decisions when `autoApproveGates` is false. */
+  gateDecisions?: Record<string, GateDecision>;
+  emitStepEvents?: boolean;
+  emitStepDeltas?: boolean;
+}
+
+export interface FlowRunReport {
+  run_id: string;
+  workflow_name: string;
+  cwd: string;
+  status: FlowStatus;
+  error?: string;
+  started_at_ms: number;
+  finished_at_ms: number;
+  wall_ms: number;
+  trace_context?: Record<string, string>;
+  total_cost_usd: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  output?: NodeOutput;
+  traces: NodeTrace[];
+  snapshot: FlowSnapshot;
+}
+
+/** Sans-IO composable workflow state machine. */
+export declare class FlowEngine {
+  constructor(
+    runId: string,
+    workflow: Workflow,
+    inputs?: Record<string, unknown> | null,
+    traceContext?: Record<string, string> | null,
+  );
+  static restore(snapshot: FlowSnapshot): FlowEngine;
+  readonly runId: string;
+  status(): FlowStatus;
+  isFinished(): boolean;
+  output(): NodeOutput | null;
+  error(): string | null;
+  traces(): NodeTrace[];
+  traceContext(): Record<string, string>;
+  snapshot(): FlowSnapshot;
+  poll(nowMs?: number | null): FlowAction[];
+  complete(result: TaskResult, nowMs?: number | null): void;
+}
+
+/** Typed code-first workflow builder helpers producing canonical `Workflow` / `FlowNode` IR. */
+export declare const flow: {
+  workflow(name: string, options: Omit<Workflow, "schema_version" | "name">): Workflow;
+  agent(id: string, harness: HarnessId, options: Omit<AgentNode, "kind" | "id" | "harness">): AgentNode;
+  shell(id: string, command: string, options?: Omit<ShellNode, "kind" | "id" | "command">): ShellNode;
+  worktree(id: string, body: FlowNode, options?: Omit<WorktreeNode, "kind" | "id" | "body">): WorktreeNode;
+  retry(id: string, maxRetries: number, body: FlowNode): RetryNode;
+  merge(id: string, body: FlowNode, options?: Omit<MergeNode, "kind" | "id" | "body">): MergeNode;
+  sequence(id: string, steps: FlowNode[]): SequenceNode;
+  parallel(id: string, branches: FlowNode[], options?: Omit<ParallelNode, "kind" | "id" | "branches">): ParallelNode;
+  map(id: string, itemsFrom: string, body: FlowNode, options?: Omit<MapNode, "kind" | "id" | "items_from" | "body">): MapNode;
+  gate(id: string, prompt: string): GateNode;
+  parse(spec: string): Workflow;
+  validate(workflow: Workflow): void;
+  toYaml(workflow: Workflow): string;
+};
+
+export declare function parseWorkflow(spec: string): Workflow;
+export declare function validateWorkflow(workflow: Workflow): void;
+export declare function workflowToYaml(workflow: Workflow): string;
+
+// ---------------------------------------------------------------------------
+// Local-first reactive sync store (acc-sync)
+
+export interface SyncState {
+  hosts?: Record<string, unknown>;
+  sessions?: Record<string, unknown>;
+  flows?: Record<string, unknown>;
+  ops?: Record<string, unknown>;
+}
+
+export interface SyncSnapshot {
+  version: number;
+  seq: number;
+  state: SyncState;
+}
+
+export type SyncPatch = { op: string; [key: string]: unknown };
+export type SyncMutation = { kind: string; [key: string]: unknown };
+export type SyncClientMsg =
+  | { type: "subscribe"; cursor: number; filter?: { host_ids?: string[]; session_ids?: string[]; include_items?: boolean } }
+  | { type: "dispatch"; op_id: string; mutation: SyncMutation }
+  | { type: "ping"; ts_ms: number };
+export type SyncServerMsg =
+  | { type: "snapshot"; seq: number; state: SyncState }
+  | { type: "delta"; seq: number; patches: SyncPatch[] }
+  | { type: "up_to_date"; seq: number }
+  | { type: "ack"; op_id: string; seq: number; state: unknown }
+  | { type: "pong"; ts_ms: number }
+  | { type: "error"; message: string };
+export type AttentionItem = { kind: "permission" | "gate"; host_id: string; [key: string]: unknown };
+
+/** Local-first reactive sync store (same surface as acc-ffi and acc-wasm). */
+export declare class AccSyncStore {
+  constructor();
+  static restore(snapshot: SyncSnapshot): AccSyncStore;
+  seq(): number;
+  state(): SyncState;
+  snapshot(): SyncSnapshot;
+  attention(): AttentionItem[];
+  sessionOffsets(hostId: string): Record<string, number>;
+  applyPatches(patches: SyncPatch[]): number;
+  applyServerMsg(msg: SyncServerMsg): number;
+  enqueueMutation(opId: string, mutation: SyncMutation, nowMs: number): SyncClientMsg;
+  handleClientMsg(msg: SyncClientMsg, nowMs: number): SyncServerMsg[];
 }
 
 /** An ed25519 key: `privateKey` for `auth.privateKey`, `publicKey` for `authorized_keys`. */
