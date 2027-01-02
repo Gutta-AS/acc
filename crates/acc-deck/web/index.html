@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>acc-deck — Agent Control Plane</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="3" width="7" height="7" rx="1.5" />
+        <rect x="14" y="3" width="7" height="7" rx="1.5" />
+        <rect x="3" y="14" width="7" height="7" rx="1.5" />
+        <rect x="14" y="14" width="7" height="7" rx="1.5" />
+      </svg>
+      <span class="brand-name">acc-deck</span>
+    </div>
+
+    <nav class="tabs" role="tablist" aria-label="Workspace views">
+      <button type="button" class="tab is-active" role="tab" aria-selected="true" data-tab="sessions">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="4 17 10 11 4 5" />
+          <line x1="12" y1="19" x2="20" y2="19" />
+        </svg>
+        <span>Sessions &amp; Inbox</span>
+        <span id="attention-badge" class="badge badge-warn" hidden>0</span>
+      </button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="workflows">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="6" cy="6" r="3" />
+          <circle cx="18" cy="6" r="3" />
+          <circle cx="12" cy="18" r="3" />
+          <path d="M8.5 7.5 11 15M15.5 7.5 13 15" />
+        </svg>
+        <span>Workflows</span>
+        <span id="flows-badge" class="badge" hidden>0</span>
+      </button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="arena">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6" />
+          <path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18" />
+          <path d="M4 22h16" />
+          <path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22" />
+          <path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22" />
+          <path d="M18 2H6v7a6 6 0 0 0 12 0V2Z" />
+        </svg>
+        <span>Arena</span>
+        <span id="arena-badge" class="badge" hidden>0</span>
+      </button>
+    </nav>
+
+    <div class="sync-status">
+      <span id="ws-dot" class="dot dot-muted" aria-hidden="true"></span>
+      <span id="ws-label" class="mono">connecting</span>
+      <span id="seq-label" class="mono muted">seq 0</span>
+      <button type="button" id="refresh-hosts-btn" class="btn btn-subtle btn-sm" title="Refresh all hosts via acc-sync outbox">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+          <polyline points="21 3 21 9 15 9" />
+        </svg>
+        <span>Sync</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- TAB 1: SESSIONS & INBOX -->
+    <section id="view-sessions" class="view is-active" role="tabpanel">
+      <aside class="rail">
+        <div class="rail-section">
+          <div class="section-head">
+            <h2>Hosts</h2>
+            <span id="host-count" class="mono muted">0</span>
+          </div>
+          <div id="hosts-list" class="stack-sm"></div>
+        </div>
+
+        <div class="rail-section">
+          <div class="section-head">
+            <h2>Attention Inbox</h2>
+            <span id="inbox-count" class="mono muted">0</span>
+          </div>
+          <div id="attention-list" class="stack-sm"></div>
+        </div>
+
+        <div class="rail-section rail-grow">
+          <div class="section-head">
+            <h2>Sessions</h2>
+            <button type="button" id="toggle-new-session" class="btn btn-primary btn-sm">New session</button>
+          </div>
+
+          <form id="new-session-form" class="composer-box" hidden>
+            <div class="field-row">
+              <label class="field">
+                <span>Host</span>
+                <select id="ns-host"></select>
+              </label>
+              <label class="field">
+                <span>Harness</span>
+                <select id="ns-harness"></select>
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field">
+                <span>Model (optional)</span>
+                <input id="ns-model" type="text" placeholder="e.g. claude-opus-4-6" />
+              </label>
+              <label class="field">
+                <span>Permission</span>
+                <input id="ns-permission" type="text" placeholder="default / auto / plan" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Working directory</span>
+              <input id="ns-cwd" type="text" required />
+            </label>
+            <label class="field">
+              <span>Initial prompt</span>
+              <textarea id="ns-prompt" rows="2" placeholder="Optional opening prompt..."></textarea>
+            </label>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary btn-sm">Launch</button>
+              <button type="button" id="cancel-new-session" class="btn btn-subtle btn-sm">Cancel</button>
+            </div>
+            <p id="ns-error" class="inline-error" hidden></p>
+          </form>
+
+          <div id="sessions-list" class="stack-xs"></div>
+        </div>
+      </aside>
+
+      <div class="stage" id="session-stage">
+        <div id="session-empty" class="empty-state">
+          <h3>Select or launch a session</h3>
+          <p>Active and recent detached sessions across your connected hosts appear on the left. Launch any installed harness or trigger the instant Demo Flow in Workflows to watch live patches stream through acc-sync.</p>
+          <div class="empty-actions">
+            <button type="button" id="empty-new-session" class="btn btn-primary">Launch session</button>
+            <button type="button" id="empty-run-demo" class="btn btn-subtle">Run instant demo flow</button>
+          </div>
+        </div>
+
+        <div id="session-detail" class="detail-shell" hidden>
+          <div class="detail-header">
+            <div class="detail-title-group">
+              <h1 id="sd-title">Session</h1>
+              <div id="sd-meta" class="meta-line mono"></div>
+            </div>
+            <div class="detail-actions">
+              <span id="sd-metrics" class="mono muted"></span>
+              <button type="button" id="sd-interrupt" class="btn btn-subtle btn-sm">Interrupt</button>
+              <button type="button" id="sd-stop" class="btn btn-subtle btn-sm">Stop</button>
+              <button type="button" id="sd-revive" class="btn btn-subtle btn-sm">Revive</button>
+              <button type="button" id="sd-remove" class="btn btn-danger btn-sm">Remove</button>
+            </div>
+          </div>
+
+          <div id="sd-permissions" class="inline-banners" hidden></div>
+          <div id="sd-progress" class="progress-bar" hidden></div>
+
+          <div id="sd-transcript" class="transcript" aria-live="polite"></div>
+
+          <form id="prompt-form" class="prompt-bar">
+            <textarea id="prompt-input" rows="2" placeholder="Send a prompt to this session (Enter to send, Shift+Enter for newline)..."></textarea>
+            <button type="submit" class="btn btn-primary">Send</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: WORKFLOWS (acc-flow) -->
+    <section id="view-workflows" class="view" role="tabpanel" hidden>
+      <aside class="rail rail-wide">
+        <div class="rail-section">
+          <div class="section-head">
+            <h2>Launch Workflow</h2>
+          </div>
+
+          <div id="flow-presets" class="preset-list"></div>
+
+          <form id="flow-run-form" class="stack-sm">
+            <div class="field-row">
+              <label class="field">
+                <span>Host</span>
+                <select id="fl-host"></select>
+              </label>
+              <label class="field">
+                <span>Working directory</span>
+                <input id="fl-cwd" type="text" required />
+              </label>
+            </div>
+            <label class="field">
+              <span>Inputs (JSON object)</span>
+              <textarea id="fl-inputs" class="mono" rows="2">{}</textarea>
+            </label>
+            <details class="yaml-disclosure">
+              <summary>Edit workflow YAML / JSON spec</summary>
+              <textarea id="fl-yaml" class="mono yaml-editor" rows="12" spellcheck="false"></textarea>
+            </details>
+            <label class="checkbox-field">
+              <input id="fl-auto-approve" type="checkbox" />
+              <span>Auto-approve Gate checkpoints</span>
+            </label>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">Run workflow</button>
+            </div>
+            <p id="fl-error" class="inline-error" hidden></p>
+          </form>
+        </div>
+
+        <div class="rail-section rail-grow">
+          <div class="section-head">
+            <h2>Runs</h2>
+            <span id="runs-count" class="mono muted">0</span>
+          </div>
+          <div id="flows-list" class="stack-xs"></div>
+        </div>
+      </aside>
+
+      <div class="stage">
+        <div id="flow-empty" class="empty-state">
+          <h3>Composable multi-agent workflows</h3>
+          <p>Run the zero-API-key Instant Demo Shell Swarm to exercise Sequence, live Gate approvals, Retry recovery, and concurrent Map workers — or launch Plan -> Decompose -> Swarm across Claude, Antigravity, and DeepSeek.</p>
+          <div class="empty-actions">
+            <button type="button" id="quick-demo-flow" class="btn btn-primary">Run instant demo flow</button>
+          </div>
+        </div>
+
+        <div id="flow-detail" class="detail-shell" hidden>
+          <div class="detail-header">
+            <div class="detail-title-group">
+              <h1 id="fd-title">Workflow</h1>
+              <div id="fd-meta" class="meta-line mono"></div>
+            </div>
+            <div class="detail-actions">
+              <span id="fd-status" class="pill">running</span>
+              <span id="fd-usage" class="mono muted"></span>
+            </div>
+          </div>
+
+          <div id="fd-gates" class="inline-banners" hidden></div>
+          <div id="fd-error" class="error-banner" hidden></div>
+
+          <div class="trace-scroll">
+            <table class="trace-table">
+              <thead>
+                <tr>
+                  <th>Brick</th>
+                  <th>Step</th>
+                  <th>Status</th>
+                  <th>Attempts</th>
+                  <th>Worktree / Output</th>
+                </tr>
+              </thead>
+              <tbody id="fd-traces"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: ARENA (acc race) -->
+    <section id="view-arena" class="view" role="tabpanel" hidden>
+      <aside class="rail rail-wide">
+        <div class="rail-section">
+          <div class="section-head">
+            <h2>New Blind Arena</h2>
+          </div>
+          <form id="arena-form" class="stack-sm">
+            <div class="field-row">
+              <label class="field">
+                <span>Host</span>
+                <select id="ar-host"></select>
+              </label>
+              <label class="field">
+                <span>Working directory</span>
+                <input id="ar-cwd" type="text" required />
+              </label>
+            </div>
+            <label class="field">
+              <span>Task prompt</span>
+              <textarea id="ar-prompt" rows="3" placeholder="Describe the change each competitor should implement..." required></textarea>
+            </label>
+            <label class="field">
+              <span>Verify command (optional)</span>
+              <input id="ar-verify" class="mono" type="text" placeholder="e.g. cargo test" />
+            </label>
+            <div class="check-row">
+              <label class="checkbox-field">
+                <input id="ar-blind" type="checkbox" checked />
+                <span>Blind labels (A / B / C)</span>
+              </label>
+              <label class="checkbox-field">
+                <input id="ar-worktree" type="checkbox" checked />
+                <span>Isolated worktrees</span>
+              </label>
+            </div>
+
+            <div class="section-head">
+              <h3>Competitors</h3>
+              <button type="button" id="ar-add-comp" class="btn btn-subtle btn-sm">Add</button>
+            </div>
+            <div id="ar-competitors" class="stack-xs"></div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">Launch Arena</button>
+            </div>
+            <p id="ar-error" class="inline-error" hidden></p>
+          </form>
+        </div>
+
+        <div class="rail-section rail-grow">
+          <div class="section-head">
+            <h2>Races</h2>
+            <span id="races-count" class="mono muted">0</span>
+          </div>
+          <div id="races-list" class="stack-xs"></div>
+        </div>
+      </aside>
+
+      <div class="stage">
+        <div id="arena-empty" class="empty-state">
+          <h3>Blind multi-model coding bake-off</h3>
+          <p>Run multiple harnesses and models concurrently on the exact same task inside isolated git worktrees, compare diffs and verifier output blind, then reveal identities and squash-merge the winner.</p>
+        </div>
+
+        <div id="arena-detail" class="detail-shell" hidden>
+          <div class="detail-header">
+            <div class="detail-title-group">
+              <h1 id="ad-title">Arena</h1>
+              <div id="ad-meta" class="meta-line mono"></div>
+            </div>
+            <div class="detail-actions">
+              <button type="button" id="ad-reveal" class="btn btn-primary btn-sm" hidden>Reveal identities</button>
+            </div>
+          </div>
+
+          <p id="ad-prompt" class="arena-prompt"></p>
+          <div id="ad-candidates" class="arena-grid"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>
