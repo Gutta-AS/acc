@@ -121,6 +121,41 @@ impl SyncStore {
         self.seq = delta.seq;
     }
 
+    /// Applies one [`ServerMsg`] received from a sync hub onto this local
+    /// mirror (`Snapshot`, `Delta`, `UpToDate`, `Ack`). Returns `true` if
+    /// local state changed.
+    pub fn apply_server_msg(&mut self, msg: &ServerMsg) -> bool {
+        match msg {
+            ServerMsg::Snapshot { seq, state } => {
+                self.state = state.clone();
+                self.seq = *seq;
+                self.journal.clear();
+                true
+            }
+            ServerMsg::Delta(delta) => {
+                if delta.seq <= self.seq {
+                    return false;
+                }
+                self.apply_remote_delta(delta);
+                true
+            }
+            ServerMsg::UpToDate { seq } => {
+                if *seq > self.seq {
+                    self.seq = *seq;
+                }
+                false
+            }
+            ServerMsg::Ack { op_id, state, .. } => {
+                if let Some(op) = self.state.ops.get_mut(op_id) {
+                    op.state = state.clone();
+                    return true;
+                }
+                false
+            }
+            ServerMsg::Pong { .. } | ServerMsg::Error { .. } => false,
+        }
+    }
+
     /// Computes what a subscriber at `cursor` needs in order to catch up to
     /// [`Self::seq`], applying `filter` to both snapshots and incremental deltas.
     pub fn since(&self, cursor: Cursor, filter: &SubscriptionFilter) -> CatchUp {

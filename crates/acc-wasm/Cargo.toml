@@ -11,16 +11,19 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["loadout", "accounts"]
+default = ["loadout", "accounts", "sync"]
 # Skills and MCP servers. Off leaves them out of the library.
 loadout = ["dep:acc-loadout"]
 # Sign-in status, sign-in and account profiles. Off leaves them out.
 accounts = ["dep:acc-accounts"]
+# Local-first reactive sync store, patches, and outbox. Off leaves it out.
+sync = ["dep:acc-sync"]
 
 [dependencies]
 acc-core = { workspace = true, features = ["drivers"] }
 acc-loadout = { workspace = true, optional = true }
 acc-accounts = { workspace = true, optional = true, features = ["drivers"] }
+acc-sync = { workspace = true, optional = true }
 js-sys.workspace = true
 serde.workspace = true
 serde-wasm-bindgen.workspace = true

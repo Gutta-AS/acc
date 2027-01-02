@@ -28,6 +28,8 @@ pub mod accounts;
 pub mod loadout;
 mod remote;
 pub mod session;
+#[cfg(feature = "sync")]
+pub mod sync;
 mod types;
 
 pub use acc_types::*;
@@ -37,6 +39,8 @@ pub use accounts::*;
 pub use loadout::*;
 pub use remote::*;
 pub use session::*;
+#[cfg(feature = "sync")]
+pub use sync::*;
 pub use types::*;
 
 uniffi::setup_scaffolding!();

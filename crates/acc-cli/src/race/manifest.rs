@@ -9,20 +9,11 @@ use acc_core::event::Usage;
 use acc_core::policy::Policy;
 use acc_core::sandbox::Sandbox;
 use acc_core::session::SpendCap;
+pub use acc_flow::race::CandidateStatus;
+use acc_flow::race::resolve_selector;
 use serde::{Deserialize, Serialize};
 
 pub(super) const RACE_SCHEMA_VERSION: u32 = 1;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CandidateStatus {
-    Queued,
-    Running,
-    Done,
-    Failed,
-    TimedOut,
-    AuthRequired,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyResult {
@@ -150,41 +141,14 @@ pub(super) fn read_manifest(out_dir: &Path) -> Result<RaceManifest, String> {
 }
 
 pub(super) fn resolve_candidate_selector(manifest: &RaceManifest, selector: &str) -> Result<usize, String> {
-    let q = selector.trim();
-    if let Some(i) = manifest
-        .candidates
-        .iter()
-        .position(|c| c.id.eq_ignore_ascii_case(q))
-    {
-        return Ok(i);
-    }
-    if let Some(i) = manifest
-        .candidates
-        .iter()
-        .position(|c| c.blind_label.eq_ignore_ascii_case(q))
-    {
-        return Ok(i);
-    }
-    if q.len() == 1 {
-        let ch = q.as_bytes()[0].to_ascii_uppercase();
-        if ch.is_ascii_uppercase() {
-            let slot = usize::from(ch - b'A');
-            if let Some(i) = manifest.candidates.iter().position(|c| c.blind_slot == slot) {
-                return Ok(i);
-            }
-        }
-    }
-    if let Ok(num) = q.parse::<usize>()
-        && num >= 1
-    {
-        let slot = num - 1;
-        if let Some(i) = manifest.candidates.iter().position(|c| c.blind_slot == slot) {
-            return Ok(i);
-        }
-    }
-    Err(format!(
-        "candidate {selector:?} not found (use blind slot A..Z, 1..N, or candidate id)"
-    ))
+    resolve_selector(
+        &manifest.candidates,
+        selector,
+        |c| &c.id,
+        |c| c.blind_slot,
+        |c| &c.blind_label,
+    )
+    .ok_or_else(|| format!("candidate {selector:?} not found (use blind slot A..Z, 1..N, or candidate id)"))
 }
 
 /// Produces a JSON view of `manifest` with model/harness/cost/latency redacted when `blind && !revealed`.
@@ -305,7 +269,7 @@ pub(super) fn output_manifest(manifest: &RaceManifest, out_dir: &Path, json: boo
             println!(
                 "{:<14} {:<14} {:<16} {:<10}",
                 c.blind_label,
-                format_status(c.status),
+                c.status.as_str(),
                 diff,
                 ver
             );
@@ -350,7 +314,7 @@ pub(super) fn output_manifest(manifest: &RaceManifest, out_dir: &Path, json: boo
                 c.blind_label,
                 truncate(&name, 23),
                 c.harness,
-                format_status(c.status),
+                c.status.as_str(),
                 diff,
                 ver,
                 time,
@@ -359,17 +323,6 @@ pub(super) fn output_manifest(manifest: &RaceManifest, out_dir: &Path, json: boo
         }
     }
     Ok(())
-}
-
-fn format_status(s: CandidateStatus) -> &'static str {
-    match s {
-        CandidateStatus::Queued => "queued",
-        CandidateStatus::Running => "running",
-        CandidateStatus::Done => "done",
-        CandidateStatus::Failed => "failed",
-        CandidateStatus::TimedOut => "timed_out",
-        CandidateStatus::AuthRequired => "auth_required",
-    }
 }
 
 fn truncate(s: &str, max: usize) -> String {
