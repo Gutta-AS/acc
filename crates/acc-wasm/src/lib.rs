@@ -29,6 +29,8 @@ use wasm_bindgen::prelude::*;
 
 #[cfg(feature = "accounts")]
 pub mod accounts;
+#[cfg(feature = "flow")]
+pub mod flow;
 #[cfg(feature = "loadout")]
 pub mod loadout;
 pub mod session;
@@ -37,6 +39,8 @@ pub mod sync;
 
 #[cfg(feature = "accounts")]
 pub use accounts::*;
+#[cfg(feature = "flow")]
+pub use flow::*;
 #[cfg(feature = "loadout")]
 pub use loadout::*;
 pub use session::*;
